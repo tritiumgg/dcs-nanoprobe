@@ -18,6 +18,8 @@ service PlayersService {
   // Who was in which unit, and when.
   rpc ListOccupancy(ListOccupancyRequest) returns (ListOccupancyResponse);
   rpc SendMessage(SendMessageRequest) returns (SendMessageResponse);
+  // Not built yet: fails with UNIMPLEMENTED. DoEffect's `sound` plays a
+  // sound file to an audience.
   rpc PlaySound(PlaySoundRequest) returns (PlaySoundResponse);
   rpc SendChat(SendChatRequest) returns (SendChatResponse);
   rpc PutMark(PutMarkRequest) returns (PutMarkResponse);
@@ -33,7 +35,8 @@ service PlayersService {
   // Remove a mark the platform does not hold, such as a player's, by its DCS
   // ID. An effect.
   rpc RemovePlayerMark(RemovePlayerMarkRequest) returns (RemovePlayerMarkResponse);
-  // Erase one player's records, or move them to a new key.
+  // Erase one player's records, or move them to a new key. Not built yet:
+  // fails with UNIMPLEMENTED.
   rpc ErasePlayer(ErasePlayerRequest) returns (ErasePlayerResponse);
 }
 

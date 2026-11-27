@@ -149,13 +149,19 @@ message StaticUnit {
   google.protobuf.Struct extra = 4;
 }
 
+// One point of a route. A route has one speed and one road flag: every
+// waypoint gives the same `speed` and `on_road`, or the call fails with
+// INVALID_FIELD on that waypoint. Only `north` and `east` of the position
+// are sent to DCS: `alt` is not, for aircraft too.
 message Waypoint {
   Position position = 1;
-  // Meters per second.
+  // Meters per second, the same at every waypoint of the route.
   double speed = 2;
-  // Follow roads to this point. Ground groups only.
+  // Follow roads to this point. Ground groups only. The same at every
+  // waypoint of the route.
   bool on_road = 3;
-  // Further keys of the DCS waypoint table.
+  // Further keys of the DCS waypoint table. Not built yet: a non-empty
+  // `extra` fails with INVALID_FIELD.
   google.protobuf.Struct extra = 4;
 }
 
@@ -165,7 +171,8 @@ message RouteOrder {
 
 message AttackOrder {
   // The group, unit or static to attack. A unit's group, or a static, that
-  // gets new DCS object IDs gets the attack compiled again.
+  // gets new DCS object IDs gets the attack compiled again. A unit or group
+  // a player occupies is not a target yet: it fails with ENTITY_NOT_FOUND.
   uint64 target_id = 1;
 }
 
@@ -174,7 +181,8 @@ message HoldOrder {}
 message OrbitOrder {
   Position center = 1;
   double speed = 2;
-  // Meters.
+  // Meters. Not built yet: a radius other than 0 fails with INVALID_FIELD
+  // on `order.orbit.radius`.
   double radius = 3;
 }
 
@@ -451,17 +459,20 @@ message CaptureResponse {
   Entity entity = 2;
 }
 
+// Not built yet: DoEffect refuses it with UNIMPLEMENTED.
 message Explosion {
   Position position = 1;
   double power = 2;
 }
 
+// Not built yet: DoEffect refuses it with UNIMPLEMENTED.
 message Smoke {
   Position position = 1;
   // The DCS smoke color number.
   uint32 color = 2;
 }
 
+// Not built yet: DoEffect refuses it with UNIMPLEMENTED.
 message Flare {
   Position position = 1;
   uint32 color = 2;
@@ -469,6 +480,7 @@ message Flare {
   double azimuth = 3;
 }
 
+// Not built yet: DoEffect refuses it with UNIMPLEMENTED.
 message Illumination {
   Position position = 1;
   double power = 2;

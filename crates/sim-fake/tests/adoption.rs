@@ -89,7 +89,10 @@ fn units_of_one_group_share_one_group_binding_and_are_not_reconciled() {
     // A unit write and a group write for each unit, none repeated.
     assert_eq!(p.w.sim.binds(), 4);
     assert_eq!(p.w.rec.adopted().len(), 2);
-    assert!(p.w.rec.is_adopted(nanoprobe_sidecar::ids::EntityId(ga)));
+    assert!(
+        p.w.rec
+            .is_adopted(&p.w.store, nanoprobe_sidecar::ids::EntityId(ga))
+    );
     // Not in the store and not in the managed binding.
     assert!(
         p.w.store

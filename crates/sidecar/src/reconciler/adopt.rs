@@ -158,9 +158,12 @@ impl Reconciler {
         self.adopted.rows.contains_key(&object)
     }
 
-    /// Whether the entity is an adopted unit or group of the loaded mission.
-    pub fn is_adopted(&self, id: EntityId) -> bool {
+    /// Whether the entity is an adopted unit or group of the loaded mission:
+    /// rows of an earlier scope, which the next step drops, count for none.
+    pub fn is_adopted(&self, store: &Store, id: EntityId) -> bool {
         id.0 != 0
+            && self.adopted.scope.is_some()
+            && self.adopted.scope == scope_of(store)
             && self
                 .adopted
                 .rows

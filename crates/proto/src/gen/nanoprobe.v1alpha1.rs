@@ -33,8 +33,9 @@ pub struct Attitude {
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct Stamp {
     /// Wall-clock time: the agent's DCS real time plus the offset the server
-    /// measures (spec/records.md, "Stamps"). An estimate for what happened
-    /// while the server was not attached.
+    /// measures again at each live frame (spec/records.md, "Stamps"). An
+    /// estimate: it can go backward from one stamp to the next. Order events by
+    /// `sequence`, and stamps within one run by `frame`, not by `wall`.
     #[prost(message, optional, tag = "1")]
     pub wall: ::core::option::Option<::prost_types::Timestamp>,
     /// Model time in the mission, seconds.
@@ -2663,7 +2664,8 @@ pub struct ModerationEvent {
 /// incomplete.
 /// The agent reports a gap in DCS real time; the server converts the ends to
 /// wall-clock time with the offset it tracks, so the wall times are estimates.
-/// The stamps carry no frame.
+/// The stamps carry no frame, and no `wall` before the server has read a
+/// live frame.
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct Gap {
     #[prost(message, optional, tag = "1")]
@@ -4122,7 +4124,8 @@ impl HaloCrystals {
 pub enum MissionFileKind {
     Unspecified = 0,
     /// In the mission's resources (`l10n/DEFAULT/`): briefing images, and
-    /// files PlaySound, Picture, a broadcast and the template's triggers use.
+    /// files the `sound` and `picture` effects, a broadcast and the
+    /// template's triggers use.
     Mission = 1,
     /// A kneeboard page for every aircraft (`KNEEBOARD/IMAGES/`). An image.
     /// Shown in a UH-1H cockpit (LIVE).
@@ -4802,7 +4805,12 @@ pub struct Campaign {
     /// The one loaded now, empty unless active.
     #[prost(string, tag = "5")]
     pub loaded_theater: ::prost::alloc::string::String,
-    /// The campaign's date and time.
+    /// The campaign's date and time. For the active campaign: the date and
+    /// start time its running mission was written with, plus the model time
+    /// since. For another, or the active one while no mission of its own runs:
+    /// the clock its record holds. The record takes it at creation, checkpoint,
+    /// reload, suspend, finish, a switch to another campaign, a DCS restart and
+    /// a sidecar stop.
     #[prost(message, optional, tag = "6")]
     pub clock: ::core::option::Option<::prost_types::Timestamp>,
     #[prost(uint32, tag = "7")]
@@ -6371,17 +6379,23 @@ pub struct StaticUnit {
     #[prost(message, optional, tag = "4")]
     pub extra: ::core::option::Option<::prost_types::Struct>,
 }
+/// One point of a route. A route has one speed and one road flag: every
+/// waypoint gives the same `speed` and `on_road`, or the call fails with
+/// INVALID_FIELD on that waypoint. Only `north` and `east` of the position
+/// are sent to DCS: `alt` is not, for aircraft too.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Waypoint {
     #[prost(message, optional, tag = "1")]
     pub position: ::core::option::Option<Position>,
-    /// Meters per second.
+    /// Meters per second, the same at every waypoint of the route.
     #[prost(double, tag = "2")]
     pub speed: f64,
-    /// Follow roads to this point. Ground groups only.
+    /// Follow roads to this point. Ground groups only. The same at every
+    /// waypoint of the route.
     #[prost(bool, tag = "3")]
     pub on_road: bool,
-    /// Further keys of the DCS waypoint table.
+    /// Further keys of the DCS waypoint table. Not built yet: a non-empty
+    /// `extra` fails with INVALID_FIELD.
     #[prost(message, optional, tag = "4")]
     pub extra: ::core::option::Option<::prost_types::Struct>,
 }
@@ -6393,7 +6407,8 @@ pub struct RouteOrder {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct AttackOrder {
     /// The group, unit or static to attack. A unit's group, or a static, that
-    /// gets new DCS object IDs gets the attack compiled again.
+    /// gets new DCS object IDs gets the attack compiled again. A unit or group
+    /// a player occupies is not a target yet: it fails with ENTITY_NOT_FOUND.
     #[prost(uint64, tag = "1")]
     pub target_id: u64,
 }
@@ -6405,7 +6420,8 @@ pub struct OrbitOrder {
     pub center: ::core::option::Option<Position>,
     #[prost(double, tag = "2")]
     pub speed: f64,
-    /// Meters.
+    /// Meters. Not built yet: a radius other than 0 fails with INVALID_FIELD
+    /// on `order.orbit.radius`.
     #[prost(double, tag = "3")]
     pub radius: f64,
 }
@@ -6782,6 +6798,7 @@ pub struct CaptureResponse {
     #[prost(message, optional, tag = "2")]
     pub entity: ::core::option::Option<Entity>,
 }
+/// Not built yet: DoEffect refuses it with UNIMPLEMENTED.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Explosion {
     #[prost(message, optional, tag = "1")]
@@ -6789,6 +6806,7 @@ pub struct Explosion {
     #[prost(double, tag = "2")]
     pub power: f64,
 }
+/// Not built yet: DoEffect refuses it with UNIMPLEMENTED.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Smoke {
     #[prost(message, optional, tag = "1")]
@@ -6797,6 +6815,7 @@ pub struct Smoke {
     #[prost(uint32, tag = "2")]
     pub color: u32,
 }
+/// Not built yet: DoEffect refuses it with UNIMPLEMENTED.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Flare {
     #[prost(message, optional, tag = "1")]
@@ -6807,6 +6826,7 @@ pub struct Flare {
     #[prost(double, tag = "3")]
     pub azimuth: f64,
 }
+/// Not built yet: DoEffect refuses it with UNIMPLEMENTED.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Illumination {
     #[prost(message, optional, tag = "1")]
@@ -9242,7 +9262,8 @@ pub mod extension_service_client {
             self.inner = self.inner.max_encoding_message_size(limit);
             self
         }
-        /// Declare an author event or component, with its schema version.
+        /// Declare an author event or component, with its schema version. Not
+        /// built yet: fails with UNIMPLEMENTED.
         pub async fn register_schema(
             &mut self,
             request: impl tonic::IntoRequest<super::RegisterSchemaRequest>,
@@ -9272,7 +9293,8 @@ pub mod extension_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /// Publish an author event into the event log.
+        /// Publish an author event into the event log. Not built yet: fails with
+        /// UNIMPLEMENTED.
         pub async fn publish_event(
             &mut self,
             request: impl tonic::IntoRequest<super::PublishEventRequest>,
@@ -9302,6 +9324,7 @@ pub mod extension_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        /// Write author data. Not built yet: fails with UNIMPLEMENTED.
         pub async fn put_data(
             &mut self,
             request: impl tonic::IntoRequest<super::PutDataRequest>,
@@ -9328,6 +9351,7 @@ pub mod extension_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        /// Read author data. Not built yet: fails with UNIMPLEMENTED.
         pub async fn get_data(
             &mut self,
             request: impl tonic::IntoRequest<super::GetDataRequest>,
@@ -9502,7 +9526,8 @@ pub mod extension_service_server {
     /// Generated trait containing gRPC methods that should be implemented for use with ExtensionServiceServer.
     #[async_trait]
     pub trait ExtensionService: std::marker::Send + std::marker::Sync + 'static {
-        /// Declare an author event or component, with its schema version.
+        /// Declare an author event or component, with its schema version. Not
+        /// built yet: fails with UNIMPLEMENTED.
         async fn register_schema(
             &self,
             request: tonic::Request<super::RegisterSchemaRequest>,
@@ -9510,7 +9535,8 @@ pub mod extension_service_server {
             tonic::Response<super::RegisterSchemaResponse>,
             tonic::Status,
         >;
-        /// Publish an author event into the event log.
+        /// Publish an author event into the event log. Not built yet: fails with
+        /// UNIMPLEMENTED.
         async fn publish_event(
             &self,
             request: tonic::Request<super::PublishEventRequest>,
@@ -9518,10 +9544,12 @@ pub mod extension_service_server {
             tonic::Response<super::PublishEventResponse>,
             tonic::Status,
         >;
+        /// Write author data. Not built yet: fails with UNIMPLEMENTED.
         async fn put_data(
             &self,
             request: tonic::Request<super::PutDataRequest>,
         ) -> std::result::Result<tonic::Response<super::PutDataResponse>, tonic::Status>;
+        /// Read author data. Not built yet: fails with UNIMPLEMENTED.
         async fn get_data(
             &self,
             request: tonic::Request<super::GetDataRequest>,
@@ -11357,6 +11385,8 @@ pub mod players_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        /// Not built yet: fails with UNIMPLEMENTED. DoEffect's `sound` plays a
+        /// sound file to an audience.
         pub async fn play_sound(
             &mut self,
             request: impl tonic::IntoRequest<super::PlaySoundRequest>,
@@ -11635,7 +11665,8 @@ pub mod players_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /// Erase one player's records, or move them to a new key.
+        /// Erase one player's records, or move them to a new key. Not built yet:
+        /// fails with UNIMPLEMENTED.
         pub async fn erase_player(
             &mut self,
             request: impl tonic::IntoRequest<super::ErasePlayerRequest>,
@@ -11699,6 +11730,8 @@ pub mod players_service_server {
             tonic::Response<super::SendMessageResponse>,
             tonic::Status,
         >;
+        /// Not built yet: fails with UNIMPLEMENTED. DoEffect's `sound` plays a
+        /// sound file to an audience.
         async fn play_sound(
             &self,
             request: tonic::Request<super::PlaySoundRequest>,
@@ -11771,7 +11804,8 @@ pub mod players_service_server {
             tonic::Response<super::RemovePlayerMarkResponse>,
             tonic::Status,
         >;
-        /// Erase one player's records, or move them to a new key.
+        /// Erase one player's records, or move them to a new key. Not built yet:
+        /// fails with UNIMPLEMENTED.
         async fn erase_player(
             &self,
             request: tonic::Request<super::ErasePlayerRequest>,

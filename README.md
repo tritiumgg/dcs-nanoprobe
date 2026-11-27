@@ -185,7 +185,8 @@ keeps working as long as the DCS functions it calls are still there. After an up
 - Give groups orders: follow a route, attack, hold, or orbit.
 - Make far groups virtual, and bring them back, so they cost DCS no time.
 - Set who owns an airbase and what its warehouse holds.
-- Make explosions, smoke, flares and illumination, and clear away wrecks.
+- Damage units and clear away wrecks. Explosions, smoke, flares and illumination are
+  in the API and not built yet.
 - See every unit's position and life (its health), and follow every event as it
   happens.
 - Set the next mission's date, time, weather, briefing text and briefing images, and pack

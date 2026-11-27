@@ -212,7 +212,8 @@ message ModerationEvent {
 // incomplete.
 // The agent reports a gap in DCS real time; the server converts the ends to
 // wall-clock time with the offset it tracks, so the wall times are estimates.
-// The stamps carry no frame.
+// The stamps carry no frame, and no `wall` before the server has read a
+// live frame.
 message Gap {
   Stamp from = 1;
   Stamp to = 2;

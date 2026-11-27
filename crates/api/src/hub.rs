@@ -3288,7 +3288,7 @@ impl Hub {
             g.with_rec(id, |rec, store, sim| {
                 let live: Vec<EntityId> = store
                     .groups()
-                    .filter(|grp| !grp.removed && rec.is_bound(grp.id))
+                    .filter(|grp| !grp.removed && rec.is_bound(store, grp.id))
                     .map(|grp| grp.id)
                     .collect();
                 live.into_iter()

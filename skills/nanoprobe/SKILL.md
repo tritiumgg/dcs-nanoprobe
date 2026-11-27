@@ -55,14 +55,43 @@ server's version.
      `CONSUMER_TOO_SLOW` or a dropped stream, watch again from the last revision you
      processed, on the `campaign_id` the list returned. On `REVISION_EXPIRED`, list
      again.
-   - Store the last event sequence you processed and subscribe after it. A `Gap` event
-     means events were lost: treat the span as incomplete.
+   - Store the last event sequence you processed and subscribe after it. A resume
+     returns only higher sequence numbers and never repeats an event. With
+     `[store] enabled = false` a sidecar restart loses the campaigns (a stored
+     campaign ID gives `CAMPAIGN_NOT_FOUND`) and the server log starts again at 1:
+     read it from 0. A `Gap` event means events were lost: treat the span as
+     incomplete.
+   - Order events by `sequence`, never by `Stamp.wall`: `wall` is an estimate and can
+     go backward.
    - Compare `Stamp.agent_boot` for equality only, and only together with
      `mission_generation`. An `agent_boot` of 0 matches nothing.
    - Code for missing event fields. DCS does not always send the same fields for one
      event type.
    - Moving groups between DCS and the campaign (`Materialize`, `Dematerialize`) is the
      controller's policy. The sidecar never does it on its own.
+   - These calls are in the schema and not built; they fail with `UNIMPLEMENTED`:
+     `RegisterSchema`, `PublishEvent`, `PutData`, `GetData`, `PlaySound`,
+     `ErasePlayer`, and `DoEffect` `explosion`, `smoke`, `flare` and `illumination`.
+     Play a sound with `DoEffect` `sound`. Keep data about one group in its
+     `components`.
+   - A route has one speed and one road flag: every waypoint gives the same `speed`
+     and `on_road`. A waypoint's `extra` is refused, and its `alt` is not sent. An
+     orbit's `radius` must be 0. A `PutGroup` replacement names exactly the group's
+     units, keeps its category, country and `virtual`, and gives no unit a
+     `position`; a `PutStatic` revision keeps the country.
+   - The World service lists managed entities only. A unit a player occupies, and its
+     group, get an `EntityId` (`Player.unit_id`, player events) and take effects,
+     marks, drawings and menu items. A spec or order change to one fails with
+     `UNMANAGED_ENTITY` while the adoption lasts, else `ENTITY_NOT_FOUND`. A unit's
+     ID never returns; a group's returns, with its marks, drawings and menu items,
+     when a player takes another unit of the same group in the same mission. An
+     attack order cannot target an adopted entity yet: it fails with
+     `ENTITY_NOT_FOUND`.
+   - A move to another crew station is `LEAVE_UNIT` then `ENTER_UNIT` with the new
+     `seat`, in the same unit. `SendChat` with a `player_key` reaches a connected
+     player who holds no slot.
+   - A group or static takes the coalition the mission gives its country. Place a
+     neutral object with a country the mission template lists as neutral.
    - Weather, briefing text, briefing images and mission files take effect at the next
      load. Add files with `SetMissionFile` first, then `SetNextMission`, then `Reload`.
      Set only the weather fields you change in `conditions`; the template keeps the

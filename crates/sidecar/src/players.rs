@@ -1311,6 +1311,49 @@ mod tests {
         assert_eq!(keys, vec![r.keys.key_of("ucid-a"), r.keys.key_of("ucid-b")]);
     }
 
+    /// A move to another crew seat of the same aircraft is a leave of the
+    /// old seat, then an enter of the new one, both naming the same unit.
+    /// The seat the record carries wins (2 here, where the suffix says 1);
+    /// a record that carries none gets the seat of the slot's `_N` suffix.
+    #[test]
+    fn a_crew_seat_change_is_a_leave_then_an_enter_of_the_same_unit() {
+        for (record_seat, want) in [(2, 2), (0, 1)] {
+            let mut r = Roster::new(ring());
+            run(&mut r, &[player(pe::CONNECT, 2, "ucid-a", "Ann", "10")]);
+            run(&mut r, &[birth(5, "10")]);
+            let slot = rec(Input::Player(Player {
+                event: pe::SLOT,
+                player: 2,
+                side: 2,
+                seat: record_seat,
+                client: "ucid-a".into(),
+                name: "Ann".into(),
+                slot: "10_2".into(),
+                text: String::new(),
+            }));
+            let n = run(&mut r, &[slot]);
+            assert!(
+                matches!(
+                    &n[..],
+                    [
+                        Note::Leave {
+                            unit: 105,
+                            seat: 0,
+                            ..
+                        },
+                        Note::Enter {
+                            unit: 105,
+                            seat,
+                            ..
+                        }
+                    ] if *seat == want
+                ),
+                "seat {record_seat}: {n:?}"
+            );
+            assert_eq!(r.players_of(5), vec![r.keys.key_of("ucid-a")]);
+        }
+    }
+
     #[test]
     fn a_name_that_differs_is_a_rename_and_names_keep_their_first_time() {
         let mut r = Roster::new(ring());

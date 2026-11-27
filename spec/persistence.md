@@ -734,8 +734,8 @@ type, name, size and SHA-256. No path removes the file. `ListMissionFiles` lists
   offers these types (ED-CODE, `MissionEditor/modules/FileDialogFilters.lua`).
 - A campaign holds at most 64 files and 64 MiB of them (`RESOURCE_EXHAUSTED`,
   `FILES_FULL`), and the free space check of "Free space" adds the file's size.
-- Kind `MISSION` goes to `l10n/DEFAULT/<name>` with a key in `mapResource`. `PlaySound`,
-  `Picture`, a broadcast and the template's triggers name it. Kind `KNEEBOARD` goes to
+- Kind `MISSION` goes to `l10n/DEFAULT/<name>` with a key in `mapResource`. The `Sound`
+  and `Picture` effects, a broadcast and the template's triggers name it. Kind `KNEEBOARD` goes to
   `KNEEBOARD/IMAGES/<name>`, kind `KNEEBOARD_TYPE` to `KNEEBOARD/<type>/IMAGES/<name>`;
   a kneeboard file is an image. The editor keeps `KNEEBOARD` members of a mission it
   saves (ED-CODE, `Scripts/dictionary.lua`), and a UH-1H cockpit shows a page from each

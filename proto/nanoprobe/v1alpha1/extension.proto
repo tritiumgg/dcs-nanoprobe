@@ -12,11 +12,15 @@ option java_package = "nanoprobe.v1alpha1";
 
 // The Lua calls need raw Lua switched on in the agent's own file.
 service ExtensionService {
-  // Declare an author event or component, with its schema version.
+  // Declare an author event or component, with its schema version. Not
+  // built yet: fails with UNIMPLEMENTED.
   rpc RegisterSchema(RegisterSchemaRequest) returns (RegisterSchemaResponse);
-  // Publish an author event into the event log.
+  // Publish an author event into the event log. Not built yet: fails with
+  // UNIMPLEMENTED.
   rpc PublishEvent(PublishEventRequest) returns (PublishEventResponse);
+  // Write author data. Not built yet: fails with UNIMPLEMENTED.
   rpc PutData(PutDataRequest) returns (PutDataResponse);
+  // Read author data. Not built yet: fails with UNIMPLEMENTED.
   rpc GetData(GetDataRequest) returns (GetDataResponse);
   // Install a named Lua chunk. It is installed again at every mission start.
   rpc RegisterLua(RegisterLuaRequest) returns (RegisterLuaResponse);

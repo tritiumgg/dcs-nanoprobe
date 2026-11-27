@@ -34,10 +34,39 @@ each kind carries.
 
 **Managed and unmanaged.** A managed entity was made by the platform from a spec. An
 unmanaged one was not: a player's aircraft, a unit placed in the Mission Editor, a
-dynamic-spawn aircraft. Unmanaged entities are observed and reported, never ordered,
-reconciled or destroyed. The sidecar adopts the units players occupy, and their
-groups, so a controller can send them effects, marks, drawings and menu items. A call
-that changes the spec or order of an unmanaged entity fails with `UNMANAGED_ENTITY`.
+dynamic-spawn aircraft. The platform never orders, reconciles or destroys an unmanaged
+entity, and the World service does not list one: `ListWorld`, `WatchWorld` and
+`QueryArea` hold managed entities only. Events report unmanaged objects too, by their
+DCS type in `initiator_type` and `target_type`.
+
+The sidecar adopts the units players occupy, and their groups, and gives each an
+`EntityId`. An adopted unit keeps its adoption while DCS holds the unit, in the same
+DCS process, mission load and campaign; an adopted group keeps its while one of its
+adopted units does. A unit's ID never comes back. A group's ID does: when a player
+takes another unit of the same DCS group in the same DCS process, mission load and
+campaign, the group is adopted again under its old ID. That DCS keeps a group's ID
+across a respawn is UNVERIFIED. After a sidecar restart, an adopted ID gives
+`ENTITY_NOT_FOUND` until the sidecar has read the agent's object records back. The ID
+appears in `Player.unit_id`, in `ListOccupancy` and in player events. The API reports
+no position for an adopted unit. A controller can send an adopted unit or group
+effects, and give an adopted group marks, drawings and menu items.
+
+A group's marks, drawings and menu items stay stored when its adoption ends because
+its units left DCS, and come back with the group if it is adopted again. The sidecar
+does not send them to DCS again then: it counts DCS as still holding them. Whether
+DCS still shows them to the new occupant is UNVERIFIED. They are removed from the
+store when the DCS process, the mission load or the campaign changes.
+
+A call that names an adopted unit or group as the entity it changes fails with
+`FAILED_PRECONDITION` and `UNMANAGED_ENTITY`: `PutGroup`, `SetOrder`, `SetOptions`,
+`Materialize`, `Dematerialize`, `RemoveEntity`, `ResolveMember` and `SetLostPolicy`.
+A check of the request's other fields can come first and fail with `INVALID_FIELD`:
+`PutGroup` checks its spec, `ResolveMember` its resolution and `SetLostPolicy` its
+policy before the entity. While an ID is not adopted, it gives `ENTITY_NOT_FOUND`.
+An attack order whose target is an adopted unit or group fails with
+`ENTITY_NOT_FOUND` naming the target: an adopted entity is not a target yet. `Capture`
+reads managed entities only and gives `ENTITY_NOT_FOUND` for an adopted one. Other
+unmanaged objects have no `EntityId`.
 
 **Desired state and the reconciler.** A set-state call writes desired state to the
 store and returns. It does not wait for DCS and it succeeds while DCS is absent. The
@@ -73,6 +102,12 @@ one run. `agent_boot` is opaque: compare it for equality only. A stamp whose
 `agent_boot` is 0 is never the same run as another stamp. After a reload or a DCS
 restart, the reconciler spawns again every live group on the loaded map, and every
 order is sent again.
+
+`Stamp.wall` is an estimate. The sidecar measures its offset from DCS real time again
+at each live `FRAME` (one not replayed), so `wall` can go backward from one stamp to
+the next
+([spec/records.md](../spec/records.md), "Stamps"). Order events by `sequence`, and
+stamps within one run by `frame`.
 
 **Facts that hold a member out.** DCS can lose a unit with no death event. The unit's
 `left` then reads `UNIT_LEFT_MISSING` (cause unknown, may be dead) or
@@ -225,6 +260,14 @@ Each service is one file in [proto/nanoprobe/v1alpha1/](../proto/nanoprobe/v1alp
 | `BackupCampaign`, `ListCampaignBackups` | Take and list backups. Restoring is offline (operator guide) |
 | `SetCampaignTemplate` | Give the campaign its own mission template for one theater |
 
+`Campaign.clock` is the campaign's date and time. For the active campaign it is the
+date and start time its running mission was written with, plus the model time since.
+For any other campaign, and for the active one while no mission of its own runs (after
+a DCS restart), it is the clock its record holds. The record takes the clock at
+creation, and again at each checkpoint, reload, suspend, finish, switch to another
+campaign, DCS restart and sidecar stop. The weather of the running mission cannot be
+read.
+
 An activation, a `CreateCampaign` that activates, or a `Reload` fails with
 `FAILED_PRECONDITION` and the field `theater` when the theater has no template, the
 template does not parse, or the mission does not render. Nothing changes then. A
@@ -249,7 +292,7 @@ captured. An airport in the next-mission settings that the template lacks fails 
 | `SetAirbaseOwner`, `SetWarehouseStock` | Desired owner and stock of an airbase |
 | `AdjustWarehouseStock` | Add to or take from stock now; an effect |
 | `Capture` | Read an entity's full state from DCS; a query |
-| `DoEffect` | Explosion, smoke, flare, illumination, damage, sound, picture, picture stop, radio broadcast and its stop, or `ClearDebris` |
+| `DoEffect` | Damage, sound, picture, picture stop, radio broadcast and its stop, or `ClearDebris`. Explosion, smoke, flare and illumination are in the schema and not built: they fail with `UNIMPLEMENTED` |
 | `SetSampleRates` | Ask for other sampling periods, within the agent's budget |
 | `GetOutcome` | The outcome of an earlier call, by its idempotency key |
 
@@ -257,6 +300,31 @@ An order is stored as an intent. The sidecar compiles what remains of it into a 
 task whenever DCS must be told again, so a convoy restored after a restart drives on to
 its destination. An attack order on a target that is not bound in DCS is kept and sent
 when the target binds.
+
+A route has one speed and one road flag. Every `Waypoint` gives the same `speed` and
+`on_road`; a route whose waypoints differ fails with `INVALID_FIELD` on the first
+waypoint that differs. To change speed partway, send a new `SetOrder` when the group
+reaches the waypoint (`ROUTE_EVENT_KIND_WAYPOINT_REACHED`). A non-empty waypoint
+`extra` is not built and fails with `INVALID_FIELD`. Only `north` and `east` of a
+waypoint reach DCS: `alt` is not sent, for aircraft too, so an aircraft flies a route
+at the altitude DCS picks (UNVERIFIED).
+
+Other parts of an order or a spec are not built either, and fail with `INVALID_FIELD`:
+
+- an `OrbitOrder` with a `radius` other than 0 (field `order.orbit.radius`);
+- a `PutGroup` replacement that does not name exactly the group's units by ID, or
+  that changes the group's category or country (field `spec.units` or `spec`), or its
+  `virtual` (field `spec.virtual`: use `Materialize` and `Dematerialize`), or that
+  gives a unit a `position` (field `spec.units[i].position`: a replacement keeps each
+  unit where DCS has it);
+- a `PutStatic` revision that changes the static's country (field `spec.country`).
+
+**Coalitions.** A `GroupSpec` or `StaticSpec` names a country, not a coalition. DCS
+takes the coalition from the country, and the mission says which coalition holds each
+country (PRIOR, [ADR 0028](adr/0028-coalitions-from-objects-and-countries.md)). To
+place a neutral object, give it a country that the theater's mission template lists
+under the neutral coalition. The World service shows the coalition the mission gives
+the country.
 
 `ClearDebris` removes wrecks, craters and debris in a volume. A `Column` is a square on
 the map that clears at every height and needs no terrain height. A `Sphere` and a
@@ -301,7 +369,7 @@ always send the same fields for one event type.
 |---|---|
 | `GetServerStatus` | Health verdict, sim state, loaded theater, achieved sampling periods, overhead, queues, store size, backups, DCS IDs left |
 | `SetNextMission` | Theater, start time, typed weather, briefing text, briefing images and airports with dynamic spawn for the next load |
-| `SetMissionFile`, `ListMissionFiles` | Images and sounds the campaign packs into its missions: briefing images, sounds for `PlaySound`, pictures, broadcasts and the template's triggers, and kneeboard pages |
+| `SetMissionFile`, `ListMissionFiles` | Images and sounds the campaign packs into its missions: briefing images, sounds for `DoEffect` `sound`, pictures, broadcasts and the template's triggers, and kneeboard pages |
 | `Reload` | Write the campaign's mission and load it; the campaign is restored after the load |
 
 ### PlayersService (`players.proto`)
@@ -309,15 +377,33 @@ always send the same fields for one event type.
 | Call | Purpose |
 |---|---|
 | `ListPlayers`, `ListOccupancy` | Players, and who sat in which unit when |
-| `SendMessage`, `PlaySound`, `SendChat` | Messages to an audience |
+| `SendMessage`, `SendChat` | Messages to an audience. `SendChat` also reaches one connected player by key |
 | `PutMark`, `PutDrawing` | F10 map marks and typed drawings |
 | `PutMenuItem` | F10 radio menu items; selecting a command gives a `MenuEvent` |
 | `PutMarkupGroup`, `RemoveMarkupGroup`, `ReplaceMarkupGroup`, `ListMarkupGroups` | Markup groups |
 | `RemovePlayerMark` | Remove a mark the platform does not hold, such as a player's; an effect |
-| `ErasePlayer` | Erase one player's records, or move them to a new key; admin |
+| `PlaySound` | Not built: fails with `UNIMPLEMENTED`. Play a sound with `DoEffect` `sound` |
+| `ErasePlayer` | Not built: fails with `UNIMPLEMENTED`. It would erase one player's records, or move them to a new key; admin |
 
 A player key is derived from the ID DCS gives each client. It stays the same across
 sessions, names and campaigns.
+
+A `PlayerEvent` of kind `ENTER_UNIT` or `LEAVE_UNIT` names the unit and the `seat`,
+from 0 for the first crew station. A move to another crew station of the same
+aircraft is a `LEAVE_UNIT` of the old seat, then an `ENTER_UNIT` of the new seat, both
+with the same `unit_id`. The agent reports seat N - 1 for a slot ID that ends in `_N`
+(PRIOR: a multi-crew seat's slot ID is the pilot slot's ID with `_N` appended;
+[spec/records.md](../spec/records.md), "Layout: PLAYER"). The sidecar reads the same
+suffix when the record carries no seat. A seat change on a running server is
+UNVERIFIED.
+
+`SendChat` with a `player_key` sends to that player's connection, so it reaches a
+connected player who holds no slot. `SendMessage` reaches everyone, a coalition, or
+the players in a group or unit; menu items and marks reach no finer than a group. So
+`SendChat` is the call for one player before they take a slot. That the client shows
+such a chat line is UNVERIFIED. A key the server does not know fails with
+`NOT_FOUND`, and a player who is not connected with `FAILED_PRECONDITION`, both with
+reason `PLAYER_NOT_FOUND`.
 
 ### ModerationService (`moderation.proto`), admin only
 
@@ -330,14 +416,18 @@ moves").
 
 | Call | Purpose |
 |---|---|
-| `RegisterSchema` | Declare your own event type or component, with a schema version |
-| `PublishEvent` | Write your own event into the event log |
-| `PutData`, `GetData` | Your own data in the campaign store |
+| `RegisterSchema` | Not built: fails with `UNIMPLEMENTED`. It would declare your own event type or component, with a schema version |
+| `PublishEvent` | Not built: fails with `UNIMPLEMENTED`. It would write your own event into the event log |
+| `PutData`, `GetData` | Not built: fail with `UNIMPLEMENTED`. They would keep your own data in the campaign store |
 | `RegisterLua`, `RemoveLua`, `ListLua`, `InvokeLua` | Named Lua chunks installed at every mission start; admin to register |
 | `EvalLua` | Run Lua once in the server state; admin |
 
 Lua calls need `[lua] raw = true` in the agent's settings on the server; otherwise they
 fail with `RAW_LUA_OFF`. No API call can turn it on.
+
+Until `PutData` and `GetData` are built, keep data about one group in its
+`components`: `PutGroup` stores them with the group, and the World service returns them
+on the `Group`. Keep data about the campaign as a whole in the controller's own storage.
 
 ## World: list, then watch
 
@@ -369,7 +459,25 @@ oldest kept, or `live_only` for the newest. Sequence numbers are per campaign. S
 sequence of each event you handle with its `campaign_id`. On reconnect, subscribe to
 that campaign after it.
 
-A `Gap` event says events in a span of time were lost; `lost` counts them. Mark what
+A resume with `after_sequence` returns only events with a higher sequence number, in
+order, and every kept one of them that passes the filter. The server gives each number
+to one event only, and never again. With the store on (`[store] enabled`, the default)
+that holds across sidecar restarts. With the store off, the history is in memory and
+starts again at each sidecar start. So a resume after the last sequence you processed,
+in the same history, never repeats an event
+([spec/persistence.md](../spec/persistence.md), "Event history"). When events after
+`after_sequence` are no longer all kept, the call fails with `SEQUENCE_EXPIRED`.
+
+With the store off, a sidecar restart loses every campaign. A stored campaign ID then
+fails with `CAMPAIGN_NOT_FOUND`: start a new campaign. The server log starts again at
+1, so read it from 0 after a restart. A resume with an `after_sequence` past the
+newest event fails with `INVALID_FIELD` on `after_sequence`. Once the new server log
+has passed your stored sequence, nothing tells you it started again: a controller
+that reads the server log with the store off notices a sidecar restart itself, for
+example when its connection drops.
+
+A `Gap` event says events in a span of time were lost; `lost` counts them. Before the
+sidecar has read a live `FRAME`, its `from.wall` and `to.wall` are unset. Mark what
 overlaps the span as incomplete, and read the world again for what matters. The
 agent's dropped events also force a full enumeration in DCS, so the world catches up on
 its own. A `LifecycleEvent` reports a sim state change, including `SIM_STATE_HUNG` when

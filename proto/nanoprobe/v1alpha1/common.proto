@@ -34,8 +34,9 @@ message Attitude {
 // `agent_boot` together with `mission_generation`.
 message Stamp {
   // Wall-clock time: the agent's DCS real time plus the offset the server
-  // measures (spec/records.md, "Stamps"). An estimate for what happened
-  // while the server was not attached.
+  // measures again at each live frame (spec/records.md, "Stamps"). An
+  // estimate: it can go backward from one stamp to the next. Order events by
+  // `sequence`, and stamps within one run by `frame`, not by `wall`.
   google.protobuf.Timestamp wall = 1;
   // Model time in the mission, seconds.
   double model_time = 2;

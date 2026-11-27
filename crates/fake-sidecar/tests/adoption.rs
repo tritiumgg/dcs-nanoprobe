@@ -12,6 +12,7 @@ use nanoprobe_proto::v1alpha1::commands_service_client::CommandsServiceClient;
 use nanoprobe_proto::v1alpha1::events_service_client::EventsServiceClient;
 use nanoprobe_proto::v1alpha1::players_service_client::PlayersServiceClient;
 use nanoprobe_proto::v1alpha1::session_service_client::SessionServiceClient;
+use nanoprobe_proto::v1alpha1::world_service_client::WorldServiceClient;
 use nanoprobe_proto::v1alpha1::{
     self as pb, AcquireLeaseRequest, CreateCampaignRequest, Idempotency, Lease, Write,
 };
@@ -138,6 +139,43 @@ fn t(s: &str) -> Lv {
     Lv::String(s.as_bytes().to_vec())
 }
 
+/// The world revision of campaign `c` now.
+async fn world_revision(ch: &Channel, c: u64) -> u64 {
+    WorldServiceClient::new(ch.clone())
+        .list_world(pb::ListWorldRequest {
+            filter: Some(pb::WorldFilter {
+                campaign_id: c,
+                ..pb::WorldFilter::default()
+            }),
+        })
+        .await
+        .expect("list")
+        .into_inner()
+        .message()
+        .await
+        .expect("page")
+        .expect("a page")
+        .revision
+}
+
+/// Check that a call was refused with `ENTITY_NOT_FOUND` about `id`.
+fn not_found<T: std::fmt::Debug>(r: Result<T, tonic::Status>, id: u64) {
+    let e = r.expect_err("no such entity");
+    assert_eq!(e.code(), Code::NotFound, "{e:?}");
+    let d = nanoprobe_proto::errors::detail(&e).expect("a detail");
+    assert_eq!(d.reason, pb::ErrorReason::EntityNotFound as i32, "{e:?}");
+    assert_eq!(d.entity_id, id);
+}
+
+/// Check that a call was refused with `UNMANAGED_ENTITY` about `id`.
+fn unmanaged<T: std::fmt::Debug>(r: Result<T, tonic::Status>, id: u64) {
+    let e = r.expect_err("an unmanaged entity");
+    assert_eq!(e.code(), Code::FailedPrecondition, "{e:?}");
+    let d = nanoprobe_proto::errors::detail(&e).expect("a detail");
+    assert_eq!(d.reason, pb::ErrorReason::UnmanagedEntity as i32, "{e:?}");
+    assert_eq!(d.entity_id, id);
+}
+
 /// Connect a player and put them in a new unmanaged unit; returns the
 /// object ID once the API shows the player in a unit.
 async fn pilot(hub: &Hub, ch: &Channel, group: u64) -> u64 {
@@ -193,25 +231,171 @@ async fn a_player_in_an_unmanaged_aircraft_enters_a_unit_with_an_id_and_is_subsc
                 && p.unit_id == Some(unit_entity)
     )));
 
-    // The store has no entity for it: the platform's calls find none.
+    // The store has no entity for it: every call that changes a spec or an
+    // order is refused with UNMANAGED_ENTITY, naming the entity.
     let mut commands = CommandsServiceClient::new(ch.clone());
-    let e = commands
-        .remove_entity(pb::RemoveEntityRequest {
-            write: write(&l, "rm", c),
-            entity_id: group_entity,
-        })
-        .await
-        .expect_err("not managed");
-    assert_eq!(e.code(), Code::NotFound);
+    let before = world_revision(&ch, c).await;
+    unmanaged(
+        commands
+            .remove_entity(pb::RemoveEntityRequest {
+                write: write(&l, "rm", c),
+                entity_id: group_entity,
+            })
+            .await,
+        group_entity,
+    );
+    unmanaged(
+        commands
+            .remove_entity(pb::RemoveEntityRequest {
+                write: write(&l, "rm-unit", c),
+                entity_id: unit_entity,
+            })
+            .await,
+        unit_entity,
+    );
+    let hold = Some(pb::Order {
+        intent: Some(pb::order::Intent::Hold(pb::HoldOrder {})),
+    });
+    unmanaged(
+        commands
+            .set_order(pb::SetOrderRequest {
+                write: write(&l, "order", c),
+                group_id: group_entity,
+                order: hold,
+            })
+            .await,
+        group_entity,
+    );
+    unmanaged(
+        commands
+            .set_options(pb::SetOptionsRequest {
+                write: write(&l, "options", c),
+                group_id: group_entity,
+                options: [(0, prost_types::Value::from(0.0))].into(),
+            })
+            .await,
+        group_entity,
+    );
+    unmanaged(
+        commands
+            .materialize(pb::MaterializeRequest {
+                write: write(&l, "mat", c),
+                entity_ids: vec![group_entity],
+            })
+            .await,
+        group_entity,
+    );
+    unmanaged(
+        commands
+            .dematerialize(pb::DematerializeRequest {
+                write: write(&l, "demat", c),
+                entity_ids: vec![group_entity],
+            })
+            .await,
+        group_entity,
+    );
+    unmanaged(
+        commands
+            .resolve_member(pb::ResolveMemberRequest {
+                write: write(&l, "resolve", c),
+                unit: unit_entity,
+                resolution: pb::Resolution::Dead as i32,
+            })
+            .await,
+        unit_entity,
+    );
+    unmanaged(
+        commands
+            .set_lost_policy(pb::SetLostPolicyRequest {
+                write: write(&l, "lost", c),
+                group_id: group_entity,
+                policy: pb::LostPolicy::Report as i32,
+            })
+            .await,
+        group_entity,
+    );
+    unmanaged(
+        commands
+            .put_group(pb::PutGroupRequest {
+                write: write(&l, "put", c),
+                group_id: group_entity,
+                spec: Some(pb::GroupSpec {
+                    country: 2,
+                    category: pb::GroupCategory::Ground as i32,
+                    units: vec![pb::UnitSpec {
+                        id: unit_entity,
+                        r#type: "M-113".into(),
+                        position: Some(pb::Position {
+                            theater: "Caucasus".into(),
+                            north: -290_000.0,
+                            east: 680_000.0,
+                            alt: 0.0,
+                        }),
+                        ..pb::UnitSpec::default()
+                    }],
+                    ..pb::GroupSpec::default()
+                }),
+                order: None,
+            })
+            .await,
+        group_entity,
+    );
+    // An entity the campaign never had is still not found.
     let e = commands
         .set_order(pb::SetOrderRequest {
-            write: write(&l, "order", c),
-            group_id: group_entity,
+            write: write(&l, "order-none", c),
+            group_id: 999_999,
+            order: Some(pb::Order {
+                intent: Some(pb::order::Intent::Hold(pb::HoldOrder {})),
+            }),
+        })
+        .await
+        .expect_err("no such group");
+    assert_eq!(e.code(), Code::NotFound);
+    // The refused calls wrote nothing.
+    assert_eq!(world_revision(&ch, c).await, before);
+
+    // An attack order cannot target an adopted group yet: the target is not
+    // found, and the error names it.
+    let attacker = commands
+        .put_group(pb::PutGroupRequest {
+            write: write(&l, "attacker", c),
+            group_id: 0,
+            spec: Some(pb::GroupSpec {
+                country: 2,
+                category: pb::GroupCategory::Ground as i32,
+                units: vec![pb::UnitSpec {
+                    r#type: "M-113".into(),
+                    position: Some(pb::Position {
+                        theater: "Caucasus".into(),
+                        north: -290_000.0,
+                        east: 680_000.0,
+                        alt: 0.0,
+                    }),
+                    ..pb::UnitSpec::default()
+                }],
+                ..pb::GroupSpec::default()
+            }),
             order: None,
         })
         .await
-        .expect_err("not managed");
-    assert_ne!(e.code(), Code::Ok);
+        .expect("a managed group")
+        .into_inner()
+        .group_id;
+    not_found(
+        commands
+            .set_order(pb::SetOrderRequest {
+                write: write(&l, "attack", c),
+                group_id: attacker,
+                order: Some(pb::Order {
+                    intent: Some(pb::order::Intent::Attack(pb::AttackOrder {
+                        target_id: group_entity,
+                    })),
+                }),
+            })
+            .await,
+        group_entity,
+    );
     // DCS still holds the unit: the reconciler never destroys it.
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(fake(&hub, |s| s.binding_of(object)).is_some());
@@ -229,6 +413,98 @@ async fn a_player_in_an_unmanaged_aircraft_enters_a_unit_with_an_id_and_is_subsc
         })
         .await;
     assert!(r.is_ok(), "{r:?}");
+
+    // A menu item given to the adopted group.
+    let item = PlayersServiceClient::new(ch.clone())
+        .put_menu_item(pb::PutMenuItemRequest {
+            write: write(&l, "menu", c),
+            audience: Some(pb::Audience {
+                to: Some(pb::audience::To::GroupId(group_entity)),
+            }),
+            text: "Request".into(),
+            ..pb::PutMenuItemRequest::default()
+        })
+        .await
+        .expect("a menu item")
+        .into_inner()
+        .item_id;
+    let stored = |hub: &Hub| {
+        hub.lock().campaigns[&c]
+            .store
+            .marker(nanoprobe_sidecar::ids::EntityId(item))
+            .is_some_and(|m| !m.removed)
+    };
+    assert!(stored(&hub));
+
+    // The unit leaves DCS: its adoption ends, and so does its group's, which
+    // had only this unit. The group's ID is then not found.
+    fake(&hub, |s| s.kill(object));
+    let mut n = 0;
+    until(|| {
+        n += 1;
+        let mut commands = commands.clone();
+        let key = format!("order-after-{n}");
+        let w = write(&l, &key, c);
+        async move {
+            let r = commands
+                .set_order(pb::SetOrderRequest {
+                    write: w,
+                    group_id: group_entity,
+                    order: Some(pb::Order {
+                        intent: Some(pb::order::Intent::Hold(pb::HoldOrder {})),
+                    }),
+                })
+                .await;
+            r.is_err_and(|e| e.code() == Code::NotFound)
+        }
+    })
+    .await;
+    not_found(
+        commands
+            .set_order(pb::SetOrderRequest {
+                write: write(&l, "order-gone", c),
+                group_id: group_entity,
+                order: Some(pb::Order {
+                    intent: Some(pb::order::Intent::Hold(pb::HoldOrder {})),
+                }),
+            })
+            .await,
+        group_entity,
+    );
+    // The group's menu item stays stored while the group is not adopted.
+    assert!(stored(&hub));
+
+    // The player takes another unit of the same DCS group: the unit gets a
+    // new ID, and the group its old one, unmanaged again, with its item.
+    fake(&hub, |s| s.client_slot(2, 2, "m2"));
+    let second = fake(&hub, |s| s.birth_client_unit_in("m2", 77, "F-16C_50"));
+    until(|| async { fake(&hub, |s| s.binding_of(second)).is_some_and(|(u, _)| u != 0) }).await;
+    let (second_unit, second_group) = fake(&hub, |s| s.binding_of(second)).expect("a row");
+    assert_ne!(second_unit, unit_entity);
+    assert_eq!(second_group, group_entity);
+    unmanaged(
+        commands
+            .set_order(pb::SetOrderRequest {
+                write: write(&l, "order-again", c),
+                group_id: group_entity,
+                order: Some(pb::Order {
+                    intent: Some(pb::order::Intent::Hold(pb::HoldOrder {})),
+                }),
+            })
+            .await,
+        group_entity,
+    );
+    // The first unit's ID does not come back.
+    not_found(
+        commands
+            .remove_entity(pb::RemoveEntityRequest {
+                write: write(&l, "rm-first-unit", c),
+                entity_id: unit_entity,
+            })
+            .await,
+        unit_entity,
+    );
+    assert!(stored(&hub));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

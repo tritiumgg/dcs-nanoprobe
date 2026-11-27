@@ -283,7 +283,7 @@ impl Reconciler {
             // An item that waits for its audience is added when it can be and
             // goes on top; the items above it are not held back, since its
             // group may never bind (spec/world.md, "Redraw order").
-            if m.scope == scope::GROUP && !self.is_bound(EntityId(m.target)) {
+            if m.scope == scope::GROUP && !self.is_bound(store, EntityId(m.target)) {
                 continue;
             }
             let body = match &m.spec {
@@ -586,7 +586,7 @@ impl Reconciler {
         let Body::Message { scope, target, .. } = &body else {
             return None;
         };
-        if !self.effect_ready(store) || !self.scope_bound(*scope, *target) {
+        if !self.effect_ready(store) || !self.scope_bound(store, *scope, *target) {
             return None;
         }
         let key = (self.epoch, self.next_seq);

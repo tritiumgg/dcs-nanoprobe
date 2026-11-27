@@ -61,7 +61,12 @@ message Campaign {
   repeated string theaters = 4;
   // The one loaded now, empty unless active.
   string loaded_theater = 5;
-  // The campaign's date and time.
+  // The campaign's date and time. For the active campaign: the date and
+  // start time its running mission was written with, plus the model time
+  // since. For another, or the active one while no mission of its own runs:
+  // the clock its record holds. The record takes it at creation, checkpoint,
+  // reload, suspend, finish, a switch to another campaign, a DCS restart and
+  // a sidecar stop.
   google.protobuf.Timestamp clock = 6;
   uint32 platform_schema = 7;
   // Author component schema versions by name.

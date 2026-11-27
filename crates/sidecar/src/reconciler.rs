@@ -3023,7 +3023,7 @@ impl Reconciler {
         unit: EntityId,
         life_percent: f64,
     ) -> Option<(u64, u64)> {
-        if !self.effect_ready(store) || !self.is_bound(unit) {
+        if !self.effect_ready(store) || !self.is_bound(store, unit) {
             return None;
         }
         let key = (self.epoch, self.next_seq);
@@ -3042,7 +3042,7 @@ impl Reconciler {
         target: u64,
         file: &str,
     ) -> Option<(u64, u64)> {
-        if !self.effect_ready(store) || !self.scope_bound(scope, target) {
+        if !self.effect_ready(store) || !self.scope_bound(store, scope, target) {
             return None;
         }
         let key = (self.epoch, self.next_seq);
@@ -3065,7 +3065,7 @@ impl Reconciler {
         let Body::Picture { scope, target, .. } = &body else {
             return None;
         };
-        if !self.effect_ready(store) || !self.scope_bound(*scope, *target) {
+        if !self.effect_ready(store) || !self.scope_bound(store, *scope, *target) {
             return None;
         }
         let key = (self.epoch, self.next_seq);
@@ -3120,8 +3120,8 @@ impl Reconciler {
 
     /// Whether a scope's target is something DCS can be asked about: any
     /// scope but `GROUP` and `UNIT`, or an entity DCS holds an object of.
-    fn scope_bound(&self, scope: u32, target: u64) -> bool {
-        !matches!(scope, 3 | 4) || self.is_bound(EntityId(target))
+    fn scope_bound(&self, store: &Store, scope: u32, target: u64) -> bool {
+        !matches!(scope, 3 | 4) || self.is_bound(store, EntityId(target))
     }
 
     /// Read a live group's or static's state from DCS: a `CAPTURE`, a query.
@@ -3142,11 +3142,11 @@ impl Reconciler {
     }
 
     /// Whether DCS holds an object of the unit, group or static.
-    pub fn is_bound(&self, entity: EntityId) -> bool {
+    pub fn is_bound(&self, store: &Store, entity: EntityId) -> bool {
         self.binding
             .values()
             .any(|r| r.unit == entity || r.group == entity)
-            || self.is_adopted(entity)
+            || self.is_adopted(store, entity)
     }
 
     /// How an effect or a query this reconciler sent ended, by the

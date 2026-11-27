@@ -53,6 +53,43 @@ use nanoprobe_transport::codec::{Lv, Writer};
 /// The service.
 pub struct Commands(pub Arc<Hub>);
 
+/// `out`, with an `ENTITY_NOT_FOUND` about one of `subjects` turned into
+/// `UNMANAGED_ENTITY` when the sidecar adopted that entity: an adopted unit
+/// or group is bound in DCS and has no entity in the store, so a call that
+/// changes its spec or order finds none (spec/world.md, "Managed and
+/// unmanaged").
+fn managed_only<T>(
+    g: &mut Inner,
+    c: u64,
+    subjects: &[u64],
+    out: Result<T, Status>,
+) -> Result<T, Status> {
+    let Err(e) = &out else { return out };
+    let Some(d) = nanoprobe_proto::errors::detail(e) else {
+        return out;
+    };
+    if e.code() != Code::NotFound
+        || d.reason != ErrorReason::EntityNotFound as i32
+        || !subjects.contains(&d.entity_id)
+    {
+        return out;
+    }
+    let id = d.entity_id;
+    if g.with_rec(c, |rec, store, _| rec.is_adopted(store, EntityId(id))) != Some(true) {
+        return out;
+    }
+    Err(status(
+        Code::FailedPrecondition,
+        ErrorReason::UnmanagedEntity,
+        format!(
+            "entity {id} is an unmanaged unit or group a player occupies; \
+             it takes effects, marks, drawings and menu items, not a spec or an order"
+        ),
+        id,
+        "",
+    ))
+}
+
 pub(crate) fn store_error(e: StoreError) -> Status {
     match e {
         StoreError::NoSuchEntity(id) => not_found(id.0),
@@ -1678,13 +1715,13 @@ pub(crate) fn scope_of(
             // An effect may name an adopted unit or group, which the store
             // holds no row of.
             let adopted = g
-                .with_rec(c, |rec, _, _| rec.is_adopted(id))
+                .with_rec(c, |rec, store, _| rec.is_adopted(store, id))
                 .unwrap_or(false);
             if !known && !adopted {
                 return Err(not_found(target));
             }
             let bound = g
-                .with_rec(c, |rec, _, _| rec.is_bound(id))
+                .with_rec(c, |rec, store, _| rec.is_bound(store, id))
                 .ok_or_else(dcs_not_ready)?;
             if !bound {
                 return Err(status(
@@ -1827,14 +1864,14 @@ fn damage_start(g: &mut Inner, c: u64, d: &pb::Damage) -> Result<(u64, u64), Sta
     }
     let unit = EntityId(d.unit_id);
     let adopted = g
-        .with_rec(c, |rec, _, _| rec.is_adopted(unit))
+        .with_rec(c, |rec, store, _| rec.is_adopted(store, unit))
         .unwrap_or(false);
     let slot = g.campaigns.get(&c).expect("resolved campaign");
     if slot.store.unit(unit).is_none() && !adopted {
         return Err(not_found(d.unit_id));
     }
     let bound = g
-        .with_rec(c, |rec, _, _| rec.is_bound(unit))
+        .with_rec(c, |rec, store, _| rec.is_bound(store, unit))
         .ok_or_else(dcs_not_ready)?;
     if !bound {
         return Err(status(
@@ -1859,7 +1896,7 @@ fn capture_start(g: &mut Inner, c: u64, r: &CaptureRequest) -> Result<(u64, u64)
         return Err(not_found(r.entity_id));
     }
     let bound = g
-        .with_rec(c, |rec, _, _| rec.is_bound(id))
+        .with_rec(c, |rec, store, _| rec.is_bound(store, id))
         .ok_or_else(dcs_not_ready)?;
     if !bound {
         return Err(status(
@@ -1993,7 +2030,10 @@ impl CommandsService for Commands {
                     need: Need::Campaign,
                 },
                 &hashed,
-                |g: &mut Inner, c: u64| put_group_with_presets(g, c, &r, &presets).map(|x| (x, c)),
+                |g: &mut Inner, c: u64| {
+                    let out = put_group_with_presets(g, c, &r, &presets);
+                    managed_only(g, c, &[r.group_id], out).map(|x| (x, c))
+                },
             )
             .await?;
         Ok(Response::new(resp))
@@ -2099,14 +2139,32 @@ impl CommandsService for Commands {
         &self,
         req: Request<SetOrderRequest>,
     ) -> Result<Response<SetOrderResponse>, Status> {
-        changing!(self, req, "SetOrder", Need::Campaign, set_order)
+        changing!(
+            self,
+            req,
+            "SetOrder",
+            Need::Campaign,
+            |g: &mut Inner, c, r: &SetOrderRequest| {
+                let out = set_order(g, c, r);
+                managed_only(g, c, &[r.group_id], out)
+            }
+        )
     }
 
     async fn set_options(
         &self,
         req: Request<SetOptionsRequest>,
     ) -> Result<Response<SetOptionsResponse>, Status> {
-        changing!(self, req, "SetOptions", Need::Campaign, set_options)
+        changing!(
+            self,
+            req,
+            "SetOptions",
+            Need::Campaign,
+            |g: &mut Inner, c, r: &SetOptionsRequest| {
+                let out = set_options(g, c, r);
+                managed_only(g, c, &[r.group_id], out)
+            }
+        )
     }
 
     async fn materialize(
@@ -2119,7 +2177,8 @@ impl CommandsService for Commands {
             "Materialize",
             Need::Active,
             |g: &mut Inner, c, r: &MaterializeRequest| {
-                authority(g, c, &r.entity_ids, Authority::Sim)
+                let out = authority(g, c, &r.entity_ids, Authority::Sim);
+                managed_only(g, c, &r.entity_ids, out)
                     .map(|revision| MaterializeResponse { revision })
             }
         )
@@ -2135,7 +2194,8 @@ impl CommandsService for Commands {
             "Dematerialize",
             Need::Active,
             |g: &mut Inner, c, r: &DematerializeRequest| {
-                authority(g, c, &r.entity_ids, Authority::Campaign)
+                let out = authority(g, c, &r.entity_ids, Authority::Campaign);
+                managed_only(g, c, &r.entity_ids, out)
                     .map(|revision| DematerializeResponse { revision })
             }
         )
@@ -2145,14 +2205,32 @@ impl CommandsService for Commands {
         &self,
         req: Request<RemoveEntityRequest>,
     ) -> Result<Response<RemoveEntityResponse>, Status> {
-        changing!(self, req, "RemoveEntity", Need::Campaign, remove_entity)
+        changing!(
+            self,
+            req,
+            "RemoveEntity",
+            Need::Campaign,
+            |g: &mut Inner, c, r: &RemoveEntityRequest| {
+                let out = remove_entity(g, c, r);
+                managed_only(g, c, &[r.entity_id], out)
+            }
+        )
     }
 
     async fn resolve_member(
         &self,
         req: Request<ResolveMemberRequest>,
     ) -> Result<Response<ResolveMemberResponse>, Status> {
-        changing!(self, req, "ResolveMember", Need::Campaign, resolve_member)
+        changing!(
+            self,
+            req,
+            "ResolveMember",
+            Need::Campaign,
+            |g: &mut Inner, c, r: &ResolveMemberRequest| {
+                let out = resolve_member(g, c, r);
+                managed_only(g, c, &[r.unit], out)
+            }
+        )
     }
 
     async fn set_lost_policy(
@@ -2165,7 +2243,10 @@ impl CommandsService for Commands {
             req,
             "SetLostPolicy",
             Need::Campaign,
-            move |g: &mut Inner, c, r: &SetLostPolicyRequest| { lost_policy(g, c, r, &cfg) }
+            move |g: &mut Inner, c, r: &SetLostPolicyRequest| {
+                let out = lost_policy(g, c, r, &cfg);
+                managed_only(g, c, &[r.group_id], out)
+            }
         )
     }
 

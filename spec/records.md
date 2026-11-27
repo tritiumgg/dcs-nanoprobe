@@ -40,13 +40,21 @@ Every record the agent writes in a DCS process has a number, counted from 1 thro
 With the agent's boot the number names a record for good, which is how a sidecar drops
 what it reads twice (spec/transport.md).
 
-**Wall-clock time.** The agent stamps DCS real time, not wall time. The sidecar keeps,
-per agent boot, the difference between its own wall clock and the `real_time` of the
-`FRAME` records it reads with `replay` 0, and gives every record the wall time of its
-`FRAME`'s `real_time` plus that difference. A replayed record therefore gets the time
-it was made, not the time it arrived. The difference is measured once the sidecar
-attaches, so for records made before that the wall time is an estimate, good to the
-drift of the two clocks.
+**Wall-clock time.** The agent stamps DCS real time, not wall time. At every `FRAME`
+it reads with `replay` 0, the sidecar measures an offset again: its own wall clock at
+the read minus the frame's `real_time`. It gives every record the wall time of its
+`FRAME`'s `real_time` plus the offset of the last such `FRAME`. A replayed record
+therefore gets about the time it was made, not the time it arrived. Before the sidecar
+has read a `FRAME` with `replay` 0, a record gets the sidecar's wall clock at the read.
+The sidecar keeps the last offset across agent boots, so a record replayed before the
+first live `FRAME` of its DCS process gets an offset measured in an earlier process.
+
+Each offset holds the delay between the agent's write and the sidecar's read, and the
+sidecar's wall clock can be set back. So the offset changes from frame to frame, and
+`wall` is an estimate. It can go backward from one stamp to the next. Order comes from
+the event `sequence`, and within one run from `frame`; never from `wall`. A `Gap`
+event's `from` and `to` stamps carry no wall time until the sidecar has read a `FRAME`
+with `replay` 0.
 
 A record made in a callback outside a frame (`onMissionLoadBegin`, `onSimulationStart`,
 `onSimulationStop`) carries the frame number of the last frame and the real and model

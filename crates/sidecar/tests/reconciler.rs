@@ -2159,10 +2159,50 @@ fn markers_of_an_adopted_group_are_removed_when_a_mission_load_ends_the_adoption
     w.sim.load_mission();
     w.tick().unwrap();
     w.tick().unwrap();
-    assert!(!w.rec.is_adopted(EntityId(group)));
+    assert!(!w.rec.is_adopted(&w.store, EntityId(group)));
     assert!(w.store.marker(sub).unwrap().removed);
     assert!(w.store.marker(child).unwrap().removed);
     assert!(!w.store.marker(other).unwrap().removed, "other scopes stay");
+}
+
+/// An adoption counts only in the scope it was made in: once the store
+/// records another mission, the unit and group are neither adopted nor
+/// bound, even before a step drops the rows.
+#[test]
+fn an_adoption_of_an_earlier_scope_is_not_adopted_before_the_step_drops_it() {
+    use nanoprobe_sidecar::ids::EntityId;
+    use nanoprobe_sidecar::players::Unmanaged;
+    use nanoprobe_sidecar::store::Loaded;
+
+    let mut w = World::new(1, 0, LostPolicy::Report);
+    w.settle().unwrap();
+    let (unit, group) = w
+        .rec
+        .adopt(
+            &mut w.store,
+            &mut w.sim,
+            &Unmanaged {
+                object: 90_001,
+                group: 90_002,
+                entity: 0,
+                group_entity: 0,
+            },
+        )
+        .expect("adopted");
+    assert!(w.rec.is_adopted(&w.store, EntityId(unit)));
+    assert!(w.rec.is_adopted(&w.store, EntityId(group)));
+    assert!(w.rec.is_bound(&w.store, EntityId(unit)));
+
+    let now = w.store.loaded().expect("a mission").clone();
+    w.store.set_loaded(Loaded {
+        mission_gen: now.mission_gen + 1,
+        ..now
+    });
+    assert!(!w.rec.adopted().is_empty(), "no step has dropped the rows");
+    for id in [unit, group] {
+        assert!(!w.rec.is_adopted(&w.store, EntityId(id)));
+        assert!(!w.rec.is_bound(&w.store, EntityId(id)));
+    }
 }
 
 /// A rebuilt reconciler (a sidecar restart) removes the markers of an adopted

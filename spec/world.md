@@ -178,12 +178,30 @@ observed and reported, never reconciled, ordered or destroyed by the reconciler.
 The sidecar adopts the units players occupy, and the group of each, with a new
 `EntityId` and `BIND` (spec/commands.md). A controller may send an adopted unit or
 group an effect, and may give an adopted group marks, drawings and menu items. Other
-unmanaged objects are observed and reported with no `EntityId`. An adoption lasts for
-the agent's boot and the mission generation; after a sidecar restart the sidecar reads
-it back from the agent's `OBJECT` records. When an adoption ends, the sidecar removes
-from the store every mark, drawing and menu item whose target is that group, as a
-journalled removal: a player's group ends with its generation, and so do the items
-given to it.
+unmanaged objects are observed and reported with no `EntityId`. Neither has an entity
+in the store, so the World service lists neither. A unit's adoption lasts while DCS
+holds the unit, within one agent boot, mission generation and campaign: an
+`OBJECT_GONE` for the unit ends it. A group's adoption lasts while one of its adopted
+units does. A unit's `EntityId` is never adopted again. A group's is: a player who
+takes another unit of the same DCS group in the same agent boot, mission generation
+and campaign brings the group back under its old `EntityId` (UNVERIFIED that DCS keeps
+a group's ID across a respawn). After a sidecar restart the sidecar reads the
+adoptions back from the agent's `OBJECT` records; until then an adopted ID is
+`ENTITY_NOT_FOUND`.
+
+The marks, drawings and menu items given to an adopted group stay in the store while
+the group's adoption has ended by `OBJECT_GONE`, and belong to it again when it is
+adopted again. The sidecar sends them to DCS only once: it does not send them again at
+the new adoption (UNVERIFIED whether DCS still shows them then). When the agent boot,
+mission generation or campaign changes, the sidecar removes from the store every
+mark, drawing and menu item whose target is an adopted group, as a journalled
+removal: a player's group ends with its generation, and so do the items given to it.
+
+A `PutGroup`, `SetOrder`, `SetOptions`, `Materialize`, `Dematerialize`, `RemoveEntity`,
+`ResolveMember` or `SetLostPolicy` whose subject is a unit or group adopted now fails
+with `UNMANAGED_ENTITY` (spec/errors.md). An ID that is not adopted now is
+`ENTITY_NOT_FOUND`. An attack order's target is a store entity: an adopted unit or
+group as `target_id` is `ENTITY_NOT_FOUND`.
 
 ## Positions and theaters
 

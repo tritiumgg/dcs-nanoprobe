@@ -370,7 +370,8 @@ message ImageList {
 enum MissionFileKind {
   MISSION_FILE_KIND_UNSPECIFIED = 0;
   // In the mission's resources (`l10n/DEFAULT/`): briefing images, and
-  // files PlaySound, Picture, a broadcast and the template's triggers use.
+  // files the `sound` and `picture` effects, a broadcast and the
+  // template's triggers use.
   MISSION_FILE_KIND_MISSION = 1;
   // A kneeboard page for every aircraft (`KNEEBOARD/IMAGES/`). An image.
   // Shown in a UH-1H cockpit (LIVE).
