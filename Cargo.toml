@@ -36,6 +36,15 @@ panic = "unwind"
 # with the build's PDB (`cargo xtask symbolize`). They do not change the code.
 debug = "line-tables-only"
 
+# Full debug info in every test binary and dependency fills tens of gigabytes
+# of target/. Line tables keep file and line numbers in the backtrace frames of
+# workspace crates. Dependencies carry no debug info.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 # The agent is a DLL in DCS's process doing raw FFI into Lua.
 [workspace.lints.rust]
 missing_docs = "warn"

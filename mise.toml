@@ -60,6 +60,10 @@ gradle = "9.9.1"
 # run on the rustup `nightly` toolchain, which `mise run nightly` installs.
 "cargo:cargo-fuzz" = { version = "0.13.2", os = ["linux", "macos"] }
 
+# Removal of stale build output (`mise run sweep`). CI on Linux installs it but
+# never runs it. A Windows host installs it by hand or goes without.
+"cargo:cargo-sweep" = { version = "0.8.0", os = ["linux", "macos"] }
+
 # Host builds pass --no-default-features: it turns off the agent's dcs-lua
 # feature, which links DCS's lua.dll. A machine without DCS has none.
 
@@ -78,6 +82,16 @@ run = "cargo test --workspace --no-default-features"
 [tasks.tmpleak]
 description = "Run the workspace tests and fail if they leave a temp folder or a process"
 run = "sh tools/tmpleak.sh"
+
+# Cargo never removes old build output, so target/ grows without bound. The
+# sweep reaches every target folder below target/, and leaves target/symbols.
+# The fuzz workspace builds into its own target folder.
+[tasks.sweep]
+description = "Remove build output that no build used in 14 days, or that a toolchain rustup no longer lists made"
+run = [
+  "cargo sweep --time 14 . crates/transport/fuzz",
+  "cargo sweep --installed . crates/transport/fuzz",
+]
 
 [tasks.fmt]
 description = "Format every crate"
