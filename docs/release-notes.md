@@ -1,5 +1,51 @@
 # Release notes
 
+## 0.4.0, players in the world
+
+This release breaks controllers and the agent link. Rename the player fields
+([proto/BREAKING.md](../proto/BREAKING.md) lists them), and upgrade the agent and the
+sidecar together. Tested on DCS 2.9.32.30490 (dedicated server under Wine).
+
+### Added
+
+- Player aircraft and their groups appear in `ListWorld`, `WatchWorld` and `QueryArea`
+  as unmanaged entities (`managed` false), with positions in `PositionBatch`.
+  `WorldFilter.managed_only` leaves them out. A watcher gets a `Removal` with the cause
+  `REMOVAL_CAUSE_ADOPTION_ENDED` when the player leaves
+  ([ADR 0056](adr/0056-players-in-the-world.md)).
+- `Unit.flight_state` and `Unit.flight_state_at` say whether a unit is on the ground or
+  in the air, for managed units and player aircraft.
+- `WorldEvent.initiator_state` and `target_state` carry a unit's last known position,
+  speed and flight state on leave, landing, takeoff, crash, death and unit-lost events,
+  so a controller can tell how a flight ended.
+- A player's aircraft or group can be the target of an attack order.
+- `Unit.speed` and `Unit.sampled` are filled from position samples. A watch sends a
+  unit again when it starts or stops moving.
+
+### Changed
+
+- Players are named by the ucid DCS gives them, not by a keyed hash. Every
+  `player_key` field is `ucid`, and `player_keys` is `ucids`, so a player keeps one
+  name across restarts, servers and campaigns.
+- `Ban` and `Unban` take one `ucid` field in place of the choice of key or ucid.
+- The sidecar rewrites the player keys in existing event histories to ucids at its
+  first start. A key it has no ucid for stays as it was.
+- The server store is schema 2 and the campaign store schema 4. Older stores are
+  backed up and migrated at start.
+- `PutGroup`, `SetOrder`, `Capture` and the other calls that change a managed entity
+  fail with `UNMANAGED_ENTITY` on a player's aircraft or group, before the request's
+  other field checks.
+- The agent and the sidecar use transport layout 3.
+
+### Fixed
+
+- Event stamps after a new agent boot use that boot's clock offset, not the previous
+  boot's.
+- The docs and schema comments mark the calls that are not built yet, and name the
+  built alternative where one exists.
+- The controller guide states the route limits, what the World service lists, and
+  that `Stamp.wall` can go backward.
+
 ## 0.3.1
 
 ### Added
