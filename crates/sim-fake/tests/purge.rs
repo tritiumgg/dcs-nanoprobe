@@ -530,11 +530,13 @@ fn drift_destroys_spare_foreign_and_adopted_objects() {
                 group: 77,
                 entity: 0,
                 group_entity: 0,
+                row: Default::default(),
             },
         )
         .expect("adopted");
-    assert!(w.store.unit(EntityId(unit)).is_none());
-    assert!(w.store.group(EntityId(group)).is_none());
+    // Held as adopted, with no spec and no platform name.
+    assert!(w.store.is_adopted(EntityId(unit)));
+    assert!(w.store.is_adopted(EntityId(group)));
     let before = w.store.purge_drops().1;
     let counted = w.rec.counters().orphan_destroys;
     let objects = w.sim.objects().len();
@@ -566,10 +568,11 @@ fn an_adopted_units_death_is_not_counted_as_a_purged_death() {
                 group: 77,
                 entity: 0,
                 group_entity: 0,
+                row: Default::default(),
             },
         )
         .expect("adopted");
-    assert!(w.store.unit(EntityId(unit)).is_none());
+    assert!(w.store.is_adopted(EntityId(unit)));
     ticks(&mut w, 20);
     let deaths = w.rec.counters().purged_deaths;
     let drops = w.store.purge_drops().0;

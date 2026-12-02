@@ -1,7 +1,7 @@
 //! Players and moderation of step S16 through the API on the fake sim:
-//! player keys, the player list and occupancy, player events, menu and world
-//! event attribution, chat to one player, and the Moderation service. No
-//! ucid appears in anything the API returns.
+//! players named by their ucid, the player list and occupancy, player events,
+//! menu and world event attribution, chat to one player, and the Moderation
+//! service.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,23 +22,20 @@ use nanoprobe_proto::v1alpha1::{
     self as pb, AcquireLeaseRequest, Coalition, CreateCampaignRequest, ErrorReason, Idempotency,
     Lease, Write,
 };
-use nanoprobe_sidecar::players::{Ctx, Keyring, Roster};
+use nanoprobe_sidecar::players::Ctx;
 use nanoprobe_sidecar::sim::RawRecord;
 use nanoprobe_sidecar::sim::wire::{Body, Input, lv, moderation};
 use nanoprobe_sim_fake::FakeSim;
 use nanoprobe_transport::records::Player;
-use prost::Message;
 use tonic::transport::Channel;
 use tonic::{Code, Request};
 
-const SECRET: [u8; 32] = [5; 32];
-/// A ucid with the shape DCS gives, which no output may carry.
+/// A ucid with the shape DCS gives.
 const UCID_A: &str = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
 const UCID_B: &str = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
 const UCID_NEVER_SEEN: &str = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
 const UCID_C: &str = "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4";
 const UCID_D: &str = "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5";
-const UCIDS: [&str; 5] = [UCID_A, UCID_B, UCID_C, UCID_D, UCID_NEVER_SEEN];
 
 fn cfg() -> Config {
     Config {
@@ -121,7 +118,7 @@ async fn until_effects(ch: &Channel, l: &Lease, c: u64) {
         let r = players
             .send_chat(pb::SendChatRequest {
                 write: write(l, &format!("probe-{i}"), c),
-                player_key: String::new(),
+                ucid: String::new(),
                 text: "probe".into(),
             })
             .await;
@@ -136,17 +133,9 @@ async fn until_effects(ch: &Channel, l: &Lease, c: u64) {
     panic!("DCS never became ready for effects");
 }
 
-fn keyed(hub: &Hub) {
-    hub.lock().roster = Roster::new(Keyring::from_secret(SECRET));
-}
-
 /// The field an error's detail names.
 fn field(e: &tonic::Status) -> String {
     detail(e).expect("error detail").field
-}
-
-fn key_of(ucid: &str) -> String {
-    Keyring::from_secret(SECRET).key_of(ucid)
 }
 
 async fn players_now(ch: &Channel, offline: bool) -> Vec<pb::Player> {
@@ -177,12 +166,6 @@ fn campaign_events(c: u64) -> pb::EventFilter {
     pb::EventFilter {
         campaign_id: c,
         ..pb::EventFilter::default()
-    }
-}
-
-fn no_ucid(what: &str, text: &str) {
-    for u in UCIDS {
-        assert!(!text.contains(u), "{what} carries a ucid: {text}");
     }
 }
 
@@ -226,18 +209,15 @@ async fn unit_object(hub: &Hub, ch: &Channel, l: &Lease, c: u64) -> (u64, u64) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn keys_follow_the_secret_and_chat_goes_to_a_key() {
+async fn players_are_named_by_the_ucid_and_chat_goes_to_one() {
     let (hub, ch) = in_process(cfg(), fake_config()).await.expect("server");
-    keyed(&hub);
     let l = lease(&ch).await;
     let c = campaign(&ch, &l).await;
     fake(&hub, |s| s.connect_client(2, UCID_A, "Ann", 2));
     until(|| async { players_now(&ch, false).await.len() == 1 }).await;
     let p = &players_now(&ch, false).await[0];
-    // The key is the first 16 bytes of HMAC-SHA-256 under the secret: the
-    // same on a server restarted with the secret, another under another.
-    assert_eq!(p.key, key_of(UCID_A));
-    assert_ne!(p.key, Keyring::from_secret([6; 32]).key_of(UCID_A));
+    // The API names the player by the ucid DCS gave.
+    assert_eq!(p.ucid, UCID_A);
     assert_eq!((p.name.as_str(), p.connected), ("Ann", true));
     assert_eq!(p.coalition, Coalition::Blue as i32);
 
@@ -245,11 +225,11 @@ async fn keys_follow_the_secret_and_chat_goes_to_a_key() {
     let mut players = PlayersServiceClient::new(ch.clone());
     let chat = |k: &str, key: &str| pb::SendChatRequest {
         write: write(&l, k, c),
-        player_key: key.into(),
+        ucid: key.into(),
         text: "welcome".into(),
     };
     let r = players
-        .send_chat(chat("to-ann", &p.key))
+        .send_chat(chat("to-ann", &p.ucid))
         .await
         .expect("chat")
         .into_inner();
@@ -261,9 +241,9 @@ async fn keys_follow_the_secret_and_chat_goes_to_a_key() {
         .ledger()
         .chats
         .contains(&(2, "welcome".into()))));
-    // A key the server never saw is NOT_FOUND.
+    // A ucid the server never saw is NOT_FOUND.
     let e = players
-        .send_chat(chat("to-nobody", &key_of(UCID_NEVER_SEEN)))
+        .send_chat(chat("to-nobody", UCID_NEVER_SEEN))
         .await
         .expect_err("unknown");
     assert_eq!(e.code(), Code::NotFound);
@@ -274,7 +254,7 @@ async fn keys_follow_the_secret_and_chat_goes_to_a_key() {
     let all = players_now(&ch, true).await;
     assert_eq!((all.len(), all[0].connected), (1, false));
     let e = players
-        .send_chat(chat("to-offline", &p.key))
+        .send_chat(chat("to-offline", &p.ucid))
         .await
         .expect_err("offline");
     assert_eq!(e.code(), Code::FailedPrecondition);
@@ -283,7 +263,6 @@ async fn keys_follow_the_secret_and_chat_goes_to_a_key() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn occupancy_and_player_events_attribution() {
     let (hub, ch) = in_process(cfg(), fake_config()).await.expect("server");
-    keyed(&hub);
     let l = lease(&ch).await;
     let c = campaign(&ch, &l).await;
     let (object, unit) = unit_object(&hub, &ch, &l, c).await;
@@ -304,7 +283,7 @@ async fn occupancy_and_player_events_attribution() {
         .into_inner()
         .item_id;
     until(|| async { fake(&hub, |s| s.menu_item(item).is_some()) }).await;
-    let key = key_of(UCID_A);
+    let key = UCID_A.to_owned();
 
     // Connect, take the slot of the unit, chat, rename; the BIRTH of the
     // unit comes after the slot.
@@ -329,7 +308,7 @@ async fn occupancy_and_player_events_attribution() {
     let occ = players
         .list_occupancy(pb::ListOccupancyRequest {
             campaign_id: c,
-            player_key: key.clone(),
+            ucid: key.clone(),
             ..pb::ListOccupancyRequest::default()
         })
         .await
@@ -368,12 +347,12 @@ async fn occupancy_and_player_events_attribution() {
         .collect();
     // No player named: the candidates, by occupancy and connection.
     assert_eq!(menus[0].attribution, pb::MenuAttribution::Audience as i32);
-    assert_eq!(menus[0].player_keys, vec![key.clone()]);
+    assert_eq!(menus[0].ucids, vec![key.clone()]);
     // DCS names connection 2: that player. Connection 9 is no one.
     assert_eq!(menus[1].attribution, pb::MenuAttribution::Selector as i32);
-    assert_eq!(menus[1].player_keys, vec![key.clone()]);
+    assert_eq!(menus[1].ucids, vec![key.clone()]);
     assert_eq!(menus[2].attribution, pb::MenuAttribution::Selector as i32);
-    assert!(menus[2].player_keys.is_empty());
+    assert!(menus[2].ucids.is_empty());
     let worlds: Vec<&pb::WorldEvent> = events
         .iter()
         .filter_map(|e| match &e.body {
@@ -393,14 +372,14 @@ async fn occupancy_and_player_events_attribution() {
             _ => None,
         })
         .expect("an author event");
-    assert_eq!(author.player_keys, vec![key.clone()]);
+    assert_eq!(author.ucids, vec![key.clone()]);
 
     // The player filter finds the player's events and no one else's.
     let mine = events_of(
         &ch,
         pb::EventFilter {
             campaign_id: c,
-            player_key: key.clone(),
+            ucid: key.clone(),
             ..pb::EventFilter::default()
         },
     )
@@ -418,7 +397,7 @@ async fn occupancy_and_player_events_attribution() {
         .iter()
         .filter_map(|e| match &e.body {
             Some(pb::event::Body::Player(p)) => {
-                assert_eq!(p.player_key, key);
+                assert_eq!(p.ucid, key);
                 Some((p.kind, p.unit_id, p.text.clone()))
             }
             _ => None,
@@ -443,13 +422,11 @@ async fn occupancy_and_player_events_attribution() {
         .occupancy;
     assert_eq!(occ.len(), 1);
     assert!(occ[0].to.is_some());
-    no_ucid("the events", &format!("{events:?}"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_moderation_service_works_end_to_end_without_a_ucid() {
+async fn the_moderation_service_works_end_to_end() {
     let (hub, ch) = in_process(cfg(), fake_config()).await.expect("server");
-    keyed(&hub);
     let l = lease(&ch).await;
     let c = campaign(&ch, &l).await;
     fake(&hub, |s| {
@@ -459,7 +436,7 @@ async fn the_moderation_service_works_end_to_end_without_a_ucid() {
     });
     until(|| async { players_now(&ch, false).await.len() == 3 }).await;
     until_effects(&ch, &l, c).await;
-    let (ka, kb) = (key_of(UCID_A), key_of(UCID_B));
+    let (ka, kb) = (UCID_A.to_owned(), UCID_B.to_owned());
     let mut m = ModerationServiceClient::new(ch.clone());
     let mut out = String::new();
     let applied = |r: Option<pb::CommandResult>| {
@@ -476,7 +453,7 @@ async fn the_moderation_service_works_end_to_end_without_a_ucid() {
     });
     let mv = |k: &str, coalition: Coalition, slot: &str| pb::MovePlayerRequest {
         write: write(&l, k, c),
-        player_key: ka.clone(),
+        ucid: ka.clone(),
         coalition: coalition as i32,
         slot: slot.into(),
     };
@@ -560,8 +537,8 @@ async fn the_moderation_service_works_end_to_end_without_a_ucid() {
 
     // The connection ID now belongs to someone else: NOT_BOUND. The roster
     // is made to believe a ghost holds connection 4, where Cy is.
-    let ghost = key_of(UCID_NEVER_SEEN);
-    let fresh = key_of(UCID_D);
+    let ghost = UCID_NEVER_SEEN.to_owned();
+    let fresh = UCID_D.to_owned();
     {
         let mut g = hub.lock();
         let (kind, payload) = Input::Player(Player {
@@ -594,7 +571,7 @@ async fn the_moderation_service_works_end_to_end_without_a_ucid() {
     let r = m
         .kick(pb::KickRequest {
             write: write(&l, "kick-ghost", c),
-            player_key: ghost.clone(),
+            ucid: ghost.clone(),
             reason: "x".into(),
         })
         .await
@@ -606,11 +583,11 @@ async fn the_moderation_service_works_end_to_end_without_a_ucid() {
     assert_eq!(res.code, pb::ResultCode::NotBound as i32);
     assert!(fake(&hub, |s| s.clients().contains_key(&4)), "Cy stays");
 
-    // Kick a player: gone, with an event that names the key and the role.
+    // Kick a player: gone, with an event that names the ucid and the role.
     let r = m
         .kick(pb::KickRequest {
             write: write(&l, "kick-bo", c),
-            player_key: kb.clone(),
+            ucid: kb.clone(),
             reason: "spam".into(),
         })
         .await
@@ -620,11 +597,11 @@ async fn the_moderation_service_works_end_to_end_without_a_ucid() {
     applied(r.result);
     assert!(!fake(&hub, |s| s.clients().contains_key(&3)));
 
-    // Ban a connected player by key, and another by ucid.
+    // Ban a connected player.
     let r = m
         .ban(pb::BanRequest {
             write: write(&l, "ban-ann", c),
-            target: Some(pb::ban_request::Target::PlayerKey(ka.clone())),
+            ucid: ka.clone(),
             seconds: 600.0,
             reason: "cheating".into(),
         })
@@ -634,12 +611,12 @@ async fn the_moderation_service_works_end_to_end_without_a_ucid() {
     out += &format!("{r:?}");
     applied(r.result);
     assert!(!fake(&hub, |s| s.connect_client(2, UCID_A, "Ann", 2)));
-    // A ban by ucid of a player who is not connected is not verified on DCS
-    // (E34): refused. A connected player named by ucid is banned by connection.
+    // A ban of a player who is not connected is not verified on DCS
+    // (E34): refused. A connected player is banned by connection.
     let e = m
         .ban(pb::BanRequest {
             write: write(&l, "ban-offline", c),
-            target: Some(pb::ban_request::Target::Ucid(UCID_D.into())),
+            ucid: UCID_D.into(),
             seconds: 60.0,
             reason: "known abuser".into(),
         })
@@ -647,18 +624,24 @@ async fn the_moderation_service_works_end_to_end_without_a_ucid() {
         .expect_err("ban of an offline ucid");
     assert_eq!(e.code(), Code::Unimplemented);
     assert_eq!(reason(&e), ErrorReason::Unverified);
-    assert_eq!(field(&e), "target");
-    // The refused call did not teach the keyring the ucid.
-    assert!(hub.lock().roster.ucid_of(&fresh).is_none());
+    assert_eq!(field(&e), "ucid");
+    // The refused call did not make the roster know the ucid.
+    assert!(!hub.lock().roster.knows(&fresh));
     assert!(e.message().contains("E34"), "{e}");
     out += e.message();
     fake(&hub, |s| s.connect_client(5, UCID_D, "Di", 1));
-    until(|| async { players_now(&ch, false).await.iter().any(|p| p.key == fresh) }).await;
+    until(|| async {
+        players_now(&ch, false)
+            .await
+            .iter()
+            .any(|p| p.ucid == fresh)
+    })
+    .await;
     // A ban of DCS's default length (seconds 0) is not verified either.
     let e = m
         .ban(pb::BanRequest {
             write: write(&l, "ban-zero", c),
-            target: Some(pb::ban_request::Target::Ucid(UCID_D.into())),
+            ucid: UCID_D.into(),
             seconds: 0.0,
             reason: "known abuser".into(),
         })
@@ -670,7 +653,7 @@ async fn the_moderation_service_works_end_to_end_without_a_ucid() {
     let r = m
         .ban(pb::BanRequest {
             write: write(&l, "ban-new", c),
-            target: Some(pb::ban_request::Target::Ucid(UCID_D.into())),
+            ucid: UCID_D.into(),
             seconds: 60.0,
             reason: "known abuser".into(),
         })
@@ -681,8 +664,7 @@ async fn the_moderation_service_works_end_to_end_without_a_ucid() {
     applied(r.result);
     assert_eq!(fake(&hub, |s| s.bans().len()), 2);
 
-    // The list names keys. An entry for a ucid the server never saw gets the
-    // key derived like any other, which names the entry for an unban.
+    // The list names ucids, including one the server never saw connect.
     let r = m
         .list_bans(pb::ListBansRequest {
             write: write(&l, "bans", c),
@@ -692,10 +674,10 @@ async fn the_moderation_service_works_end_to_end_without_a_ucid() {
         .into_inner();
     out += &format!("{r:?}");
     applied(r.result.clone());
-    let keys: Vec<&str> = r.bans.iter().map(|b| b.player_key.as_str()).collect();
+    let keys: Vec<&str> = r.bans.iter().map(|b| b.ucid.as_str()).collect();
     assert_eq!(keys.len(), 2);
     assert!(keys.contains(&ka.as_str()) && keys.contains(&fresh.as_str()));
-    let ann = r.bans.iter().find(|b| b.player_key == ka).unwrap();
+    let ann = r.bans.iter().find(|b| b.ucid == ka).unwrap();
     assert_eq!(
         (ann.name.as_str(), ann.reason.as_str()),
         ("Ann", "cheating")
@@ -704,17 +686,17 @@ async fn the_moderation_service_works_end_to_end_without_a_ucid() {
     assert!(
         r.bans
             .iter()
-            .find(|b| b.player_key == fresh)
+            .find(|b| b.ucid == fresh)
             .unwrap()
             .until
             .is_some()
     );
 
-    // Unban by key, and by a ucid that is not on the list (refused).
+    // Unban a ucid on the list, then one that is not on it (refused).
     let r = m
         .unban(pb::UnbanRequest {
             write: write(&l, "unban-ann", c),
-            target: Some(pb::unban_request::Target::PlayerKey(ka.clone())),
+            ucid: ka.clone(),
         })
         .await
         .expect("unban")
@@ -723,7 +705,7 @@ async fn the_moderation_service_works_end_to_end_without_a_ucid() {
     let r = m
         .unban(pb::UnbanRequest {
             write: write(&l, "unban-again", c),
-            target: Some(pb::unban_request::Target::Ucid(UCID_A.into())),
+            ucid: UCID_A.into(),
         })
         .await
         .expect("unban")
@@ -735,17 +717,17 @@ async fn the_moderation_service_works_end_to_end_without_a_ucid() {
     // What a call cannot take.
     for (what, e) in [
         (
-            "kick of an unseen key",
+            "kick of an unseen ucid",
             m.kick(pb::KickRequest {
                 write: write(&l, "k1", c),
-                player_key: "f".repeat(32),
+                ucid: "f".repeat(32),
                 reason: String::new(),
             })
             .await
             .map(|_| ()),
         ),
         (
-            "ban with no target",
+            "ban with no ucid",
             m.ban(pb::BanRequest {
                 write: write(&l, "k2", c),
                 seconds: 60.0,
@@ -758,7 +740,7 @@ async fn the_moderation_service_works_end_to_end_without_a_ucid() {
             "ban for -1 s",
             m.ban(pb::BanRequest {
                 write: write(&l, "k3", c),
-                target: Some(pb::ban_request::Target::Ucid("abc".into())),
+                ucid: "abc".into(),
                 seconds: -1.0,
                 reason: String::new(),
             })
@@ -775,11 +757,11 @@ async fn the_moderation_service_works_end_to_end_without_a_ucid() {
     }
     // A kick of a player who left: FAILED_PRECONDITION.
     fake(&hub, |s| s.disconnect_client(2));
-    until(|| async { players_now(&ch, false).await.iter().all(|p| p.key != ka) }).await;
+    until(|| async { players_now(&ch, false).await.iter().all(|p| p.ucid != ka) }).await;
     let e = m
         .kick(pb::KickRequest {
             write: write(&l, "k4", c),
-            player_key: ka.clone(),
+            ucid: ka.clone(),
             reason: String::new(),
         })
         .await
@@ -799,7 +781,7 @@ async fn the_moderation_service_works_end_to_end_without_a_ucid() {
     use pb::ModerationAction as A;
     let seen: Vec<(i32, &str)> = moderated
         .iter()
-        .map(|m| (m.action, m.player_key.as_str()))
+        .map(|m| (m.action, m.ucid.as_str()))
         .collect();
     assert_eq!(
         seen,
@@ -823,12 +805,12 @@ async fn the_moderation_service_works_end_to_end_without_a_ucid() {
             .all(|m| m.result.as_ref().unwrap().outcome == pb::Outcome::Applied as i32)
     );
     assert_eq!(moderated[4].reason, "spam");
-    // The key filter finds a player's moderation events.
+    // The ucid filter finds a player's moderation events.
     let mine = events_of(
         &ch,
         pb::EventFilter {
             campaign_id: c,
-            player_key: kb.clone(),
+            ucid: kb.clone(),
             ..pb::EventFilter::default()
         },
     )
@@ -838,26 +820,13 @@ async fn the_moderation_service_works_end_to_end_without_a_ucid() {
             .any(|e| matches!(e.body, Some(pb::event::Body::Moderation(_))))
     );
 
-    // No ucid in any response, event, error, or the debug text of the state.
-    no_ucid("a response", &out);
-    no_ucid("the events", &format!("{events:?}"));
-    no_ucid(
-        "the players",
-        &format!("{:?}", players_now(&ch, true).await),
-    );
+    // The roster's debug text holds counts, not ucids.
     let g = hub.lock();
-    no_ucid("the roster's debug text", &format!("{:?}", g.roster));
-    let log = g.server_log.after(0, 10_000);
-    for e in log {
-        let bytes = e.encode_to_vec();
-        for u in UCIDS {
-            assert!(
-                !bytes.windows(u.len()).any(|w| w == u.as_bytes()),
-                "the encoded server log carries a ucid"
-            );
-        }
-        no_ucid("the server log", &format!("{e:?}"));
+    let debug = format!("{:?}", g.roster);
+    for u in [UCID_A, UCID_B, UCID_C, UCID_D, UCID_NEVER_SEEN] {
+        assert!(!debug.contains(u), "the roster's debug text carries a ucid");
     }
+    let _ = out;
 }
 
 /// Players DCS held before the sidecar attached are found by the hub's own
@@ -865,7 +834,6 @@ async fn the_moderation_service_works_end_to_end_without_a_ucid() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_hub_asks_for_the_players_it_missed_and_asks_again_when_the_answer_is_lost() {
     let (hub, ch) = in_process(cfg(), fake_config()).await.expect("server");
-    keyed(&hub);
     fake(&hub, |s| {
         s.seed_client(2, UCID_A, "Ann", 2, "77");
         s.seed_client(3, UCID_B, "Bo", 1, "");
@@ -898,7 +866,7 @@ async fn the_hub_asks_for_the_players_it_missed_and_asks_again_when_the_answer_i
         players_now(&ch, false)
             .await
             .iter()
-            .any(|p| p.key == key_of(UCID_A) && p.unit_id != 0)
+            .any(|p| p.ucid == UCID_A && p.unit_id != 0)
     })
     .await;
 }

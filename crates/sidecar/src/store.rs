@@ -107,8 +107,11 @@ pub fn check_lv(v: &Lv) -> Result<(), String> {
     at(v, 0)
 }
 
+mod adopted;
 pub mod drawing;
 mod markers;
+
+pub use adopted::{AdoptedUnit, Ended};
 pub use drawing::DrawingShape;
 pub use markers::{
     BootIssue, ISSUE_BOOTS_KEEP, LABEL_MAX, LAYER_NAME_MAX, Layer, Marker, MarkerError, MarkerKind,
@@ -232,9 +235,35 @@ pub struct Unit {
     /// written to disk, never part of a capture, and forgotten at a new
     /// mission generation.
     pub loadout: Option<Loadout>,
+    /// The stamp, speed and flight state of the last samples. Volatile, as
+    /// `loadout` (spec/world.md, "Positions and theaters", "Flight state").
+    pub sampled: Sampled,
     /// Further keys of the DCS unit or static table: payload, livery,
     /// callsign and so on (spec/world.md, "Lua tables in the API"). Spec.
     pub extra: Lv,
+}
+
+/// Whether a unit is in the air (spec/world.md, "Flight state").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flight {
+    /// On the ground or on water.
+    Ground,
+    /// In the air.
+    Air,
+}
+
+/// What the store keeps of a unit's last samples beside its state: in
+/// memory only.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Sampled {
+    /// The frame the last position sample was read in.
+    pub at: Option<ReadStamp>,
+    /// Meters per second over the last two position samples of one agent
+    /// boot and mission generation; 0 before two.
+    pub speed: f64,
+    /// The flight state and when it was known: a read's frame, or a
+    /// takeoff's or landing's model time.
+    pub flight: Option<(Flight, ReadStamp)>,
 }
 
 /// The stamps of a record, as the API shows them.
@@ -401,6 +430,10 @@ pub struct Group {
     /// anything else. Spec: a revision may add, drop or change them, unit i
     /// keeping its ID (spec/world.md, "Heliport groups").
     pub further: Vec<FurtherUnit>,
+    /// For an adopted group (state [`State::Adopted`]): the agent boot and
+    /// mission generation it was adopted in (spec/world.md, "Adopted
+    /// entities").
+    pub adopted_in: Option<(u64, u32)>,
     /// The IDs of further units a revision dropped. Each still stands for
     /// this static until the next mission load: the replaced group's handle
     /// answers its name (spec/world.md, "Heliport groups").
@@ -511,6 +544,9 @@ pub enum RemoveCause {
     Expired,
     /// The sidecar: the oldest item of a layer over its cap.
     Evicted,
+    /// The sidecar: an adopted group's adoption ended (spec/world.md,
+    /// "Adopted entities").
+    AdoptionEnded,
 }
 
 /// One journal entry. Every entry is written before what it describes is
@@ -550,6 +586,14 @@ pub enum Entry {
         entity: EntityId,
         /// Who removed it.
         cause: RemoveCause,
+    },
+    /// The sidecar adopted a unit a player occupies, in a group it adopted
+    /// with it or before (spec/world.md, "Adopted entities").
+    Adopted {
+        /// The unit.
+        unit: EntityId,
+        /// Its group.
+        group: EntityId,
     },
     /// A removed entity's rows left the store (spec/world.md, "Removal").
     Purged {
@@ -833,6 +877,9 @@ pub struct Store {
     /// The wall-clock time of the step, milliseconds since the Unix epoch,
     /// as the driver sets it. Removal and death times are read from it.
     now_ms: u64,
+    /// The stamps of the frame the records now folded in follow: a
+    /// position or flight read takes them.
+    frame_stamp: ReadStamp,
     /// Removed groups and statics whose rows are still kept.
     removed_ids: BTreeSet<EntityId>,
     /// Groups and statics purged, by the revision of their purge, while the
@@ -988,6 +1035,7 @@ impl Store {
             touched: BTreeSet::new(),
             touched_all: true,
             now_ms: 0,
+            frame_stamp: ReadStamp::default(),
             removed_ids: BTreeSet::new(),
             purged_recent: BTreeSet::new(),
             dead_ids: BTreeSet::new(),
@@ -1821,6 +1869,7 @@ impl Store {
                     skill: u.skill,
                     captured: CapturedMore::default(),
                     loadout: None,
+                    sampled: Sampled::default(),
                     extra: u.extra,
                 },
             );
@@ -1865,6 +1914,7 @@ impl Store {
                 ruin_in: None,
                 further: Vec::new(),
                 retired: Vec::new(),
+                adopted_in: None,
             },
         );
         self.touch(id);
@@ -2084,8 +2134,12 @@ impl Store {
     }
 
     /// Whether an attack order may name the entity: a group or static that
-    /// is not removed, or a unit of one.
+    /// is not removed, or a unit of one; for an adopted group or unit, one
+    /// whose adoption has not ended (spec/world.md, "Adopted entities").
     pub fn attackable(&self, id: EntityId) -> bool {
+        if self.is_adopted(id) {
+            return self.adoption_lasts(id);
+        }
         let owner = self.units.get(&id).map_or(id, |u| u.group);
         self.groups.get(&owner).is_some_and(|g| !g.removed)
     }
@@ -2579,6 +2633,7 @@ impl Store {
         for u in self.units.values_mut() {
             u.object = 0;
             u.loadout = None;
+            u.sampled = Sampled::default();
             if !u.left_logged && (u.missing || u.removed) {
                 u.missing = false;
                 u.removed = false;
@@ -2608,6 +2663,41 @@ impl Store {
     /// The model time of the last samples.
     pub fn sample_time(&self) -> f64 {
         self.sample_time
+    }
+
+    /// The stamps of the frame whose records are folded in next: a
+    /// position or flight read takes them.
+    pub fn set_frame_stamp(&mut self, stamp: ReadStamp) {
+        self.frame_stamp = stamp;
+    }
+
+    /// The stamps of the frame the records now folded in follow.
+    pub fn frame_stamp(&self) -> ReadStamp {
+        self.frame_stamp
+    }
+
+    /// A flight state: a read of `inAir`, or a takeoff or landing event, at
+    /// `at`. It replaces what the unit holds unless that is later by model
+    /// time in the same agent boot and mission generation (spec/world.md,
+    /// "Flight state"). A change moves the revision.
+    pub fn observe_flight(&mut self, unit: EntityId, flight: Flight, at: ReadStamp) {
+        let Some(u) = self.units.get_mut(&unit) else {
+            return;
+        };
+        if u.dead {
+            return;
+        }
+        if let Some((_, old)) = u.sampled.flight
+            && (old.agent_boot, old.mission_gen) == (at.agent_boot, at.mission_gen)
+            && old.model_time > at.model_time
+        {
+            return;
+        }
+        let changed = u.sampled.flight.map(|(f, _)| f) != Some(flight);
+        u.sampled.flight = Some((flight, at));
+        if changed {
+            self.touch(unit);
+        }
     }
 
     /// Set the model time of the position samples that follow: the last
@@ -2687,10 +2777,42 @@ impl Store {
     /// when the unit is its lead. The lead is the first member that is not
     /// dead or held.
     pub fn observe_position(&mut self, unit: EntityId, at: Point) {
+        let stamp = self.frame_stamp;
         let Some(u) = self.units.get_mut(&unit) else {
             return;
         };
-        if u.dead || u.state.at == at {
+        if u.dead {
+            return;
+        }
+        // The speed over the last two samples of one agent boot and mission
+        // generation (spec/world.md, "Positions and theaters").
+        let last = u.sampled.at.replace(stamp);
+        let speed_before = u.sampled.speed;
+        u.sampled.speed = match last {
+            Some(l)
+                if (l.agent_boot, l.mission_gen) == (stamp.agent_boot, stamp.mission_gen)
+                    && stamp.model_time > l.model_time =>
+            {
+                let (dx, dy, dz) = (
+                    at.x - u.state.at.x,
+                    at.y - u.state.at.y,
+                    at.z - u.state.at.z,
+                );
+                (dx * dx + dy * dy + dz * dz).sqrt() / (stamp.model_time - l.model_time)
+            }
+            Some(l) if (l.agent_boot, l.mission_gen) == (stamp.agent_boot, stamp.mission_gen) => {
+                u.sampled.speed
+            }
+            _ => 0.0,
+        };
+        // A unit's first sample places it in the grid even where its state
+        // already says it is, as an adopted unit's first does.
+        if u.state.at == at && last.is_some() {
+            // A unit that stopped: its speed goes to 0 with no new position,
+            // and a watcher must see that once.
+            if u.sampled.speed != speed_before {
+                self.touch(unit);
+            }
             return;
         }
         u.state.at = at;
@@ -3226,6 +3348,38 @@ mod tests {
         assert_eq!(s.revise_static(id, first.clone()), Ok(Some(2)));
         assert_eq!(s.unit(id).unwrap().state.at, first.at);
         assert_eq!(s.revise_static(id, first), Ok(None));
+    }
+
+    #[test]
+    fn a_unit_that_stops_shows_speed_0_at_a_new_revision_once() {
+        let mut s = Store::new(CampaignId(1), 10);
+        let id = s.create_static(spec(1)).unwrap();
+        let at = |x: f64| Point { x, y: 0.0, z: 0.0 };
+        let frame = |s: &mut Store, t: f64| {
+            s.set_frame_stamp(ReadStamp {
+                wall_s: t,
+                model_time: t,
+                mission_gen: 1,
+                frame: t as u64,
+                agent_boot: 1,
+            })
+        };
+        frame(&mut s, 1.0);
+        s.observe_position(id, at(0.0));
+        frame(&mut s, 2.0);
+        s.observe_position(id, at(10.0));
+        assert_eq!(s.unit(id).unwrap().sampled.speed, 10.0);
+        // A second read in the same frame keeps the speed.
+        s.observe_position(id, at(10.0));
+        assert_eq!(s.unit(id).unwrap().sampled.speed, 10.0);
+        let moving = s.revision();
+        frame(&mut s, 3.0);
+        s.observe_position(id, at(10.0));
+        assert_eq!(s.unit(id).unwrap().sampled.speed, 0.0);
+        assert_eq!(s.revision(), moving + 1, "the stop is a change");
+        frame(&mut s, 4.0);
+        s.observe_position(id, at(10.0));
+        assert_eq!(s.revision(), moving + 1, "standing still is not");
     }
 
     #[test]

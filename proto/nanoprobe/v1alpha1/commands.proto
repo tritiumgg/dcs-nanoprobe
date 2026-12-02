@@ -171,8 +171,9 @@ message RouteOrder {
 
 message AttackOrder {
   // The group, unit or static to attack. A unit's group, or a static, that
-  // gets new DCS object IDs gets the attack compiled again. A unit or group
-  // a player occupies is not a target yet: it fails with ENTITY_NOT_FOUND.
+  // gets new DCS object IDs gets the attack compiled again. An adopted unit
+  // or group, a player's aircraft, is a target while its adoption lasts; the
+  // order waits while it has ended (spec/world.md, "Adopted entities").
   uint64 target_id = 1;
 }
 
@@ -450,7 +451,8 @@ message AdjustWarehouseStockResponse {
 
 message CaptureRequest {
   Write write = 1;
-  // A live group or static.
+  // A live managed group or static. An adopted one is UNMANAGED_ENTITY: the
+  // World service serves its sampled state.
   uint64 entity_id = 2;
 }
 

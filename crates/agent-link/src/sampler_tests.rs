@@ -550,7 +550,12 @@ fn pump(s: &mut Sampler, rec: &mut Rec, w: &mut World, clock: &mut Clock) {
             Tier::Vitals => {
                 for &slot in &slots {
                     let t = clock.add(w.tier_us[plan.tier.index()].unwrap_or(cost(plan.tier)));
-                    if s.vitals(slot, Some(3.0), || t) {
+                    // A unit that wants its flight state reads it: in the
+                    // air when its object ID is odd.
+                    let air = s
+                        .wants_flight(slot)
+                        .then(|| s.row(slot).is_some_and(|r| r.found.object % 2 == 1));
+                    if s.vitals(slot, Some(3.0), air, || t) {
                         stop = true;
                         break;
                     }
@@ -2872,6 +2877,7 @@ fn table(units: u64) -> (Sampler, Rec, World) {
     s.life_marks.clear();
     for row in s.rows.iter_mut().flatten() {
         row.life_marked = false;
+        row.flight_marked = false;
     }
     s.enum_due = false;
     s.enum_last_begin = Some(rec.began);
@@ -2897,6 +2903,18 @@ fn vitals_read(rec: &Rec) -> Vec<u64> {
     objects_of::<Vitals>(rec, kind::VITALS, |p| {
         Vitals::decode(p).ok().map(|v| v.object)
     })
+}
+
+/// The objects whose `inAir` a `VITALS` record carries, with what it gave.
+fn flight_read(rec: &Rec) -> Vec<(u64, bool)> {
+    rec.of(kind::VITALS)
+        .filter_map(|p| Vitals::decode(p).ok())
+        .flat_map(|v| {
+            (0..v.object.len())
+                .filter_map(|i| v.air(i).map(|a| (v.object[i], a)))
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 fn positions_read(rec: &Rec) -> Vec<u64> {
@@ -3043,6 +3061,161 @@ fn marks_read_the_named_row_and_not_again_within_their_wait() {
     s.mark(Some(5.0));
     s.mark(Some(f64::NAN));
     assert!(s.life_marks.is_empty());
+}
+
+/// A takeoff, landing or runway event asks for one read of a unit's
+/// `inAir` with its life, under the hit's wait; a hit alone reads no flight
+/// state, a static never does, and a new unit row reads it with its first
+/// life (spec/sampling.md, "Tiers").
+#[test]
+fn a_flight_mark_reads_in_air_once_with_the_life() {
+    let (mut s, mut rec, mut w) = table(100);
+    s.set_rates(Rates {
+        position_s: 1e6,
+        ..s.rates()
+    });
+    let t0 = rec.began + Duration::from_secs(10);
+    s.budget.debt = -CREDIT_CAP_US;
+    s.mark_flight(Some(1005.0));
+    one_pump(&mut s, &mut rec, &mut w, t0);
+    assert_eq!(flight_read(&rec), vec![(1005, true)]);
+    rec.records.clear();
+    // A second takeoff 0.5 s later waits for the hit's wait.
+    s.mark_flight(Some(1005.0));
+    one_pump(&mut s, &mut rec, &mut w, t0 + Duration::from_millis(500));
+    assert!(flight_read(&rec).is_empty(), "read again at 0.5 s");
+    one_pump(&mut s, &mut rec, &mut w, t0 + Duration::from_millis(1200));
+    assert_eq!(flight_read(&rec), vec![(1005, true)]);
+    rec.records.clear();
+    // A hit reads the life and not the flight state.
+    s.mark(Some(1006.0));
+    one_pump(&mut s, &mut rec, &mut w, t0 + Duration::from_millis(2500));
+    assert!(vitals_read(&rec).contains(&1006));
+    assert!(flight_read(&rec).is_empty());
+    rec.records.clear();
+    // A static is ignored; an object the table lacks too.
+    let (mut s2, _, _) = {
+        let mut s2 = Sampler::new(Rates::default(), 0.07);
+        let mut rec2 = Rec::new(0.003, 1e6 / 110.0);
+        let w2 = world(0, 1, 0);
+        for id in w2.objects.keys().copied().collect::<Vec<_>>() {
+            s2.add(&mut rec2, w2.found(id).unwrap(), false);
+        }
+        (s2, rec2, w2)
+    };
+    let slot = s2.slot_of(100_001).unwrap();
+    assert!(!s2.wants_flight(slot), "a static's first read");
+    s2.mark_flight(Some(100_001.0));
+    assert!(!s2.wants_flight(slot));
+    s.mark_flight(Some(5.0));
+    // A unit added now reads it with its first life.
+    w.spawn(9001, object_kind::UNIT, "late".into(), 5.0);
+    s.add(&mut rec, w.found(9001).unwrap(), false);
+    one_pump(&mut s, &mut rec, &mut w, t0 + Duration::from_millis(4000));
+    assert_eq!(flight_read(&rec), vec![(9001, true)]);
+}
+
+/// A vitals batch is planned for `slot` alone and closed by hand: the
+/// shim's one read, then the write.
+fn one_vitals_batch(s: &mut Sampler, rec: &mut Rec, slot: u32, air: Option<bool>, t: Instant) {
+    s.batch.tier = Some(Tier::Vitals);
+    s.batch.slots = vec![slot];
+    s.batch.versions = vec![s.row(slot).unwrap().version];
+    s.batch.done = 0;
+    s.vitals(slot, Some(3.0), air, || t);
+    s.write_batch(rec, Tier::Vitals);
+}
+
+/// Two vitals batches in one pump: the second record's flags are its own
+/// rows' and nothing the first batch read.
+#[test]
+fn a_second_vitals_batch_in_a_pump_carries_only_its_own_flags() {
+    let (mut s, mut rec, _w) = table(100);
+    let t = rec.began + Duration::from_secs(10);
+    let (a, b) = (s.slot_of(1005).unwrap(), s.slot_of(1006).unwrap());
+    one_vitals_batch(&mut s, &mut rec, a, Some(true), t);
+    one_vitals_batch(&mut s, &mut rec, b, None, t);
+    one_vitals_batch(&mut s, &mut rec, a, Some(false), t);
+    let records: Vec<Vitals> = rec
+        .of(kind::VITALS)
+        .map(|p| Vitals::decode(p).unwrap())
+        .collect();
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[0].object, vec![1005]);
+    assert_eq!(records[0].air(0), Some(true));
+    assert_eq!(records[1].object, vec![1006]);
+    assert_eq!(records[1].air(0), None, "the first batch's flags carried");
+    assert_eq!(records[2].air(0), Some(false));
+    assert!(s.batch.vitals.flags.is_empty());
+}
+
+/// A flight read in a vitals batch cut early for a row the sidecar does not
+/// hold is still wanted: the row is marked again and a later pump sends it.
+#[test]
+fn a_flight_read_cut_early_is_marked_again_and_sent_on_a_later_pump() {
+    let (mut s, mut rec, mut w) = table(100);
+    s.set_rates(Rates {
+        position_s: 1e6,
+        ..s.rates()
+    });
+    let slot = s.slot_of(1005).unwrap();
+    let t0 = rec.began + Duration::from_secs(10);
+    // The sidecar is counted as not holding the row: its last `OBJECT` is
+    // not past the `HELLO` count the batch is judged by.
+    let from = s.known_from(&rec);
+    s.rows[slot as usize].as_mut().unwrap().sent = from;
+    s.budget.debt = -CREDIT_CAP_US;
+    s.mark_flight(Some(1005.0));
+    one_pump(&mut s, &mut rec, &mut w, t0);
+    assert!(
+        !vitals_read(&rec).contains(&1005),
+        "the early row was written"
+    );
+    assert!(flight_read(&rec).is_empty());
+    assert!(
+        s.wants_flight(slot),
+        "the cut flight read was dropped, not marked again"
+    );
+    // The sidecar holds the row now: a later pump sends the read.
+    s.rows[slot as usize].as_mut().unwrap().sent = from + 1;
+    for i in 1..=40 {
+        one_pump(&mut s, &mut rec, &mut w, t0 + Duration::from_secs(i * 5));
+    }
+    let reads: Vec<_> = flight_read(&rec)
+        .into_iter()
+        .filter(|(o, _)| *o == 1005)
+        .collect();
+    assert_eq!(reads, vec![(1005, true)]);
+    assert!(!s.wants_flight(slot));
+}
+
+/// A unit's first `OBJECT` after a `HELLO` marks it for a flight read, and
+/// the next pump reads it once.
+#[test]
+fn a_hello_marks_every_unit_for_one_flight_read() {
+    let (mut s, mut rec, mut w) = table(100);
+    s.set_rates(Rates {
+        position_s: 1e6,
+        ..s.rates()
+    });
+    let slot = s.slot_of(1005).unwrap();
+    assert!(!s.wants_flight(slot), "the table starts with no mark");
+    // A new sidecar attaches; its `HELLO` makes the row's next `OBJECT`
+    // fresh.
+    rec.attach(rec.boot + 1);
+    rec.flush();
+    let t0 = rec.began + Duration::from_secs(10);
+    s.budget.debt = -CREDIT_CAP_US;
+    s.enumeration = None;
+    s.enum_due = true;
+    for i in 0..3 {
+        one_pump(&mut s, &mut rec, &mut w, t0 + Duration::from_secs(i * 3));
+    }
+    let reads: Vec<_> = flight_read(&rec)
+        .into_iter()
+        .filter(|(o, _)| *o == 1005)
+        .collect();
+    assert_eq!(reads, vec![(1005, true)], "one flight read after the HELLO");
 }
 
 /// A row a getter raised on is left out of every tier until an enumeration
@@ -3211,6 +3384,7 @@ fn encode_into_matches_encode() {
     let v = Vitals {
         object: vec![4, 5],
         life: vec![1.5, 2.5],
+        flags: vec![0, Vitals::AIR_READ | Vitals::AIR],
     };
     let a = Attitude {
         object: vec![6],

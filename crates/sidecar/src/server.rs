@@ -1,6 +1,7 @@
 //! The server store: what outlives a campaign (spec/persistence.md, "The
 //! server store"), and the lock on the store dir.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -17,18 +18,18 @@ pub const FOLDER: &str = "server";
 /// The lock file's name inside `[store] dir`.
 pub const LOCK: &str = "lock";
 
-/// The file S16 kept the player keyring in, read once into the server store.
+/// The file S16 kept the player keys in, read once into the server store.
 pub const PLAYERS_JSON: &str = "players.json";
 
 /// The schema version of the server store.
-pub const SCHEMA: u32 = 1;
+pub const SCHEMA: u32 = 2;
 
 const STORE: &str = "store.sqlite";
 
 const TABLES: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
-CREATE TABLE player_secret (id INTEGER PRIMARY KEY, secret BLOB NOT NULL);
-CREATE TABLE player (key TEXT PRIMARY KEY, ucid TEXT NOT NULL, body BLOB NOT NULL);
+CREATE TABLE player (ucid TEXT PRIMARY KEY, body BLOB NOT NULL);
+CREATE TABLE legacy_player_key (key TEXT PRIMARY KEY, ucid TEXT NOT NULL);
 CREATE TABLE idempotency (key TEXT PRIMARY KEY, at_ms INTEGER NOT NULL, campaign INTEGER, request_hash BLOB, response BLOB);
 CREATE TABLE extension (name TEXT PRIMARY KEY, body BLOB NOT NULL);
 CREATE TABLE deleted_campaign (id INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL);
@@ -48,8 +49,25 @@ pub struct Migration {
     pub run: fn(&Transaction<'_>) -> rusqlite::Result<()>,
 }
 
-/// The steps of this sidecar, oldest first. Empty while [`SCHEMA`] is 1.
-pub const MIGRATIONS: &[Migration] = &[];
+/// The steps of this sidecar, oldest first.
+pub const MIGRATIONS: &[Migration] = &[Migration { to: 2, run: step_2 }];
+
+/// Schema 2: players are named by their ucid (spec/persistence.md, "The
+/// server store"). `player` is keyed by the ucid its rows already held,
+/// `player_secret` goes, and the old key-to-ucid pairs stay in
+/// `legacy_player_key`, which rewrites the player keys an events file still
+/// holds.
+fn step_2(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE legacy_player_key (key TEXT PRIMARY KEY, ucid TEXT NOT NULL);
+         INSERT OR IGNORE INTO legacy_player_key (key, ucid) SELECT key, ucid FROM player;
+         CREATE TABLE player_new (ucid TEXT PRIMARY KEY, body BLOB NOT NULL);
+         INSERT OR IGNORE INTO player_new (ucid, body) SELECT ucid, body FROM player;
+         DROP TABLE player;
+         ALTER TABLE player_new RENAME TO player;
+         DROP TABLE IF EXISTS player_secret;",
+    )
+}
 
 /// An exclusive OS lock on `<store dir>/lock`, held while the sidecar runs
 /// (spec/persistence.md, "The lock"). It ends with the value or the process.
@@ -187,7 +205,7 @@ impl ServerStore {
     ) -> Result<ServerStore, DiskError> {
         let dir = store_dir.join(FOLDER);
         fs::create_dir_all(dir.join("backups"))?;
-        // The folder holds the player secret: only the owner may enter it.
+        // The folder holds ucids and backups of them: only the owner may enter it.
         set_mode(&dir, 0o700)?;
         let path = dir.join(STORE);
         let known = steps.last().map_or(SCHEMA, |s| s.to);
@@ -301,41 +319,10 @@ impl ServerStore {
         put_meta(&self.conn, "open", &Lv::Bool(false))
     }
 
-    /// The secret player keys are derived with, if one was made.
-    pub fn player_secret(&self) -> Result<Option<[u8; 32]>, DiskError> {
-        let v: Option<Vec<u8>> = self
-            .conn
-            .query_row("SELECT secret FROM player_secret WHERE id = 1", [], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        match v {
-            None => Ok(None),
-            Some(b) => <[u8; 32]>::try_from(b.as_slice())
-                .map(Some)
-                .map_err(|_| DiskError::Corrupt("the player secret is not 32 bytes".into())),
-        }
-    }
-
-    /// Keep the player secret. One per server: a second is refused, since
-    /// it would give every player a new key.
-    pub fn set_player_secret(&self, secret: [u8; 32]) -> Result<(), DiskError> {
-        if self.player_secret()?.is_some_and(|s| s != secret) {
-            return Err(DiskError::Exists(self.dir.join("player_secret")));
-        }
-        self.conn.execute(
-            "INSERT OR IGNORE INTO player_secret (id, secret) VALUES (1, ?1)",
-            [secret.as_slice()],
-        )?;
-        Ok(())
-    }
-
-    /// Every player key the server gave, with the ucid it came from.
-    pub fn players(&self) -> Result<Vec<(String, String)>, DiskError> {
-        let mut st = self
-            .conn
-            .prepare("SELECT key, ucid FROM player ORDER BY key")?;
-        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    /// Every ucid the server has seen.
+    pub fn players(&self) -> Result<Vec<String>, DiskError> {
+        let mut st = self.conn.prepare("SELECT ucid FROM player ORDER BY ucid")?;
+        let rows = st.query_map([], |r| r.get(0))?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -343,19 +330,35 @@ impl ServerStore {
         Ok(out)
     }
 
-    /// Remember a player key and its ucid.
-    pub fn put_player(&self, key: &str, ucid: &str) -> Result<(), DiskError> {
+    /// Remember a ucid.
+    pub fn put_player(&self, ucid: &str) -> Result<(), DiskError> {
         self.conn.execute(
-            "INSERT OR IGNORE INTO player (key, ucid, body) VALUES (?1, ?2, ?3)",
-            params![key, ucid, enc(&Lv::Table(Vec::new()))?],
+            "INSERT OR IGNORE INTO player (ucid, body) VALUES (?1, ?2)",
+            params![ucid, enc(&Lv::Table(Vec::new()))?],
         )?;
         Ok(())
     }
 
-    /// Read `players.json` in `store_dir` (S16's keyring file: a `secret` of
-    /// 64 hex digits and a `players` object of key to ucid) into the store
-    /// once, then rename it `players.json.migrated`. Returns whether there
-    /// was one. A file whose secret differs from the store's is refused.
+    /// The player keys the sidecar named players by before they were named by
+    /// ucid, with the ucid each came from. Empty on a store that never held any.
+    pub fn legacy_player_keys(&self) -> Result<BTreeMap<String, String>, DiskError> {
+        let mut out = BTreeMap::new();
+        let mut st = self
+            .conn
+            .prepare("SELECT key, ucid FROM legacy_player_key")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for r in rows {
+            let (k, u) = r?;
+            out.insert(k, u);
+        }
+        Ok(out)
+    }
+
+    /// Read `players.json` in `store_dir` (S16's file: a `secret` of 64 hex
+    /// digits, which is not kept, and a `players` object of key to ucid)
+    /// into the store once, then rename it `players.json.migrated`. The
+    /// ucids become players and the pairs go to the legacy table. Returns
+    /// whether there was one.
     pub fn migrate_players_json(&self, store_dir: &Path) -> Result<bool, DiskError> {
         let path = store_dir.join(PLAYERS_JSON);
         let bytes = match fs::read(&path) {
@@ -363,16 +366,12 @@ impl ServerStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(e.into()),
         };
-        // The message names no content: the file holds the secret.
+        // The message names no content: the file holds the old secret.
         let bad = || DiskError::Corrupt(format!("{} is malformed", path.display()));
         let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| bad())?;
         let hex = v.get("secret").and_then(|s| s.as_str()).ok_or_else(bad)?;
-        if hex.len() != 64 || !hex.is_ascii() {
+        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(bad());
-        }
-        let mut secret = [0u8; 32];
-        for (i, b) in secret.iter_mut().enumerate() {
-            *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|_| bad())?;
         }
         let mut pairs = Vec::new();
         if let Some(players) = v.get("players") {
@@ -380,11 +379,14 @@ impl ServerStore {
                 pairs.push((key.clone(), ucid.as_str().ok_or_else(bad)?.to_owned()));
             }
         }
-        self.set_player_secret(secret)?;
         for (k, u) in pairs {
-            self.put_player(&k, &u)?;
+            self.put_player(&u)?;
+            self.conn.execute(
+                "INSERT OR IGNORE INTO legacy_player_key (key, ucid) VALUES (?1, ?2)",
+                params![k, u],
+            )?;
         }
-        // The file holds the secret; it is kept as the record of the migration.
+        // The file holds the old secret; it is kept as the record of the migration.
         set_mode(&path, 0o600)?;
         fs::rename(&path, store_dir.join(format!("{PLAYERS_JSON}.migrated")))?;
         Ok(true)
@@ -557,12 +559,8 @@ mod tests {
         s.raise_epoch(7);
         s.raise_epoch(3);
         s.commit().expect("commit");
-        s.set_player_secret([9; 32]).expect("secret");
-        assert!(
-            s.set_player_secret([8; 32]).is_err(),
-            "one secret per server"
-        );
-        s.put_player("k1", "u1").expect("player");
+        s.put_player("u1").expect("player");
+        s.put_player("u1").expect("again");
         let row = IdemRow {
             key: "a".into(),
             at_ms: 5,
@@ -581,11 +579,7 @@ mod tests {
         drop(s);
         let s = ServerStore::open(d.path(), 2).expect("reopen");
         assert_eq!(s.epoch(), 7);
-        assert_eq!(s.player_secret().expect("secret"), Some([9; 32]));
-        assert_eq!(
-            s.players().expect("players"),
-            vec![("k1".into(), "u1".into())]
-        );
+        assert_eq!(s.players().expect("players"), vec!["u1".to_owned()]);
         assert_eq!(
             s.idempotency("a").expect("a"),
             Some(ServerIdem {
@@ -606,21 +600,24 @@ mod tests {
         assert_eq!(s.idempotency("a").expect("a"), None);
     }
 
+    fn players_json(secret: &str, players: &str) -> String {
+        format!(r#"{{"secret":"{secret}","players":{players}}}"#)
+    }
+
     #[test]
     fn players_json_is_read_once_and_renamed() {
         let d = tempfile::tempdir().expect("dir");
-        let secret = "ab".repeat(32);
         fs::write(
             d.path().join(PLAYERS_JSON),
-            format!(r#"{{"secret":"{secret}","players":{{"k":"u"}}}}"#),
+            players_json(&"ab".repeat(32), r#"{"k":"u"}"#),
         )
         .expect("write");
         let s = ServerStore::open(d.path(), 1).expect("open");
         assert!(s.migrate_players_json(d.path()).expect("migrate"));
-        assert_eq!(s.player_secret().expect("secret"), Some([0xab; 32]));
+        assert_eq!(s.players().expect("players"), vec!["u".to_owned()]);
         assert_eq!(
-            s.players().expect("players"),
-            vec![("k".into(), "u".into())]
+            s.legacy_player_keys().expect("pairs"),
+            BTreeMap::from([("k".to_owned(), "u".to_owned())])
         );
         assert!(!d.path().join(PLAYERS_JSON).exists());
         assert!(d.path().join("players.json.migrated").exists());
@@ -636,7 +633,7 @@ mod tests {
         let mode = |p: &Path| fs::metadata(p).expect("meta").permissions().mode() & 0o777;
         let d = tempfile::tempdir().expect("dir");
         let json = d.path().join(PLAYERS_JSON);
-        fs::write(&json, format!(r#"{{"secret":"{}"}}"#, "ab".repeat(32))).expect("write");
+        fs::write(&json, players_json(&"ab".repeat(32), "{}")).expect("write");
         fs::set_permissions(&json, fs::Permissions::from_mode(0o644)).expect("chmod");
         let s = ServerStore::open(d.path(), 1).expect("open");
         assert_eq!(mode(s.dir()), 0o700);
@@ -649,27 +646,7 @@ mod tests {
         assert_eq!(mode(s.dir()), 0o700, "set again at open");
     }
 
-    /// A store that holds another secret refuses the file and leaves it in
-    /// place, so nothing is lost.
-    #[test]
-    fn players_json_with_another_secret_is_refused_and_stays() {
-        let d = tempfile::tempdir().expect("dir");
-        let s = ServerStore::open(d.path(), 1).expect("open");
-        s.set_player_secret([1; 32]).expect("secret");
-        let secret = "ab".repeat(32);
-        fs::write(
-            d.path().join(PLAYERS_JSON),
-            format!(r#"{{"secret":"{secret}","players":{{"k":"u"}}}}"#),
-        )
-        .expect("write");
-        assert!(s.migrate_players_json(d.path()).is_err());
-        assert!(d.path().join(PLAYERS_JSON).exists(), "the file stays");
-        assert!(!d.path().join("players.json.migrated").exists());
-        assert_eq!(s.player_secret().expect("secret"), Some([1; 32]));
-        assert!(s.players().expect("players").is_empty());
-    }
-
-    /// A malformed file is an error and writes no secret.
+    /// A malformed file is an error and writes nothing.
     #[test]
     fn a_malformed_players_json_is_an_error_and_writes_nothing() {
         let d = tempfile::tempdir().expect("dir");
@@ -678,34 +655,102 @@ mod tests {
             "not json".to_owned(),
             r#"{"players":{}}"#.to_owned(),
             r#"{"secret":"abcd"}"#.to_owned(),
-            format!(r#"{{"secret":"{}","players":{{"k":1}}}}"#, "ab".repeat(32)),
+            players_json(&"ab".repeat(32), r#"{"k":1}"#),
         ] {
             fs::write(d.path().join(PLAYERS_JSON), body).expect("write");
             assert!(s.migrate_players_json(d.path()).is_err());
             assert!(d.path().join(PLAYERS_JSON).exists());
-            assert_eq!(s.player_secret().expect("secret"), None);
             assert!(s.players().expect("players").is_empty());
+            assert!(s.legacy_player_keys().expect("pairs").is_empty());
         }
     }
 
-    /// A file left in place after its rows were written (same secret)
-    /// migrates again without error and is renamed.
+    /// A file left in place after its rows were written migrates again
+    /// without error and is renamed.
     #[test]
     fn a_players_json_left_after_its_rows_were_written_migrates_again() {
         let d = tempfile::tempdir().expect("dir");
-        let secret = "ab".repeat(32);
-        let body = format!(r#"{{"secret":"{secret}","players":{{"k":"u"}}}}"#);
-        fs::write(d.path().join(PLAYERS_JSON), &body).expect("write");
+        fs::write(
+            d.path().join(PLAYERS_JSON),
+            players_json(&"ab".repeat(32), r#"{"k":"u"}"#),
+        )
+        .expect("write");
         let s = ServerStore::open(d.path(), 1).expect("open");
-        s.set_player_secret([0xab; 32]).expect("secret");
-        s.put_player("k", "u").expect("player");
+        s.put_player("u").expect("player");
         assert!(s.migrate_players_json(d.path()).expect("migrate"));
         assert!(!d.path().join(PLAYERS_JSON).exists());
         assert!(d.path().join("players.json.migrated").exists());
+        assert_eq!(s.players().expect("players"), vec!["u".to_owned()]);
+    }
+
+    /// A schema 1 store (a `player_secret` table and `player` rows keyed by
+    /// the keyed hash) is backed up, then migrated in place: `player` is
+    /// keyed by the ucid its rows held, `player_secret` is gone, the epoch
+    /// and the idempotency rows stay, and the old pairs stay readable.
+    #[test]
+    fn a_schema_1_store_migrates_to_ucids_in_place() {
+        let d = tempfile::tempdir().expect("dir");
+        let dir = d.path().join(FOLDER);
+        fs::create_dir_all(dir.join("backups")).expect("dir");
+        {
+            let conn = Connection::open(dir.join(STORE)).expect("v1");
+            conn.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
+                 CREATE TABLE player_secret (id INTEGER PRIMARY KEY, secret BLOB NOT NULL);
+                 CREATE TABLE player (key TEXT PRIMARY KEY, ucid TEXT NOT NULL, body BLOB NOT NULL);
+                 CREATE TABLE idempotency (key TEXT PRIMARY KEY, at_ms INTEGER NOT NULL, campaign INTEGER, request_hash BLOB, response BLOB);
+                 CREATE TABLE extension (name TEXT PRIMARY KEY, body BLOB NOT NULL);
+                 CREATE TABLE deleted_campaign (id INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL);
+                 CREATE TABLE dcs_issue (boot INTEGER PRIMARY KEY, next INTEGER NOT NULL);
+                 INSERT INTO player_secret (id, secret) VALUES (1, zeroblob(32));
+                 INSERT INTO idempotency (key, at_ms) VALUES ('k', 5);",
+            )
+            .expect("tables");
+            let body = enc(&Lv::Table(Vec::new())).expect("body");
+            for (k, u) in [("key-a", "ucid-a"), ("key-b", "ucid-b")] {
+                conn.execute(
+                    "INSERT INTO player (key, ucid, body) VALUES (?1, ?2, ?3)",
+                    params![k, u, body],
+                )
+                .expect("row");
+            }
+            put_meta(&conn, "schema", &Lv::Number(1.0)).expect("schema");
+            put_meta(&conn, "epoch", &Lv::String(b"9".to_vec())).expect("epoch");
+        }
+        let s = ServerStore::open(d.path(), 3).expect("migrated");
+        assert_eq!(s.epoch(), 9);
         assert_eq!(
             s.players().expect("players"),
-            vec![("k".into(), "u".into())]
+            vec!["ucid-a".to_owned(), "ucid-b".to_owned()]
         );
+        assert_eq!(
+            s.legacy_player_keys().expect("pairs"),
+            BTreeMap::from([
+                ("key-a".to_owned(), "ucid-a".to_owned()),
+                ("key-b".to_owned(), "ucid-b".to_owned()),
+            ])
+        );
+        assert!(s.idempotency("k").expect("kept").is_some());
+        let tables: Vec<String> = {
+            let mut st = s
+                .conn
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+                .expect("prepare");
+            st.query_map([], |r| r.get(0))
+                .expect("query")
+                .map(Result::unwrap)
+                .collect()
+        };
+        assert!(!tables.contains(&"player_secret".to_owned()), "{tables:?}");
+        assert_eq!(schema_of(&s.conn).expect("schema"), SCHEMA);
+        let b = s.backup_folder(7).list().expect("backups");
+        assert_eq!(b.len(), 1);
+        assert_eq!((b[0].schema, b[0].reason), (1, BackupReason::PreMigration));
+        // Opened again, nothing moves.
+        drop(s);
+        let s = ServerStore::open(d.path(), 4).expect("reopen");
+        assert_eq!(s.players().expect("players").len(), 2);
+        assert_eq!(s.backup_folder(7).list().expect("backups").len(), 1);
     }
 
     #[test]
@@ -718,16 +763,19 @@ mod tests {
         s.raise_epoch(4);
         s.close().expect("close");
         drop(s);
-        let steps = [Migration { to: 2, run: step }];
+        let steps = [MIGRATIONS[0], Migration { to: 3, run: step }];
         let s = ServerStore::open_with(d.path(), 2, &steps).expect("migrate");
         assert_eq!(s.epoch(), 4);
         let b = s.backup_folder(7).list().expect("backups");
         assert_eq!(b.len(), 1);
-        assert_eq!((b[0].schema, b[0].reason), (1, BackupReason::PreMigration));
+        assert_eq!(
+            (b[0].schema, b[0].reason),
+            (SCHEMA, BackupReason::PreMigration)
+        );
         drop(s);
         assert!(matches!(
             ServerStore::open(d.path(), 3),
-            Err(DiskError::Newer { found: 2, known: 1 })
+            Err(DiskError::Newer { found: 3, known: 2 })
         ));
     }
 }

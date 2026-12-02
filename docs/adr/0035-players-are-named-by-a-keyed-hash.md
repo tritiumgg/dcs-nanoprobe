@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Superseded by [ADR 0056](0056-players-in-the-world.md)
 
 ## Context
 

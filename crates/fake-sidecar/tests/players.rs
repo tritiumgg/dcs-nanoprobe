@@ -197,7 +197,7 @@ async fn until_effects(ch: &Channel, l: &Lease, c: u64) {
         let r = players
             .send_chat(pb::SendChatRequest {
                 write: write(l, &format!("probe-{i}"), c),
-                player_key: String::new(),
+                ucid: String::new(),
                 text: "probe".into(),
             })
             .await;
@@ -555,7 +555,7 @@ async fn messages_and_chat_are_effects_sent_once() {
     let r = players
         .send_chat(pb::SendChatRequest {
             write: write(&l, "chat", c),
-            player_key: String::new(),
+            ucid: String::new(),
             text: "welcome".into(),
         })
         .await
@@ -569,11 +569,11 @@ async fn messages_and_chat_are_effects_sent_once() {
         fake(&hub, |s| s.ledger().chats[probes..].to_vec()),
         vec![(0, "welcome".to_owned())]
     );
-    // A player key the server never saw is not found.
+    // A ucid the server never saw is not found.
     let e = players
         .send_chat(pb::SendChatRequest {
             write: write(&l, "chat2", c),
-            player_key: "p".into(),
+            ucid: "p".into(),
             text: "x".into(),
         })
         .await
@@ -878,7 +878,7 @@ async fn menu_selections_and_author_events_are_events() {
     assert_eq!(m.item_id, item.item_id);
     // Connection 9 is no player the server knows: SELECTOR, no key.
     assert_eq!(m.attribution, pb::MenuAttribution::Selector as i32);
-    assert!(m.player_keys.is_empty());
+    assert!(m.ucids.is_empty());
     let a = author.expect("an author event");
     assert_eq!(a.name, "tick");
     assert_eq!(a.entity_ids, vec![g.unit_ids[0]]);

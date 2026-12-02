@@ -151,7 +151,7 @@ what is left goes on:
 | 3 | Subscribed positions | the rows `SUBSCRIBE` names | its `period_s` | as for positions, and `getPosition` when it asks for attitude |
 | 4 | Positions | every unit, and every static that can move | `position_s`; five times it for a row that has not moved | `DCS.getUnitPositionByObjectId` |
 | 5 | Attitude when stopped | units that stopped since their last attitude | each pump | `getPosition` |
-| 6 | Vitals | every row | `vitals_s` for a row `SUBSCRIBE` names; twelve times it for any other row, the slow sweep | `getLife`; `isExist` on each row the slow sweep visits |
+| 6 | Vitals | every row | `vitals_s` for a row `SUBSCRIBE` names; twelve times it for any other row, the slow sweep | `getLife`; `inAir` on a unit row that wants its flight state (below); `isExist` on each row the slow sweep visits |
 | 7 | Warehouses and airbases | every airbase of the mission, and of a FARP `STATIC_SPAWN` made in this generation | `warehouse_s` | `getCoalition`, `getWarehouse():getInventory()`; for an airbase a FARP static makes, `isExist` first: on its object for a FARP a `STATIC_SPAWN` made, on the static `StaticObject.getByName` finds with the airbase's ID for a mission FARP |
 
 The shim reads the mission's airbases when a generation starts, and marks each one a
@@ -201,6 +201,20 @@ Which rows a sweep reads:
   `S_EVENT_HIT` names the row as its target, no sooner than 1 s after the row's last
   read. The slow sweep also checks `isExist` on each row it visits, which
   finds a kill that sent no hit event (spec/records.md, "The object table"). A sidecar subscribes the units players occupy.
+- **Flight state.** A unit row's `inAir` is read in the same batch as its life, right
+  after `getLife`, and only when the row wants it: on every vitals read of a subscribed
+  row; on the read when the row is added; on the read after its first `OBJECT` after a
+  `HELLO`; and on a read that `S_EVENT_TAKEOFF`, `S_EVENT_LAND`,
+  `S_EVENT_RUNWAY_TAKEOFF` or `S_EVENT_RUNWAY_TOUCH` asks for when it names the row as
+  initiator. Such an event marks the row for one read of its life and flight state, no
+  sooner than 1 s after the row's last life read, as a hit does. A read made marks the
+  row's flight state read; one whose life read was left out, or whose `inAir` raised,
+  leaves it wanted. The `VITALS` row's flags say whether it was read and what it gave
+  (spec/records.md, "Layout: VITALS"). A static row never reads it. The vitals tier's
+  cost per row covers the read: `inAir` costs about 230 ns (LIVE,
+  docs/results/2026-11-11-server-gate.md); with the reads, a vitals row costs 0.6-1.4 µs
+  against the 1.3-1.5 µs of the stored baseline, and the mean share holds (LIVE,
+  docs/results/2026-12-01-players-in-the-world.md).
 - **Ammunition** has no tier and no period. A birth or a takeoff of a unit a player
   occupies asks for one read of that unit's ammunition ("Loadout reads"). No other unit
   is read for ammunition, or asked for a player name.
@@ -565,7 +579,9 @@ agent writes its attitude once.
 
 The DLL reads the rows of vitals, and of positions without attitude when the pump reads
 them, inside the pump: the plan gives it the object IDs, and it calls each getter under
-`lua_pcall`. The shim's own loops read the other tiers under `pcall`, one call per
+`lua_pcall`. For a vitals row that wants its flight state the plan's value carries a
+flag, and the DLL calls `Object.inAir` on the unit, from the shim's function list, after `getLife`; an
+`inAir` that raises leaves only the flight state out of that row. The shim's own loops read the other tiers under `pcall`, one call per
 batch. A batch that raises stops at the row that raised: the agent leaves that row out
 of every tier until the next full enumeration settles it, and goes on with the next
 batch.

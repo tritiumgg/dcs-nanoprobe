@@ -151,3 +151,33 @@ if out=$(cd "$C" && sh "$CHECK" lone 2>&1); then
 fi
 printf '%s\n' "$out" | grep -q 'shares no history' || fail "case 8: $out"
 echo "ok  a ref with no common history is an error"
+
+# 9. A change that edits proto/BREAKING.md has its breaks accepted and shown; a
+# change that leaves the file alone does not. The acceptance covers only the
+# change that edits the file.
+F="$SCRATCH/f"
+repo "$F"
+git -C "$F" branch -q -M main
+schema "$F" ""
+git -C "$F" update-ref refs/remotes/origin/main HEAD
+git -C "$F" checkout -q -b work
+printf 'syntax = "proto3";\npackage t.v1;\nmessage M { int32 a = 1; }\n' >"$F/proto/t/v1/m.proto"
+git -C "$F" commit -q -am "break without acceptance"
+if (cd "$F" && sh "$CHECK" >/dev/null 2>&1); then
+    fail "case 9 passed a committed break that BREAKING.md does not accept"
+fi
+printf '# Accepted\n\n## 1.0.0: a becomes int32\n' >"$F/proto/BREAKING.md"
+git -C "$F" add proto/BREAKING.md
+git -C "$F" commit -q -m "accept the break"
+out=$(cd "$F" && sh "$CHECK") || fail "case 9 failed an accepted break: $out"
+printf '%s\n' "$out" | grep -q 'accepted by proto/BREAKING.md' || fail "case 9 did not say the break is accepted: $out"
+printf '%s\n' "$out" | grep -q 'int32' || fail "case 9 did not print the findings: $out"
+# A later change that leaves the file alone and breaks again is not covered by
+# it: the base is now the accepting commit.
+git -C "$F" update-ref refs/remotes/origin/main HEAD
+printf 'syntax = "proto3";\npackage t.v1;\nmessage M { bool a = 1; }\n' >"$F/proto/t/v1/m.proto"
+git -C "$F" commit -q -am "break again"
+if (cd "$F" && sh "$CHECK" >/dev/null 2>&1); then
+    fail "case 9 let an earlier acceptance cover a later break"
+fi
+echo "ok  proto/BREAKING.md accepts the breaks of the change that edits it"

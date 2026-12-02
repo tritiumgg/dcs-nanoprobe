@@ -35,38 +35,48 @@ each kind carries.
 **Managed and unmanaged.** A managed entity was made by the platform from a spec. An
 unmanaged one was not: a player's aircraft, a unit placed in the Mission Editor, a
 dynamic-spawn aircraft. The platform never orders, reconciles or destroys an unmanaged
-entity, and the World service does not list one: `ListWorld`, `WatchWorld` and
-`QueryArea` hold managed entities only. Events report unmanaged objects too, by their
-DCS type in `initiator_type` and `target_type`.
+entity. Events report unmanaged objects too, by their DCS type in `initiator_type` and
+`target_type`.
 
-The sidecar adopts the units players occupy, and their groups, and gives each an
-`EntityId`. An adopted unit keeps its adoption while DCS holds the unit, in the same
-DCS process, mission load and campaign; an adopted group keeps its while one of its
-adopted units does. A unit's ID never comes back. A group's ID does: when a player
-takes another unit of the same DCS group in the same DCS process, mission load and
-campaign, the group is adopted again under its old ID. That DCS keeps a group's ID
-across a respawn is UNVERIFIED. After a sidecar restart, an adopted ID gives
-`ENTITY_NOT_FOUND` until the sidecar has read the agent's object records back. The ID
-appears in `Player.unit_id`, in `ListOccupancy` and in player events. The API reports
-no position for an adopted unit. A controller can send an adopted unit or group
-effects, and give an adopted group marks, drawings and menu items.
+**Adopted entities.** The sidecar adopts the units players occupy, and their DCS
+groups, and gives each an `EntityId`. An adopted entity has no spec and no order.
+`ListWorld`, `WatchWorld` and `QueryArea` serve it beside managed ones, with
+`managed` false, the DCS group and unit names as labels, state `LIVE`, and spec and
+order revisions 0. A group holds the units adopted in it now. Positions come in
+`PositionBatch` at the subscribed rate, and `Unit.speed` and `Unit.sampled` are filled.
+A watch sends a unit again when it starts or stops moving; for its current speed in
+between, call `ListWorld` or `QueryArea`.
+`Unit.flight_state` is `GROUND` or `AIR` with `flight_state_at`, or `UNSPECIFIED` until
+known. Set `WorldFilter.managed_only` to leave adopted groups out. The ID appears in
+`Player.unit_id`, in `ListOccupancy` and in player events.
 
-A group's marks, drawings and menu items stay stored when its adoption ends because
-its units left DCS, and come back with the group if it is adopted again. The sidecar
-does not send them to DCS again then: it counts DCS as still holding them. Whether
-DCS still shows them to the new occupant is UNVERIFIED. They are removed from the
-store when the DCS process, the mission load or the campaign changes.
+An adopted unit keeps its adoption while DCS holds the unit, in the same DCS process,
+mission load and campaign. The unit's `OBJECT_GONE` ends it: the unit shows `alive`
+false if it died, else `left` `UNIT_LEFT_MISSING` or `UNIT_LEFT_REMOVED`. The group's
+adoption ends when its last unit's does. A new DCS process, mission load or campaign
+ends every adoption. A watcher gets the last state, then a `Removal` with cause
+`REMOVAL_CAUSE_ADOPTION_ENDED`. A unit's ID never comes back. A group's ID does: when a
+player takes another unit of the same DCS group in the same DCS process, mission load
+and campaign, the group is adopted again under its old ID, and a watcher gets it as a
+new upsert. That DCS keeps a group's ID across a respawn is UNVERIFIED. After a sidecar
+restart, an effect naming an adopted unit or group gives `ENTITY_NOT_FOUND` until the
+sidecar has read the agent's object records back.
+
+A controller can send an adopted unit or group effects, give an adopted group marks,
+drawings and menu items, and name an adopted unit or group as an attack order's target
+while its adoption lasts; the order waits once the adoption has ended. A group's marks,
+drawings and menu items stay stored when its adoption ends because its units left DCS,
+and come back with the group if it is adopted again. The sidecar does not send them to
+DCS again then: it counts DCS as still holding them. Whether DCS still shows them to
+the new occupant is UNVERIFIED. They are removed from the store when the DCS process,
+the mission load or the campaign changes.
 
 A call that names an adopted unit or group as the entity it changes fails with
-`FAILED_PRECONDITION` and `UNMANAGED_ENTITY`: `PutGroup`, `SetOrder`, `SetOptions`,
-`Materialize`, `Dematerialize`, `RemoveEntity`, `ResolveMember` and `SetLostPolicy`.
-A check of the request's other fields can come first and fail with `INVALID_FIELD`:
-`PutGroup` checks its spec, `ResolveMember` its resolution and `SetLostPolicy` its
-policy before the entity. While an ID is not adopted, it gives `ENTITY_NOT_FOUND`.
-An attack order whose target is an adopted unit or group fails with
-`ENTITY_NOT_FOUND` naming the target: an adopted entity is not a target yet. `Capture`
-reads managed entities only and gives `ENTITY_NOT_FOUND` for an adopted one. Other
-unmanaged objects have no `EntityId`.
+`FAILED_PRECONDITION` and `UNMANAGED_ENTITY`, whether its adoption has ended or not:
+`PutGroup`, `SetOrder`, `SetOptions`, `Materialize`, `Dematerialize`, `RemoveEntity`,
+`ResolveMember`, `SetLostPolicy` and `Capture`. The check comes before the request's
+other fields. An ID the store does not hold gives `ENTITY_NOT_FOUND`. Other unmanaged
+objects have no `EntityId`, and the World service does not list them.
 
 **Desired state and the reconciler.** A set-state call writes desired state to the
 store and returns. It does not wait for DCS and it succeeds while DCS is absent. The
@@ -348,7 +358,8 @@ suspended or finished campaign by its ID
 With campaign 0 and no active campaign, they fail with `NO_ACTIVE_CAMPAIGN`. A
 `WorldFilter` narrows by campaign,
 coalition, kind, area, managed only, and markup group. Units are listed inside their
-groups. A watch that names campaign 0 follows the campaign active when it starts and
+groups. Adopted groups, the ones players occupy, are listed unless `managed_only` is set
+("The model", "Adopted entities"). A watch that names campaign 0 follows the campaign active when it starts and
 ends with `CAMPAIGN_NOT_ACTIVE` when another becomes active.
 
 ### EventsService (`events.proto`)
@@ -361,7 +372,9 @@ ends with `CAMPAIGN_NOT_ACTIVE` when another becomes active.
 Events are numbered per campaign, one more per event. While no campaign is active,
 events go to the server log, which has its own numbers; set `server_log` to read it.
 Every field of an event but `sequence` and `stamp` is optional, because DCS does not
-always send the same fields for one event type.
+always send the same fields for one event type. For `PLAYER_LEAVE_UNIT`, `LAND`,
+`TAKEOFF`, `CRASH`, `DEAD` and `UNIT_LOST`, `initiator_state` and `target_state` give
+the last state of a unit the store holds ("What the sidecar adds to DCS's events").
 
 ### MissionService (`mission.proto`)
 
@@ -377,19 +390,28 @@ always send the same fields for one event type.
 | Call | Purpose |
 |---|---|
 | `ListPlayers`, `ListOccupancy` | Players, and who sat in which unit when |
-| `SendMessage`, `SendChat` | Messages to an audience. `SendChat` also reaches one connected player by key |
+| `SendMessage`, `SendChat` | Messages to an audience. `SendChat` also reaches one connected player by ucid |
 | `PutMark`, `PutDrawing` | F10 map marks and typed drawings |
 | `PutMenuItem` | F10 radio menu items; selecting a command gives a `MenuEvent` |
 | `PutMarkupGroup`, `RemoveMarkupGroup`, `ReplaceMarkupGroup`, `ListMarkupGroups` | Markup groups |
 | `RemovePlayerMark` | Remove a mark the platform does not hold, such as a player's; an effect |
 | `PlaySound` | Not built: fails with `UNIMPLEMENTED`. Play a sound with `DoEffect` `sound` |
-| `ErasePlayer` | Not built: fails with `UNIMPLEMENTED`. It would erase one player's records, or move them to a new key; admin |
+| `ErasePlayer` | Not built: fails with `UNIMPLEMENTED`. It would erase one player's records, or move them to a new ucid; admin |
 
-A player key is derived from the ID DCS gives each client. It stays the same across
-sessions, names and campaigns.
+A player is named by the `ucid` DCS gives the client. It stays the same across
+sessions, names, campaigns and servers (DCS ties it to the player's account; not checked by a live test here), so a controller that keeps records by ucid keeps
+them across all of them. Treat a ucid as you treat an account name. A request that
+names a player (`Kick`, `Ban`, `Unban`, `MovePlayer`, `SendChat`, and the `ucid` of an
+`EventFilter` or a `ListOccupancy` call) takes it, and every event, `ListPlayers`,
+`ListOccupancy` and `ListBans` return it. The sidecar's logs, metrics and diagnostics
+bundles never carry one.
 
 A `PlayerEvent` of kind `ENTER_UNIT` or `LEAVE_UNIT` names the unit and the `seat`,
-from 0 for the first crew station. A move to another crew station of the same
+from 0 for the first crew station. A player's aircraft that the platform does not
+manage is adopted when the sidecar reads its row, about a second after DCS makes it,
+so its `BIRTH` and the first `ENTER_UNIT` can carry no `unit_id` (LIVE,
+[docs/results/2026-12-01-players-in-the-world.md](results/2026-12-01-players-in-the-world.md));
+`Player.unit_id` and the World service name it once it is adopted. A move to another crew station of the same
 aircraft is a `LEAVE_UNIT` of the old seat, then an `ENTER_UNIT` of the new seat, both
 with the same `unit_id`. The agent reports seat N - 1 for a slot ID that ends in `_N`
 (PRIOR: a multi-crew seat's slot ID is the pilot slot's ID with `_N` appended;
@@ -397,11 +419,11 @@ with the same `unit_id`. The agent reports seat N - 1 for a slot ID that ends in
 suffix when the record carries no seat. A seat change on a running server is
 UNVERIFIED.
 
-`SendChat` with a `player_key` sends to that player's connection, so it reaches a
+`SendChat` with a `ucid` sends to that player's connection, so it reaches a
 connected player who holds no slot. `SendMessage` reaches everyone, a coalition, or
 the players in a group or unit; menu items and marks reach no finer than a group. So
 `SendChat` is the call for one player before they take a slot. That the client shows
-such a chat line is UNVERIFIED. A key the server does not know fails with
+such a chat line is UNVERIFIED. A ucid the server has not seen fails with
 `NOT_FOUND`, and a player who is not connected with `FAILED_PRECONDITION`, both with
 reason `PLAYER_NOT_FOUND`.
 
@@ -447,7 +469,9 @@ it with the revision. After `CAMPAIGN_NOT_ACTIVE`, list the new active campaign 
 `rate` and `min_period` ask for faster or slower positions. A period under the
 server's cap is served at the cap, which is not an error. Keep the last revision you
 processed; on `CONSUMER_TOO_SLOW` or a dropped connection, watch again from it. On
-`REVISION_EXPIRED`, list again.
+`REVISION_EXPIRED`, list again. The sidecar keeps the changes a watch resumes from in
+memory, so after a sidecar restart a watch from an earlier revision gets
+`REVISION_EXPIRED`; the entities and their IDs are as they were.
 
 A dead group expires and leaves the API `dead_keep_h` after it died, 24 hours by
 default. A dead static stays as a ruin until the controller removes it.
@@ -571,9 +595,16 @@ DCS gives a script raw events and object handles. The sidecar adds these
   seen shot, fall back to the initiator's players before it left, with
   `LAUNCH_RULE_INITIATOR`. `initiator_players` is never rewritten. That `SHOT` and
   `KILL` carry the same weapon object ID is UNVERIFIED.
-- **Player keys.** Every event is stamped with the keys of the players in its
-  initiator and target. A key is an HMAC of the player's DCS ID under a per-server
-  secret. The API, events and logs never carry the DCS ID itself.
+- **Player ucids.** Every event is stamped with the ucids of the players in its
+  initiator and target. The ucid is the one DCS gives; the API adds nothing to it.
+  Logs, metrics and bundles never carry one.
+- **Last known state.** For `PLAYER_LEAVE_UNIT`, `LAND`, `TAKEOFF`, `CRASH`, `DEAD` and
+  `UNIT_LOST` of a unit the store holds, managed or adopted, `initiator_state` and
+  `target_state` carry a `UnitSnapshot`: the last sampled position with its stamp, the
+  speed, and the flight state with its stamp. The sidecar fills them from its store with
+  no DCS call, so each part may be a sidecar step newer than the event; read the stamps.
+  DCS removes a player's aircraft when the player leaves it, so this is the last the
+  platform knows of it. The platform gives no verdict on how a flight ended.
 - **Seat occupancy.** `ListOccupancy` and `PlayerEvent` say who sat in which unit and
   seat, and when.
 - **Route progress.** `RouteEvent` reports `ROUTE_EVENT_KIND_WAYPOINT_REACHED` per
@@ -822,9 +853,21 @@ campaign ID. On `REVISION_EXPIRED`, list again.
 is `PENDING`, call `GetOutcome` with that key later. Never send an effect again with a
 new key unless you want it twice.
 
-**5. Keep far groups out of DCS.** Periodically `QueryArea` around each player.
+**5. Keep far groups out of DCS.** Players are named by `ucid`, and their aircraft are
+adopted groups in the World service. Find a player's group with `Player.unit_id` or
+`ListWorld`. Periodically `QueryArea` around it, or `WatchWorld` its `PositionBatch`.
 `Materialize` groups that come within your radius; `Dematerialize` those that leave a
-larger radius, so they do not flap. The hysteresis is yours to choose.
+larger radius, so they do not flap. The hysteresis is yours to choose. `QueryArea`
+returns adopted groups too: skip those with `managed` false when you pick what to
+materialize, since they fail with `UNMANAGED_ENTITY`, or set `managed_only`.
+
+**5a. Tell how a flight ended.** `SubscribeEvents` and watch for `PLAYER_LEAVE_UNIT`.
+Read `initiator_state`: `flight_state` (`GROUND` or `AIR`, `UNSPECIFIED` if not known),
+`position` and `speed`, with their stamps. Compare the position with your bases and the
+speed with your own limit. A unit on the ground, slow, near a base ended in a landing;
+one in the air left its slot in flight. What a player that leaves in flight counts for
+is your call: the platform gives no verdict. `LAND`, `CRASH` and `DEAD` events for the
+unit carry the same state. Use `ucid` to credit the player.
 
 **6. Redraw a map layer.** Each tick, build the whole layer as labeled items and call
 `ReplaceMarkupGroup`. Unchanged items keep their DCS IDs, so the map does not flicker.

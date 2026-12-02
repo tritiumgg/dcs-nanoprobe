@@ -16,7 +16,7 @@
 local agent, root, dir, previous = ...
 
 -- The agent's interface version this shim was written for.
-local ABI = '10'
+local ABI = '11'
 if type(agent) ~= 'table' or agent.abi ~= ABI then
   error('the shim needs agent ABI ' .. ABI .. '; the DLL has '
     .. tostring(type(agent) == 'table' and agent.abi or agent), 0)
@@ -444,6 +444,9 @@ local function register()
       -- reads").
       agent.reads(4, unpack(ids({ 'S_EVENT_BIRTH' })))
       agent.reads(5, unpack(ids({ 'S_EVENT_TAKEOFF' })))
+      -- A takeoff, a landing or a runway event asks for a read of the
+      -- initiator's flight state (spec/sampling.md, "Tiers").
+      agent.reads(6, unpack(ids({ 'S_EVENT_TAKEOFF', 'S_EVENT_LAND', 'S_EVENT_RUNWAY_TAKEOFF', 'S_EVENT_RUNWAY_TOUCH' })))
     end
   end
   if previous and previous.handler and not M.replaced then
@@ -839,20 +842,35 @@ local function stopped(rows)
   end
 end
 
+-- Added to a unit's entry whose read also reads `inAir` (the agent's
+-- FLIGHT_READ, 2^32).
+local FLIGHT_READ = 4294967296
+
 local function vitals(rows)
   for i = 1, rows do
     -- A static's entry is minus its slot plus one.
     local slot = buf[i]
+    local flight = false
     if slot < 0 then
       slot = -slot
+    elseif slot >= FLIGHT_READ then
+      slot = slot - FLIGHT_READ
+      flight = true
     end
     current = slot
     local o = T.objs[slot]
-    local life
+    local life, air
     if o then
       life = o:getLife()
+      -- A raise leaves only the flight state out of the row.
+      if flight then
+        local ok, v = pcall(o.inAir, o)
+        if ok and type(v) == 'boolean' then
+          air = v
+        end
+      end
     end
-    if agent.vit(slot, life) then
+    if agent.vit(slot, life, air) then
       return true
     end
   end
@@ -984,12 +1002,12 @@ end
 
 -- The getters the agent calls itself, in the order it knows them: the
 -- position getter by object ID, or false when this DCS lacks it; a unit's
--- life; a static's life; an object's point. False when this state
--- lacks one of the classes.
+-- life; a static's life; an object's point; whether a unit is in the air.
+-- False when this state lacks one of the classes.
 local FN
 local function functions()
   local fast = rawget(_G, 'DCS') and rawget(DCS, 'getUnitPositionByObjectId') or false
-  return { fast, Unit.getLife, StaticObject.getLife, Object.getPoint }
+  return { fast, Unit.getLife, StaticObject.getLife, Object.getPoint, Object.inAir }
 end
 
 -- Result codes (spec/commands.md, "Codes: result").

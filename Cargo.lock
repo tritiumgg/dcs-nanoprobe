@@ -839,7 +839,6 @@ dependencies = [
 name = "nanoprobe-sidecar"
 version = "0.3.1"
 dependencies = [
- "getrandom 0.3.4",
  "libc",
  "nanoprobe-sim-fake",
  "nanoprobe-transport",

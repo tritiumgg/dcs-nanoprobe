@@ -709,7 +709,7 @@ before it adds its own.
 | 0x0004 | u32 | player | The ID DCS gives the connection |
 | 0x0008 | u32 | side | DCS coalition number |
 | 0x000C | u32 | seat | The seat in a multi-crew aircraft, 0 for the first or when DCS gives none |
-| + | str | client | The ID DCS gives the client, from which the sidecar derives the player key |
+| + | str | client | The ucid DCS gives the client, which names the player in the API |
 | + | str | name | The player's name |
 | + | str | slot | The slot ID |
 | + | str | text | The chat text, for `CHAT` |
@@ -774,7 +774,7 @@ The shim's callback writes the record through the agent's `menu` entry, with `pl
 radio panel sends DCS the item's index and nothing else
 (ED-CODE, `Scripts/UI/RadioCommandDialogPanel/RadioCommandDialogsPanel.lua`, which calls
 `missionCommands.doAction(actionIndex)`). The sidecar then reports the selection with the attribution
-`AUDIENCE`: its player keys are the candidates by occupancy at the record's time, and
+`AUDIENCE`: its player ucids are the candidates by occupancy at the record's time, and
 the sidecar never picks one of them. A group-scoped item's candidates are that group's
 occupants; a coalition item's, the coalition's connected players; an `ALL` item's,
 every connected player. A record with a nonzero `player` is reported with the
@@ -811,11 +811,15 @@ A sample batch is columnar: `n`, then one array per column. Row `i` of every arr
 describes the same object.
 
 **What is sampled.** Positions follow the schedule in spec/sampling.md. Life is read
-for a row once when it is added, after an `S_EVENT_HIT` names it as target, in the slow
+for a row once when it is added, after an `S_EVENT_HIT` names it as target, after
+`S_EVENT_TAKEOFF`, `S_EVENT_LAND`, `S_EVENT_RUNWAY_TAKEOFF` or `S_EVENT_RUNWAY_TOUCH`
+names it as initiator (no sooner than 1 s after its last read), after its first `OBJECT`
+after a `HELLO`, in the slow
 sweep every 60 s at the default `vitals_s`, and at a capture. A `SUBSCRIBE` changes that
 for the rows it names: their life is read periodically (`vitals_s`, 5 s by default). The
 platform does not read unit fuel. It reads the ammunition of a player-occupied unit only,
-on two events (below, "Layout: AMMO").
+on two events (below, "Layout: AMMO"). With some life reads of a unit it reads whether
+the unit is in the air (spec/world.md, "Flight state"; spec/sampling.md, "Tiers").
 
 For a consumer, the life of an AI unit is current within about 1 s of a hit event that
 names the unit. Damage that sends no
@@ -856,6 +860,10 @@ again.
 | 0x0004 | pad[4] | reserved | |
 | + | u64[n] | object | DCS object IDs |
 | + | f32[n] | life | `getLife()`: DCS's absolute value, whose scale depends on the type |
+| + | u8[n] | flags | Bit 0: `inAir` was read for the row. Bit 1: it returned true. Other bits are 0. |
+
+A row's flags are 0 for a static, and for a unit whose `inAir` was not read in this
+batch or raised (spec/sampling.md, "Tiers"). A reader takes bit 1 only with bit 0.
 
 ### Layout: ATTITUDE
 

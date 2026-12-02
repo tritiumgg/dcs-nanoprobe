@@ -17,7 +17,7 @@ use nanoprobe_proto::v1alpha1::{self as pb, ErrorReason, Health, event};
 use nanoprobe_sidecar::campaigns::{Backup, BackupReason, Campaigns};
 use nanoprobe_sidecar::eventfile::{EventFile, Retained};
 use nanoprobe_sidecar::ids::{CampaignId, EntityId};
-use nanoprobe_sidecar::players::{Ctx as RosterCtx, Keyring, Roster, Unmanaged};
+use nanoprobe_sidecar::players::{Ctx as RosterCtx, Roster, Unmanaged};
 use nanoprobe_sidecar::reconciler::{Config as RecConfig, EffectResult, Reconciler};
 use nanoprobe_sidecar::server::{ServerStore, StoreLock};
 use nanoprobe_sidecar::sim::wire::{Body, Command, Input};
@@ -206,7 +206,7 @@ pub struct PendingModeration {
     /// What was done.
     pub action: pb::ModerationAction,
     /// The player acted on.
-    pub player_key: String,
+    pub ucid: String,
     /// The reason given.
     pub reason: String,
     /// The role of the caller's token.
@@ -234,7 +234,7 @@ pub struct Inner {
     pub server_log: EventLog,
     /// What the records say about the agent.
     pub link: Link,
-    /// The players: keys, who is connected, who is in which unit. Server
+    /// The players: ucids, who is connected, who is in which unit. Server
     /// scoped: it lives through campaign changes.
     pub roster: Roster,
     /// The loadouts of the units players occupy, by DCS object ID: what
@@ -696,10 +696,22 @@ impl Inner {
                 env.as_ref()
                     .is_some_and(|e| e.borrow().1.dcs_issued_in_boot(boot, id))
             };
+            // The last state the store holds of a unit, with no DCS call
+            // (spec/world.md, "Events and the store").
+            let state = |id: u64| {
+                env.as_ref().and_then(|e| {
+                    let g = e.borrow();
+                    let store = &*g.1;
+                    let u = store.unit(EntityId(id))?;
+                    let theater = store.group(u.group).map_or("", |x| x.theater.as_str());
+                    Some(crate::convert::snapshot(u, theater))
+                })
+            };
             let look = Lookup {
                 unit: &unit,
                 roster: Some(&self.roster),
                 issued: &issued,
+                state: &state,
             };
             let mut group = Vec::new();
             if let Some(read) = self.link.read_with(r, &look) {
@@ -772,7 +784,7 @@ impl Inner {
         for (group, source) in reads {
             self.log(group, source);
         }
-        self.save_keys();
+        self.save_players();
         self.drive_players();
         self.watch_hung();
         // With no campaign active the agent must hold none: it idles, and
@@ -816,17 +828,17 @@ impl Inner {
         }));
     }
 
-    /// Write the player keys learned since the last step to the server
-    /// store. A failed write is tried again at the next step.
-    fn save_keys(&mut self) {
+    /// Write the ucids learned since the last step to the server store. A
+    /// failed write is tried again at the next step.
+    fn save_players(&mut self) {
         let Some(server) = self.server.as_ref() else {
             return;
         };
-        for (key, ucid) in self.roster.keyring().unsaved() {
-            if server.put_player(&key, &ucid).is_err() {
+        for ucid in self.roster.unsaved() {
+            if server.put_player(&ucid).is_err() {
                 return;
             }
-            self.roster.keyring_mut().saved(&key);
+            self.roster.saved(&ucid);
         }
     }
 
@@ -881,7 +893,7 @@ impl Inner {
             let result = crate::services::commands::command_result(Some(&r));
             self.publish(event::Body::Moderation(pb::ModerationEvent {
                 action: m.action as i32,
-                player_key: m.player_key,
+                ucid: m.ucid,
                 reason: m.reason,
                 role: m.role as i32,
                 result: Some(result),
@@ -995,11 +1007,21 @@ impl Inner {
         server
             .migrate_players_json(&sf.dir)
             .map_err(|e| format!("the server store in {}: {e}", sf.dir.display()))?;
-        self.roster = Roster::new(
-            keyring_of(&server)
-                .map_err(|e| format!("the server store in {}: {e}", sf.dir.display()))?,
-        );
+        let store_err = |e: nanoprobe_sidecar::store::DiskError| {
+            format!("the server store in {}: {e}", sf.dir.display())
+        };
+        self.roster = Roster::new();
+        for ucid in server.players().map_err(store_err)? {
+            self.roster.restore(&ucid);
+        }
+        // The keys an events file may still hold, from before players were
+        // named by ucid.
+        let legacy = server.legacy_player_keys().map_err(store_err)?;
         self.server_log = EventFile::open(&server.events_path(), 0)
+            .and_then(|mut f| {
+                crate::events::rekey_reporting("the server event log", &mut f, &legacy)?;
+                Ok(f)
+            })
             .and_then(|f| EventLog::open(f, cfg.events_keep))
             .map_err(|e| format!("the server event log: {e}"))?;
         self.events_prune_due = true;
@@ -1029,7 +1051,8 @@ impl Inner {
                     continue;
                 }
             };
-            let events = files.events(id).and_then(|f| {
+            let events = files.events(id).and_then(|mut f| {
+                crate::events::rekey_reporting(&format!("campaign {}", id.0), &mut f, &legacy)?;
                 let mut l = EventLog::open(f, cfg.events_keep)?;
                 // A finished campaign is read-only: its history is kept whole.
                 if record.state != CampaignState::Finished {
@@ -2865,25 +2888,6 @@ fn retain(
     }
 }
 
-/// The server's keyring: the secret the server store keeps, made and kept
-/// on first use, and every pair it holds. A secret that cannot be read
-/// stops the server: a new one would give every player a new key.
-fn keyring_of(server: &ServerStore) -> Result<Keyring, nanoprobe_sidecar::store::DiskError> {
-    let secret = match server.player_secret()? {
-        Some(s) => s,
-        None => {
-            let s = Keyring::generate().secret();
-            server.set_player_secret(s)?;
-            s
-        }
-    };
-    let mut keys = Keyring::from_secret(secret);
-    for (key, ucid) in server.players()? {
-        keys.restore(&key, &ucid);
-    }
-    Ok(keys)
-}
-
 /// Append an event unless one made from the same `source` is in the log.
 fn push_once(
     log: &mut EventLog,
@@ -3047,9 +3051,9 @@ impl Hub {
                 idem: Idem::new(cfg.idempotency_keep),
                 server_log: EventLog::new(cfg.events_keep),
                 link: Link::default(),
-                // With persistence on, `load` replaces it with the server
-                // store's keyring.
-                roster: Roster::new(Keyring::generate()),
+                // With persistence on, `load` fills it from the server
+                // store's ucids.
+                roster: Roster::new(),
                 loadouts: Loadouts::default(),
                 moderation: Vec::new(),
                 players_cmd: None,

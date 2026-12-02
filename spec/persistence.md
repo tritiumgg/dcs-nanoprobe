@@ -28,9 +28,9 @@ the last transactions, never corrupt a file.
 
 A campaign's folder holds all of the campaign's own state, so copying, moving or
 deleting the folder is copying, moving or deleting the campaign. It does not hold what
-the server derives for it: the command epoch and the player keys are in the server
-store, so a campaign folder copied to another server meets other player keys there
-(spec/world.md, "Players").
+the server derives for it: the command epoch and the ucids the server has seen are in
+the server store. A player is named by the ucid DCS gives, so a campaign folder copied
+to another server names its players the same (spec/world.md, "Players").
 
 With `[store] enabled = false` there are no files: the stores and logs are in memory,
 and the author keeps state through capture and restore (spec/world.md).
@@ -90,7 +90,7 @@ registration of the name after a reopen gets a revision above it.
 
 | Key | Value |
 |---|---|
-| `schema` | The schema version, a number. 2 is this document. |
+| `schema` | The schema version, a number. 4 is this document. |
 | `campaign_id` | The campaign ID. It must equal the folder's name. |
 | `journal_bytes` | The bytes of the bodies of the journal rows, decimal text. The sidecar writes it in the transaction that adds journal rows and in the one that deletes them. A file without it gets it at open, from one sum over the table. |
 | `campaign` | The campaign record: ID, name, state (`active`, `suspended`, `finished`), theaters, the theater to load, clock, created time, the author's component schema versions, and the outcome of a finished campaign. Its `state` key keeps its layout in every schema version, so the state is read before a migration. The platform schema version is `schema`. |
@@ -117,6 +117,16 @@ load; a body without the key has none. A further unit has no `unit` row. A load 
 a store whose further or retired IDs are at or past the next `EntityId`, are also a
 group or unit, or are held twice.
 
+An adopted group (spec/world.md, "Adopted entities") is a `group` row with state
+`adopted` and `adopted_in`, the agent boot and mission generation it was adopted in. It
+has no spec beyond its country, coalition, category, theater and label, no order,
+options, components or lost policy, and `spec_rev` 0. `members` lists the units
+adopted in it now, and a unit whose adoption ended until another unit is adopted in
+the group. Its units are `unit` rows with their type, label, last observed
+state, death fact or left mark, and DCS object ID, and no skill or further keys. Its
+removal is the end of its adoption, so a removed adopted group's body needs no cause.
+Flight state, speed and the sample stamp are not stored.
+
 A `marker` body holds `kind` (`mark`, `drawing` or `menu`), `spec_rev`, `scope`,
 `target`, `removed`, `removed_at_ms` and `removed_cause` (`expired` or `evicted`; absent
 for the controller's). A mark adds `theater`, `x`, `y`, `z`, `text` and `read_only`; a
@@ -139,8 +149,9 @@ the next slot of the pool as decimal text (0 when none was given). A removed ite
 markup group's name though the markup group may have no row.
 
 The journal holds the entries spec/world.md says are journalled, each with its `kind`
-(`command`, `outcome`, `death`, `removed` with its `cause`, `controller`, `expired` or
-`evicted` (an entry without one is the controller's), `purged`, `layer` with its `name`
+(`command`, `outcome`, `death`, `removed` with its `cause`, `controller`, `expired`,
+`evicted` or `adoption_ended` (an entry without one is the controller's), `adopted` with
+the unit and its group when the sidecar adopts a unit, `purged`, `layer` with its `name`
 and whether it was `removed`, and so on), the entity it names (0 for none), the wall
 time it was made and its fields. The journal is an audit trail: the sidecar appends to
 it and never reads an entry's body back. An `inflight` row is inserted with the `command` entry that
@@ -356,6 +367,7 @@ is kept, and the campaign is not opened.
 |---|---|
 | 2 | Creates the `marker`, `layer` and `dcs_issue` tables, empty |
 | 3 | Creates the `mission_file` table, empty. A next mission in `meta.world` without the new keys reads as before |
+| 4 | Changes no table: no table of the store holds a player key. It marks the version from which a campaign's event history names players by ucid. The history is a file of its own, rewritten at load ("Event history"). From this version an `entity` body may have state `adopted` and `adopted_in`, and the journal may hold `adopted` entries and `adoption_ended` removals, which an older sidecar cannot read |
 
 There is no downgrade. A sidecar of schema 2 refuses a schema 3 file, as it refuses any
 newer version. The way back is to restore the `pre_migration` backup, which loses every
@@ -410,7 +422,7 @@ A copy stopped between the two has no `bytes` and gets it at its next open.
 
 | Table | Columns | Rows |
 |---|---|---|
-| `meta` | `key TEXT PRIMARY KEY`, `value BLOB` | `format` (1, a number), `campaign_id` (decimal text; 0 for the server log), `package` (the Protobuf package of the bodies, `nanoprobe.v1alpha1`), `bytes` (decimal text: the bytes of the bodies of the event rows; written in the transaction that adds rows and in the one that deletes them, except in the backups' copy (see "Backups"); a file without it gets it at open, from one sum over the table) |
+| `meta` | `key TEXT PRIMARY KEY`, `value BLOB` | `format` (1, a number), `campaign_id` (decimal text; 0 for the server log), `package` (the Protobuf package of the bodies, `nanoprobe.v1alpha1`), `bytes` (decimal text: the bytes of the bodies of the event rows; written in the transaction that adds rows and in the one that deletes them, except in the backups' copy (see "Backups"); a file without it gets it at open, from one sum over the table), `player_ids` (`ucid`: the bodies name players by ucid; a file made now has it, and a file made before has none until the rewrite below) |
 | `event` | `seq INTEGER PRIMARY KEY`, `wall_ms INTEGER`, `source TEXT`, `body BLOB` | One per event |
 
 `source` names what the event was made from, so an event made again after a crash is
@@ -425,6 +437,16 @@ not logged twice. It is unique where it is not null:
 - A route event (spec/world.md), which the sidecar makes again from samples read
   again: `route:<group EntityId>:<order revision>:<waypoint index or end>`.
 - Any other event the sidecar makes: null.
+
+A file without `player_ids` holds bodies that name players by the keyed hash that came
+before the ucid (a campaign made by a sidecar of schema 3 or below, the server log of
+a sidecar before the server store's schema 2, or a copy of either). The sidecar rewrites
+the player fields of every body in one transaction when it loads the file: `WorldEvent`
+initiators, targets and launch players, `PlayerEvent`, `AuthorEvent`, `MenuEvent`, `LoadoutEvent` and
+`ModerationEvent`. Each key becomes the ucid `legacy_player_key` pairs it with, and the
+transaction sets `player_ids`. A key with no pair stays as it was; the sidecar counts
+those and logs the count once for the file, never a key. A backup copy of the file keeps
+the file's own mark and starts again when the source was rewritten since the copy.
 
 Sequence numbers grow by one from row to row. The driver commits the events of a step
 in one transaction before it publishes them (above), so a number a client has seen is
@@ -458,8 +480,8 @@ limit deleted it, is refused with `SEQUENCE_EXPIRED` (spec/errors.md).
 | Table | Columns | Rows |
 |---|---|---|
 | `meta` | `key TEXT PRIMARY KEY`, `value BLOB` | `schema`; `epoch`, the command epoch (spec/commands.md); `open`, as a campaign store's |
-| `player_secret` | `id INTEGER PRIMARY KEY`, `secret BLOB` | One row: the secret player keys are derived with (spec/world.md, "Players") |
-| `player` | `key TEXT PRIMARY KEY`, `ucid TEXT`, `body BLOB` | One per player key the server has given |
+| `player` | `ucid TEXT PRIMARY KEY`, `body BLOB` | One per ucid the server has seen (spec/world.md, "Players") |
+| `legacy_player_key` | `key TEXT PRIMARY KEY`, `ucid TEXT` | The pairs of the keyed hash that named players before the ucid did, kept by the migration to schema 2 and by `players.json`. They rewrite the keys an events file still holds ("Event history"). Empty on a store made at schema 2. |
 | `idempotency` | `key TEXT PRIMARY KEY`, `at_ms INTEGER`, `campaign INTEGER`, `request_hash BLOB`, `response BLOB` | One per changing call answered: for a call on no campaign, the whole answer; for a call on a campaign, the index (`campaign` set, `request_hash` and `response` null) |
 | `extension` | `name TEXT PRIMARY KEY`, `body BLOB` | Server-scoped extension data, by name |
 | `deleted_campaign` | `id INTEGER PRIMARY KEY`, `at_ms INTEGER` | One per campaign deleted through the API, so its tag is never given again (spec/world.md, "Names") |
@@ -487,12 +509,18 @@ The server event log is `server/events.sqlite`, laid out as a campaign's, with
 `campaign_id` 0 and its own sequence numbers. `server_log_days` is its retention, by
 the rule above.
 
-A player's key is the same in every campaign of the server. An existing
+A player's ucid is the same in every campaign of the server. An existing
 `players.json` in `[store] dir` (written before the server store) is read once into the
-server store and renamed `players.json.migrated`.
+server store and renamed `players.json.migrated`: its ucids become players, its pairs go
+to `legacy_player_key`, and its secret is not kept.
+
+The server store's schema is 2. Step 2 makes `player` hold one row per ucid (`ucid TEXT
+PRIMARY KEY`, `body BLOB`), taken from the ucid column of the rows it held, copies the
+key-to-ucid pairs to `legacy_player_key`, and drops `player_secret`. The store is backed
+up before the step, as a campaign store is.
 
 The `server` folder is made with mode 0700 on Linux and macOS, and set to it at every
-open: it holds the player secret, the key-to-ucid pairs and their backups.
+open: it holds ucids and their backups.
 `players.json.migrated` is set to mode 0600 before it is renamed and is kept as the
 record of the migration. Nothing in the `server` folder, `players.json` or
 `players.json.migrated` is ever put in a diagnostics bundle or a campaign backup.
@@ -544,7 +572,7 @@ What each operation of the Campaign service does to the files:
 | Create | A new folder with its store (the campaign record, state `suspended`, or `active` when the call activates it, and an empty world) and its events file. A call that activates a campaign whose theater has no template is refused before the folder is made. |
 | Activate | A finished campaign is refused (`FAILED_PRECONDITION`) before anything is opened or migrated. The campaign's shell is written first (see "Mission shells"); a theater with no template, a template that does not parse, a shell that does not render, or an airport the template lacks is refused before anything is created, suspended, opened or sent: the active campaign stays active. A shell that cannot be saved is refused after the active campaign's groups are captured; nothing is suspended, opened or sent. The active campaign, if any, is suspended first. Then the target's store is opened (and migrated), its state set to `active`, and its mission loaded: the load is owed in `meta.world` from the activation's commit, before the call answers, and the `MISSION_LOAD` is sent once the agent is attached and knows the campaign. The commit that folds in its result clears it: `APPLIED` clears it; `NOT_SENT` keeps it owed and it is sent again with the same file; any other outcome is logged and clears it. If the open fails, no campaign is active. Exactly one campaign is active per DCS instance. |
 | Reload | `Reload` on the active campaign. Refused before the capture: no active campaign, an owed load, a theater with no template, a template that does not parse, a shell that does not render, and an airport the template lacks. A shell that cannot be saved is refused after the capture: the groups are captured, and nothing is suspended, opened or sent. So is a `SetNextMission` or `SetCampaignTemplate` that lands during the capture and makes the shell fail. The driver captures every group DCS holds, as Suspend does; then writes the shell for the next mission's theater (the loaded one when it names none; the campaign's own theater when the loaded one is not one of the campaign's, as after a DCS restart into a foreign mission), and commits a checkpoint and the owed load together. The call answers `PENDING`; the load then runs as an activation's does, with the same spawning hold. A theater change is a reload whose shell is on another theater: entities on a theater that is not loaded stay `virtual` and return when it is loaded again. |
-| Suspend | The driver captures every group and static DCS holds (`CAPTURE`) and waits up to `result_wait_s` for the results, which the store takes as they arrive. Then it tells the agent there is no active campaign (`CAMPAIGN` 0), writes the campaign clock into the record, takes a final checkpoint, sets the state to `suspended`, clears an owed mission load, and closes the store cleanly. DCS keeps running whatever it has, unmanaged. A repeat of the call under its answered key captures nothing. |
+| Suspend | The driver captures every managed group and static DCS holds (`CAPTURE`; never an adopted group, spec/world.md "Adopted entities") and waits up to `result_wait_s` for the results, which the store takes as they arrive. Then it tells the agent there is no active campaign (`CAMPAIGN` 0), writes the campaign clock into the record, takes a final checkpoint, sets the state to `suspended`, clears an owed mission load, and closes the store cleanly. DCS keeps running whatever it has, unmanaged. A repeat of the call under its answered key captures nothing. |
 | Finish | As suspend, with state `finished` and the outcome record. A finished store is read-only: it is never activated or migrated again, only read. |
 | Set a template | `SetCampaignTemplate` names a `.miz` file by its path as the sidecar opens it, or no path to remove the template. The sidecar reads the file once, checks it, and writes its bytes to the campaign's row of the `template` table in one store commit; with no path it removes the row. The copy is the campaign's template from then on: an activation, a reload, a backup, a restore, an export and a restarted sidecar use the row and never open the path, and a change to the file takes effect when the template is set again. Refused, each with the campaign's template left as it was (spec/errors.md): a theater that is not one of the campaign's; a path that is not absolute, or that does not resolve, after symbolic links and `..`, to a file in a folder that `[missions] template_dirs` lists (spec/config.md); a file that cannot be read; a file over 16 MiB; one whose `theatre` member does not name the theater exactly; one whose `mission` or `warehouses` does not parse with the fields the shell writer changes; one that places a group, unit or static whose name reads as a platform name (spec/world.md, "Names"); and, under "Free space", one the file system has no room for. A repeat of an answered call gets its first answer, whatever has become of the file. |
 | Backup | A backup with reason `manual` (`BackupCampaign`), refused under "Free space". `ListCampaignBackups` reads the folder without opening the store. |

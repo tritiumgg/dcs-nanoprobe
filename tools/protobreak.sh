@@ -14,6 +14,11 @@
 # schema. When no base holds a schema there is nothing to compare and the
 # check passes. A named ref that does not resolve, or that shares no history
 # with HEAD, is an error.
+#
+# Accepted breaks: when proto/BREAKING.md differs between the merge base and
+# HEAD, the check still runs buf breaking and prints its findings, and passes.
+# The acceptance covers only the change that edits that file; a later change
+# that leaves the file alone has to break nothing.
 set -eu
 
 resolves() {
@@ -58,5 +63,17 @@ fi
 
 short=$(git rev-parse --short "$base")
 echo "comparing the schema against $ref (merge base $short)"
-buf breaking --against ".git#ref=$base"
-echo "ok  no breaking change against $ref (merge base $short)"
+if git diff --quiet "$base" HEAD -- proto/BREAKING.md; then
+    buf breaking --against ".git#ref=$base"
+    echo "ok  no breaking change against $ref (merge base $short)"
+else
+    # The change edits proto/BREAKING.md: its breaks are accepted, and shown.
+    # buf exits 100 when it finds breaks; any other failure is an error.
+    status=0
+    buf breaking --against ".git#ref=$base" || status=$?
+    case "$status" in
+        0) echo "ok  no breaking change against $ref (merge base $short)" ;;
+        100) echo "ok  the breaks above are accepted by proto/BREAKING.md" ;;
+        *) exit "$status" ;;
+    esac
+fi

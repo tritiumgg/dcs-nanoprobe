@@ -1581,12 +1581,14 @@ const TIER_POSITIONS: u8 = 4;
 const TIER_VITALS: u8 = 6;
 
 /// The shim's function list, by index: the position getter by object ID
-/// (false when DCS lacks it), a unit's `getLife`, a static's `getLife`, and
-/// `getPoint`.
+/// (false when DCS lacks it), a unit's `getLife`, a static's `getLife`,
+/// `getPoint`, and a unit's `inAir` (absent from an older shim's list, which
+/// then reads no flight state).
 const FN_BY_ID: c_int = 1;
 const FN_UNIT_LIFE: c_int = 2;
 const FN_STATIC_LIFE: c_int = 3;
 const FN_POINT: c_int = 4;
+const FN_IN_AIR: c_int = 5;
 
 /// The number at field `key` of the table on top of the stack.
 ///
@@ -1644,9 +1646,10 @@ unsafe fn rows_here(state: *mut State, tier: u8, slots: &[u32], values: &[i64]) 
             let stop = if tier == TIER_VITALS {
                 lua::lua_rawgeti(state, 2, slot as c_int + 1);
                 if lua::lua_type(state, -1) != lua::TTABLE {
-                    driver::vitals(slot, None)
+                    driver::vitals(slot, None, None)
                 } else {
                     let unit = value > 0;
+                    let flight = value >= nanoprobe_agent_link::sampler::FLIGHT_READ;
                     lua::lua_pushvalue(state, -1);
                     let life = if unit { FN_UNIT_LIFE } else { FN_STATIC_LIFE };
                     if !call_listed(state, life, 1) {
@@ -1656,7 +1659,19 @@ unsafe fn rows_here(state: *mut State, tier: u8, slots: &[u32], values: &[i64]) 
                     }
                     let life = arg_finite(state, -1);
                     lua::lua_settop(state, base + 1);
-                    driver::vitals(slot, life)
+                    // `inAir` after the life, on the object at base + 1. A
+                    // raise leaves only the flight state out of the row.
+                    let mut air = None;
+                    if flight {
+                        lua::lua_pushvalue(state, -1);
+                        if call_listed(state, FN_IN_AIR, 1)
+                            && lua::lua_type(state, -1) == lua::TBOOLEAN
+                        {
+                            air = Some(lua::lua_toboolean(state, -1) != 0);
+                        }
+                        lua::lua_settop(state, base + 1);
+                    }
+                    driver::vitals(slot, life, air)
                 }
             } else if value > 0 && by_id {
                 lua::lua_pushnumber(state, value as f64);
@@ -1712,8 +1727,10 @@ unsafe fn rows_here(state: *mut State, tier: u8, slots: &[u32], values: &[i64]) 
 /// without attitude and of vitals itself ([`rows_here`]) and returns the
 /// next batch of another tier. Writes into `buf[1..n]`, for the row tiers,
 /// each row's value ([`nanoprobe_agent_link::Sampler::buffer_values`]: a
-/// unit's object ID for positions without attitude, minus the slot plus one
-/// for a static, else the slot plus one), and returns the tier code, the row count and the
+/// unit's object ID for positions without attitude; for vitals, the slot plus
+/// one, plus [`nanoprobe_agent_link::sampler::FLIGHT_READ`] (2^32) for a unit
+/// whose read also reads `inAir`; minus the slot plus one for a static; else
+/// the slot plus one), and returns the tier code, the row count and the
 /// flag; nothing when the budget is spent. `buf` is the shim's array, made
 /// with at least 256 entries: only entries that exist are written, so the
 /// table never grows and the write cannot raise.
@@ -1820,7 +1837,8 @@ unsafe fn work_stopped(state: *mut State) -> c_int {
     unsafe { push_bool(state, driver::stopped()) }
 }
 
-/// `vit(slot, life)`: a row's life. Returns true to stop.
+/// `vit(slot, life, air)`: a row's life, and what `inAir` gave when the
+/// row read it (a boolean; anything else for no read). Returns true to stop.
 unsafe fn work_vit(state: *mut State) -> c_int {
     // SAFETY: a live state.
     let Some(slot) = (unsafe { arg_slot(state, 1) }) else {
@@ -1829,8 +1847,12 @@ unsafe fn work_vit(state: *mut State) -> c_int {
     };
     // SAFETY: as above.
     let life = unsafe { arg_finite(state, 2) };
+    // SAFETY: as above; type and boolean reads of an argument never raise.
+    let air = unsafe {
+        (lua::lua_type(state, 3) == lua::TBOOLEAN).then(|| lua::lua_toboolean(state, 3) != 0)
+    };
     // SAFETY: as above.
-    unsafe { push_bool(state, driver::vitals(slot, life)) }
+    unsafe { push_bool(state, driver::vitals(slot, life, air)) }
 }
 
 /// The slots and causes `loadouts` hands out, kept to avoid an allocation.

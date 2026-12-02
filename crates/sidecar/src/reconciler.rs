@@ -39,9 +39,18 @@ mod players;
 mod ruins;
 
 use crate::store::{
-    Authority, CapturedMore, Entry, Group, Journalled, Kind, LeftAs, Loaded, LostPolicy, Outcome,
-    Point, Store, Unit, UnitState,
+    Authority, CapturedMore, Entry, Flight, Group, Journalled, Kind, LeftAs, Loaded, LostPolicy,
+    Outcome, Point, ReadStamp, Store, Unit, UnitState,
 };
+
+/// `S_EVENT_TAKEOFF` and `S_EVENT_LAND`, which set a unit's flight state at
+/// once (spec/world.md, "Flight state"; IDs LIVE, lua/mock/api/server.txt).
+const EVENT_TAKEOFF: u32 = 3;
+const EVENT_LAND: u32 = 4;
+/// The `event_field` codes of an event's model time and its initiator
+/// (spec/records.md, "Codes: event_field").
+const FIELD_TIME: u64 = 1;
+const FIELD_INITIATOR: u64 = 2;
 
 /// A `NOT_READY` hold: the revision, the lifecycle change count and the FRAME
 /// count at the answer.
@@ -174,6 +183,9 @@ pub struct Counters {
     /// Drift destroys written for objects whose names are of entities the
     /// store does not hold (`bound.rs`).
     pub orphan_destroys: u64,
+    /// Adoptions the store refused: an ID it holds as a managed entity, or
+    /// no mission loaded (`adopt.rs`).
+    pub adopt_refused: u64,
 }
 
 impl Counters {
@@ -198,6 +210,7 @@ impl Counters {
         self.respawns_held += o.respawns_held;
         self.enumerate_requests += o.enumerate_requests;
         self.coalition_disagreements += o.coalition_disagreements;
+        self.adopt_refused += o.adopt_refused;
         self.lives_restored += o.lives_restored;
         self.lives_lost += o.lives_lost;
         self.ruins_spawned += o.ruins_spawned;
@@ -306,6 +319,10 @@ pub struct Reconciler {
     /// The agent boot, generation and active campaign of the last `FRAME`,
     /// replays included, which stamp the records after it.
     stamp: (u64, u32, u64),
+    /// The agent boot and the wall-clock time minus the agent's real time,
+    /// from its last live `FRAME`: what a sample's stamp is dated by, as
+    /// the API's event stamps are.
+    wall_offset: Option<(u64, f64)>,
     inflight: Inflight,
     /// The binding mirror, by DCS object ID, for the loaded mission.
     binding: HashMap<u64, Binding>,
@@ -539,6 +556,7 @@ impl Reconciler {
             // Records delivered again after a restart come before the next
             // FRAME: they keep the stamp they were first read under.
             stamp: store.last_stamp().unwrap_or((0, 0, 0)),
+            wall_offset: None,
             inflight,
             binding: HashMap::new(),
             run: None,
@@ -739,6 +757,21 @@ impl Reconciler {
                 self.frames_read += 1;
                 self.stamp = (r.agent_boot, f.mission_gen, f.campaign);
                 store.set_sample_time(f.model_time);
+                let now_s = store.now_ms() as f64 / 1000.0;
+                if f.replay == 0 && f.real_time.is_finite() {
+                    self.wall_offset = Some((r.agent_boot, now_s - f.real_time));
+                }
+                let wall_s = match self.wall_offset {
+                    Some((boot, o)) if boot == r.agent_boot => o + f.real_time,
+                    _ => now_s,
+                };
+                store.set_frame_stamp(ReadStamp {
+                    wall_s,
+                    model_time: f.model_time,
+                    mission_gen: f.mission_gen,
+                    frame: f.frame,
+                    agent_boot: r.agent_boot,
+                });
                 if f.replay == 0 {
                     if r.agent_boot == self.agent_boot || self.agent_boot == 0 {
                         if self.lifecycle != f.lifecycle {
@@ -783,11 +816,18 @@ impl Reconciler {
             Input::ObjectGone(g) => {
                 if self.current(store, r.agent_boot) {
                     self.base_gone(g.object);
-                    // An adopted unit has an ID and no row, as a purged one
-                    // has: its death is not a purged unit's.
-                    let adopted = self.adopted_object(g.object);
-                    self.adopt_gone(g.object);
-                    self.gone(store, g, adopted);
+                    // An adopted unit's row, or one the store holds as
+                    // adopted before its `OBJECT` was read back: its
+                    // adoption ends, and no managed rule reads it.
+                    let adopted = self.adopted_object(g.object)
+                        || (g.entity != 0 && store.is_adopted(EntityId(g.entity)));
+                    if !adopted {
+                        self.gone(store, g, false);
+                    } else if self.stamp.2 == store.campaign().0 {
+                        self.adopt_gone(store, g.object, g.entity, g.reason);
+                    } else {
+                        self.counters.other_campaign += 1;
+                    }
                 }
             }
             Input::Seen(s) => {
@@ -819,28 +859,41 @@ impl Reconciler {
             Input::Positions(rows) => {
                 if self.current(store, r.agent_boot) {
                     for p in rows {
-                        if let Some(b) = self.binding.get(&p.object)
-                            && !self.keeps_place(store, b.unit)
-                        {
-                            let at = Point {
-                                x: p.x,
-                                y: p.y,
-                                z: p.z,
-                            };
-                            store.observe_position(b.unit, at);
+                        let at = Point {
+                            x: p.x,
+                            y: p.y,
+                            z: p.z,
+                        };
+                        if let Some(b) = self.binding.get(&p.object) {
+                            if !self.keeps_place(store, b.unit) {
+                                store.observe_position(b.unit, at);
+                            }
+                        } else if let Some(unit) = self.adopted_unit(p.object) {
+                            store.observe_position(unit, at);
                         }
                     }
                 }
             }
             Input::Vitals(rows) => {
                 if self.current(store, r.agent_boot) {
+                    let at = store.frame_stamp();
                     for v in rows {
+                        let flight = v.air.map(|a| if a { Flight::Air } else { Flight::Ground });
                         if let Some(b) = self.binding.get(&v.object) {
-                            match self.life_held.get(&b.unit) {
-                                None if self.life_asked(store, b.unit) => {}
-                                None => store.observe_vitals(b.unit, v.life),
-                                Some((Some(held), _)) => store.observe_vitals(b.unit, *held),
+                            let unit = b.unit;
+                            match self.life_held.get(&unit) {
+                                None if self.life_asked(store, unit) => {}
+                                None => store.observe_vitals(unit, v.life),
+                                Some((Some(held), _)) => store.observe_vitals(unit, *held),
                                 Some((None, _)) => {}
+                            }
+                            if let Some(f) = flight {
+                                store.observe_flight(unit, f, at);
+                            }
+                        } else if let Some(unit) = self.adopted_unit(v.object) {
+                            store.observe_vitals(unit, v.life);
+                            if let Some(f) = flight {
+                                store.observe_flight(unit, f, at);
                             }
                         }
                     }
@@ -856,7 +909,12 @@ impl Reconciler {
                     self.warehouse_sample(store, &w);
                 }
             }
-            Input::Event(_) => self.counters.events += 1,
+            Input::Event(e) => {
+                self.counters.events += 1;
+                if self.current(store, r.agent_boot) {
+                    self.flight_event(store, &e);
+                }
+            }
             // Read by the API's event log, not by the reconciler. The API
             // hub folds an `AMMO` into the store's unit.
             Input::Other(_)
@@ -866,6 +924,37 @@ impl Reconciler {
             | Input::Menu(_)
             | Input::Extension(_) => self.counters.other += 1,
         }
+    }
+
+    /// A takeoff sets its initiator's flight state to the air and a landing
+    /// to the ground, at the event's model time, when the initiator is a
+    /// unit the store holds (spec/world.md, "Flight state").
+    fn flight_event(&self, store: &mut Store, e: &nanoprobe_transport::records::Event) {
+        let flight = match e.id {
+            EVENT_TAKEOFF => Flight::Air,
+            EVENT_LAND => Flight::Ground,
+            _ => return,
+        };
+        let Some(object) = e
+            .number(FIELD_INITIATOR)
+            .filter(|n| (0.0..9.007_199_254_740_992e15).contains(n))
+            .map(|n| n as u64)
+        else {
+            return;
+        };
+        let Some(unit) = self
+            .binding
+            .get(&object)
+            .map(|b| b.unit)
+            .or_else(|| self.adopted_unit(object))
+        else {
+            return;
+        };
+        let mut at = store.frame_stamp();
+        if let Some(t) = e.number(FIELD_TIME).filter(|t| t.is_finite()) {
+            at.model_time = t;
+        }
+        store.observe_flight(unit, flight, at);
     }
 
     /// Whether a record stamped with the last `FRAME` belongs to the loaded
@@ -913,6 +1002,9 @@ impl Reconciler {
             mission_gen,
             theater: theater.clone(),
         });
+        // Every adoption of the old mission ends now, before the new
+        // generation clears what the store keeps of DCS's objects.
+        self.adopt_refresh(store);
         self.binding.clear();
         self.unresolved.clear();
         self.orphans.clear();
@@ -2274,7 +2366,8 @@ impl Reconciler {
                         store.transition(id, Trigger::PolicyDead).expect("lost");
                     }
                 },
-                State::Dead | State::Unspawnable => {}
+                // An adopted group is observed, never reconciled.
+                State::Dead | State::Unspawnable | State::Adopted => {}
             }
         }
         if !self.attached {
@@ -3169,14 +3262,21 @@ impl Reconciler {
         }
         let binding = &self.binding;
         let object_of = |e: EntityId| binding.iter().find(|(_, r)| r.unit == e).map(|(o, _)| *o);
-        let target_now = |t: EntityId| match store.group(t) {
-            Some(x) if x.kind == Kind::Group => bound
+        let adopted = |t: EntityId| self.adopted_target(t);
+        // An adopted target is named by its DCS group ID or object ID while
+        // it is adopted (spec/world.md, "Adopted entities").
+        let target_now = |t: EntityId| match (adopted(t), store.group(t)) {
+            (Some((true, dcs)), _) => Some(Target::Group(dcs)),
+            (Some((false, object)), _) => Some(Target::Unit(object)),
+            (None, Some(x)) if x.state == State::Adopted => None,
+            (None, Some(x)) if x.kind == Kind::Group => bound
                 .get(&t)
                 .copied()
                 .filter(|v| *v != 0)
                 .map(Target::Group),
-            Some(_) => object_of(t).map(Target::Static),
-            None => object_of(t).map(Target::Unit),
+            (None, Some(_)) => object_of(t).map(Target::Static),
+            (None, None) if store.is_adopted(t) => None,
+            (None, None) => object_of(t).map(Target::Unit),
         };
         let rev = g.order_rev;
         let held = self.order_held.get(&id).copied().unwrap_or(0);

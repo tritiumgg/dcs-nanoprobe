@@ -82,11 +82,11 @@ const LIMIT_S: u64 = 900;
 /// spawns at the start.
 pub(crate) const HELLO_POINTS: [(f64, f64); 2] = [(-290_000.0, 680_000.0), (-289_000.0, 680_000.0)];
 
-const USAGE: &str = "usage: cargo xtask sidecar <name> [--part all|conformance|hello|template|static-template|static-replace|drawing-layers|typed-shapes|mission-content|template-heliport --file FILE|payload-preset|shell [--template FILE]]
+const USAGE: &str = "usage: cargo xtask sidecar <name> [--part all|conformance|hello|template|static-template|static-replace|drawing-layers|typed-shapes|mission-content|template-heliport --file FILE|payload-preset|players-in-world|shell [--template FILE]]
        cargo xtask sidecar <windows-ssh name> --part saved-files --stm PATH --preset PATH --preset-name NAME";
 
 /// The parts that drive one API test against the sidecar and stop it.
-const ONE_API_PART: [&str; 8] = [
+const ONE_API_PART: [&str; 9] = [
     "template",
     "static-template",
     "static-replace",
@@ -95,6 +95,7 @@ const ONE_API_PART: [&str; 8] = [
     "mission-content",
     "template-heliport",
     "payload-preset",
+    "players-in-world",
 ];
 
 pub fn command(repository: &Path, args: &[&str]) -> Result<ExitCode, String> {
@@ -136,6 +137,7 @@ pub fn command(repository: &Path, args: &[&str]) -> Result<ExitCode, String> {
                 "typed-shapes",
                 "mission-content",
                 "payload-preset",
+                "players-in-world",
                 "shell",
             ]
             .contains(p) =>
@@ -203,6 +205,8 @@ pub fn command(repository: &Path, args: &[&str]) -> Result<ExitCode, String> {
         &["template_heliport"]
     } else if part == "payload-preset" {
         &["payload_preset"]
+    } else if part == "players-in-world" {
+        &["players_in_world"]
     } else if part == "shell" {
         &[
             "reload",
@@ -233,6 +237,7 @@ pub fn command(repository: &Path, args: &[&str]) -> Result<ExitCode, String> {
                     || part == "mission-content"
                     || part == "template-heliport"
                     || part == "payload-preset"
+                    || part == "players-in-world"
                     || k.starts_with(part)
             })
             // A skipped item is reported, not failed.
@@ -556,9 +561,10 @@ fn with_map(
     let host_map = host.host_path(map_dir)?;
     let host_token = host.host_path(&run.remote.full_path(TOKEN))?;
     let host_missions = host.host_path(&format!("{profile}/{MISSIONS_DIR}"))?;
-    // The shell part restarts the sidecar with DCS: its store must outlive
-    // the container's tmpfs.
-    let host_store = if part == "shell" {
+    // The shell part restarts the sidecar with DCS, and players-in-world
+    // restarts its container: its store must outlive the container's tmpfs.
+    let keeps_store = part == "shell" || part == "players-in-world";
+    let host_store = if keeps_store {
         let store_dir = format!("{profile}/{STORE_DIR}");
         run.sh("mkdir -p \"$1\" && chmod 700 \"$1\"", &[&store_dir])?;
         host.host_path(&store_dir)?
@@ -694,7 +700,7 @@ fn with_map(
                 "{} -v \"$5/sidecar.toml\":/etc/nanoprobe/sidecar.toml:ro -v \"$5/tokens.toml\":/etc/nanoprobe/tokens.toml:ro \
                  -v \"$6\":/missions:{mode} {restart} {store} {IMAGE} >/dev/null",
                 common(SIDECAR_C),
-                store = if part == "shell" {
+                store = if keeps_store {
                     "-v \"$7\":/var/lib/nanoprobe".to_owned()
                 } else {
                     format!(
@@ -761,10 +767,35 @@ fn with_map(
                     template.ok_or("template-heliport needs --file")?,
                     results,
                 ),
+                "players-in-world" => crate::shell_live::players_in_world::drive(
+                    run,
+                    &endpoint,
+                    &token,
+                    &|| {
+                        host.sh("docker restart -t 20 \"$1\" >/dev/null", &[SIDECAR_C], b"")?;
+                        let deadline = Instant::now() + Duration::from_secs(60);
+                        loop {
+                            let logs = host.text(
+                                "docker logs --since 70s \"$1\" 2>&1 || true",
+                                &[SIDECAR_C],
+                            )?;
+                            if logs.matches("listening on").count() >= 1 {
+                                return Ok(());
+                            }
+                            if Instant::now() > deadline {
+                                return Err(format!(
+                                    "the sidecar did not listen again within 60 s: {logs}"
+                                ));
+                            }
+                            std::thread::sleep(Duration::from_secs(1));
+                        }
+                    },
+                    results,
+                ),
                 _ => crate::shell_live::payload_preset::drive(run, &endpoint, &token, results),
             };
             results["sidecar_logs"] =
-                json!(host.text("docker logs --tail 200 \"$1\" 2>&1 || true", &[SIDECAR_C])?);
+                json!(host.text("docker logs --tail 3000 \"$1\" 2>&1 || true", &[SIDECAR_C])?);
             forward.stop();
             host.sh("docker stop -t 20 \"$1\" >/dev/null", &[SIDECAR_C], b"")?;
             results["sidecar"] = json!({

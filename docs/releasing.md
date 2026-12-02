@@ -99,7 +99,9 @@ Reproduce it on a development machine with the same command: `mise run check` or
   `mise run check` does not know. Search the log of the step that runs
   `mise run check` for "comparing the schema against" or "no schema at": the line
   names the base and its merge base. Reproduce it with
-  `mise exec -- sh tools/protobreak.sh <commit>`.
+  `mise exec -- sh tools/protobreak.sh <commit>`. A change that edits
+  `proto/BREAKING.md` has its breaks accepted: the step prints the findings and says so.
+  Each release's breaks are logged there, so a release with breaks has its entry.
 - The secret scan of the history: reproduce it with
   `mise exec -- gitleaks git --redact --no-banner .`. A secret it finds is already on
   GitHub: treat it as exposed and rotate it before anything else.

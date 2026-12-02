@@ -236,6 +236,28 @@ store is schema 3. It migrates a schema 2 store on its first open; a 0.2.0 sidec
 refuses the migrated file. A campaign's files count toward its store's size: at most
 64 files and 64 MiB per campaign.
 
+**0.4.0.** A breaking release: upgrade the agent and the sidecar together. The agent and
+the sidecar of 0.4.0 speak transport layout 3, and a sidecar does not attach to an
+agent of another layout: it logs the layout hash it was given and keeps retrying.
+Controllers built for 0.3 need changes too (the controller guide and
+[release-notes.md](release-notes.md)).
+
+- Players are named by the ucid DCS gives each client, in the API and in stored
+  events. The sidecar keeps no secret for players any more. Logs and diagnostics
+  bundles still never carry a ucid, but every controller you give a token now sees
+  ucids: treat a token as giving access to them.
+- The server store goes to schema 2 and each campaign store to schema 4, each after a
+  `pre_migration` backup. A 0.3 sidecar refuses the migrated files.
+- At its first load the sidecar rewrites the player keys in each campaign's events
+  file, and in the server log, to ucids, once. A line on standard error such as
+  `nanoprobe: <file>: 3 player keys in the event history have no ucid on record and
+  stay as they are` counts keys whose player the server store never paired with a
+  ucid: events from before the server store kept players. Those events keep the old
+  key; nothing else is affected.
+- Player aircraft appear in the World service as unmanaged groups, so a controller's
+  `ListWorld` and `WatchWorld` show them. The sidecar keeps them in the store, and a
+  campaign backup carries them.
+
 ## Uninstall
 
 Uninstall deletes the profile's `nanoprobe` folder and everything in it, a mission

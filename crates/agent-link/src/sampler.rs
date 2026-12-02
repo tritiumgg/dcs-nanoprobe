@@ -262,6 +262,11 @@ struct Row {
     life_marked: bool,
     /// When its life was last read.
     life_at: Option<Instant>,
+    /// A unit whose next life read also reads `inAir`: it was added, its
+    /// first `OBJECT` since a `HELLO` was queued, or a takeoff, landing or
+    /// runway event named it (spec/sampling.md, "Tiers"). A subscribed unit
+    /// reads it on every vitals read regardless.
+    flight_marked: bool,
     /// A subscription names it.
     watched: bool,
     /// Its object ID waits in the queue of existence checks.
@@ -292,6 +297,7 @@ impl Row {
             unmoved: 0,
             life_marked: false,
             life_at: None,
+            flight_marked: false,
             watched: false,
             checking: false,
             death_named: false,
@@ -319,6 +325,12 @@ impl Row {
     /// and on the slow sweep.
     fn vital(&self) -> bool {
         self.watched
+    }
+
+    /// Its next vitals read also reads `inAir`: a unit that a subscription
+    /// names or that is marked for a flight read.
+    fn wants_flight(&self) -> bool {
+        self.unit() && (self.watched || self.flight_marked)
     }
 }
 
@@ -975,6 +987,9 @@ pub struct Sampler {
     recount: bool,
     /// Rows an event named since their life was read.
     life_marks: Vec<u32>,
+    /// Objects whose flight read a closing vitals batch left out, kept to
+    /// avoid an allocation.
+    flight_unsent: Vec<u64>,
     /// Loadout reads a birth or a takeoff event asked for, in the order
     /// they came, one entry per object.
     loadouts: Vec<LoadoutMark>,
@@ -1041,6 +1056,11 @@ const VITALS_EVERY: Option<u64> = Some(12);
 /// A row an event names is read again no sooner than this after its last
 /// read, seconds.
 const LIFE_AGAIN_S: f64 = 1.0;
+
+/// Added to a unit's vitals buffer value when its read also reads `inAir`
+/// ([`Sampler::buffer_values`]): above every slot plus one, and exact in a
+/// Lua number.
+pub const FLIGHT_READ: i64 = 1 << 32;
 /// The host's sweep waits until it can read this many rows, or as many as
 /// credit can ever pay for, so a batch's fixed part is shared by many rows.
 /// A sweep that reads every row owed goes at once when the last one is
@@ -1250,6 +1270,7 @@ impl Sampler {
             suspect_cargo: 0,
             recount: false,
             life_marks: Vec::new(),
+            flight_unsent: Vec::new(),
             loadouts: Vec::new(),
             loadouts_handed: Vec::new(),
             occupied: HashSet::new(),
@@ -1510,6 +1531,11 @@ impl Sampler {
         // first life it keeps (spec/records.md, "Samples").
         let fresh = row.sent != link.hellos() + 1;
         row.sent = link.hellos() + 1;
+        // A sidecar that holds no flight state for the row, such as one that
+        // restarted, gets it with that read.
+        if fresh && row.unit() {
+            row.flight_marked = true;
+        }
         if fresh && !row.vital() && !std::mem::replace(&mut row.life_marked, true) {
             self.life_marks.push(slot);
         }
@@ -1563,9 +1589,12 @@ impl Sampler {
         // subscription names has no other read until an event names it or
         // the slow sweep reaches it.
         self.life_marks.push(slot);
+        // A unit's first read also reads `inAir`, which covers an air start.
+        let flight_marked = row.unit();
         self.rows[slot as usize] = Some(Row {
             version,
             life_marked: true,
+            flight_marked,
             sent: link.hellos() + 1,
             ..row
         });
@@ -2306,6 +2335,29 @@ impl Sampler {
         let Some(row) = self.rows[slot as usize].as_mut() else {
             return;
         };
+        if !std::mem::replace(&mut row.life_marked, true) {
+            self.life_marks.push(slot);
+        }
+    }
+
+    /// A takeoff, landing or runway event named an object as initiator: its
+    /// life and `inAir` are read on a coming pump, no sooner than 1 s after
+    /// its last life read, as for a hit (spec/sampling.md, "Tiers"). An
+    /// object the table lacks, and a static, are ignored.
+    pub fn mark_flight(&mut self, object: Option<f64>) {
+        let Some(object) = object.filter(|o| (0.0..9.007_199_254_740_992e15).contains(o)) else {
+            return;
+        };
+        let Some(&slot) = self.by_object.get(&(object as u64)) else {
+            return;
+        };
+        let Some(row) = self.rows[slot as usize].as_mut() else {
+            return;
+        };
+        if !row.unit() {
+            return;
+        }
+        row.flight_marked = true;
         if !std::mem::replace(&mut row.life_marked, true) {
             self.life_marks.push(slot);
         }
@@ -4748,6 +4800,7 @@ impl Sampler {
         b.positions.z.clear();
         b.vitals.object.clear();
         b.vitals.life.clear();
+        b.vitals.flags.clear();
         b.attitude.object.clear();
         b.attitude.heading.clear();
         b.attitude.pitch.clear();
@@ -4833,18 +4886,33 @@ impl Sampler {
             if !early {
                 v.object[kept] = object;
                 v.life[kept] = v.life[i];
+                v.flags[kept] = v.flags[i];
                 kept += 1;
+            } else if v.flags[i] & Vitals::AIR_READ != 0 {
+                // A flight read left out is still wanted.
+                self.flight_unsent.push(object);
             }
         }
         v.object.truncate(kept);
         v.life.truncate(kept);
+        v.flags.truncate(kept);
+        for object in std::mem::take(&mut self.flight_unsent) {
+            if let Some(row) = self
+                .by_object
+                .get(&object)
+                .and_then(|s| self.rows[*s as usize].as_mut())
+            {
+                row.flight_marked = true;
+            }
+        }
     }
 
     /// The values the shim's plan buffer holds for a batch's slots: for
     /// positions without attitude, a unit's object ID, which the shim hands
     /// straight to `DCS.getUnitPositionByObjectId`, and minus the slot plus
-    /// one for a static; for vitals, the slot plus one for a unit and minus
-    /// it for a static; otherwise the slot plus one.
+    /// one for a static; for vitals, the slot plus one for a unit, plus
+    /// [`FLIGHT_READ`] for a unit whose read also reads `inAir`, and minus
+    /// the slot plus one for a static; otherwise the slot plus one.
     pub fn buffer_values(&self, tier: Tier, flag: bool, slots: &[u32], out: &mut Vec<i64>) {
         out.clear();
         let ids = matches!(tier, Tier::Subscribed | Tier::Positions) && !flag;
@@ -4853,6 +4921,7 @@ impl Sampler {
             let unit = self.row(slot).filter(|r| r.found.kind == object_kind::UNIT);
             match unit {
                 Some(r) if ids => r.found.object as i64,
+                Some(r) if vitals && r.wants_flight() => i64::from(slot) + 1 + FLIGHT_READ,
                 None if ids || vitals => -(i64::from(slot) + 1),
                 _ => i64::from(slot) + 1,
             }
@@ -4955,13 +5024,33 @@ impl Sampler {
         b.z.push(p[2]);
     }
 
-    /// Life for a slot of the batch. Returns true to stop.
-    pub fn vitals(&mut self, slot: u32, life: Option<f64>, now: impl FnOnce() -> Instant) -> bool {
+    /// Life for a slot of the batch, and what `inAir` gave when it was read
+    /// (`None` when it was not, or raised). Returns true to stop.
+    pub fn vitals(
+        &mut self,
+        slot: u32,
+        life: Option<f64>,
+        air: Option<bool>,
+        now: impl FnOnce() -> Instant,
+    ) -> bool {
         if let (Some(object), Some(life)) = (self.batch_row(slot), life) {
+            // A unit row only: a static never reads `inAir`.
+            let air = air.filter(|_| self.row(slot).is_some_and(Row::unit));
             self.batch.vitals.object.push(object);
             self.batch.vitals.life.push(life as f32);
+            self.batch.vitals.flags.push(Vitals::flags_of(air));
+            if air.is_some()
+                && let Some(row) = self.rows[slot as usize].as_mut()
+            {
+                row.flight_marked = false;
+            }
         }
         self.tick(now)
+    }
+
+    /// Whether the batch's row in `slot` reads `inAir` with its life.
+    pub fn wants_flight(&self, slot: u32) -> bool {
+        self.row(slot).is_some_and(Row::wants_flight)
     }
 
     /// One airbase of the batch: its owner and stock. Returns true to stop.
@@ -5710,12 +5799,13 @@ impl Batched for Vitals {
         self.object.len()
     }
     fn row_bytes() -> usize {
-        12
+        13
     }
     fn slice(&self, a: usize, b: usize) -> Self {
         Vitals {
             object: self.object[a..b].to_vec(),
             life: self.life[a..b].to_vec(),
+            flags: self.flags[a..b].to_vec(),
         }
     }
     fn encode(&self) -> Vec<u8> {
@@ -5729,6 +5819,7 @@ impl Batched for Vitals {
         self.life
             .iter()
             .for_each(|v| out.extend_from_slice(&v.to_le_bytes()));
+        out.extend_from_slice(&self.flags);
     }
 }
 

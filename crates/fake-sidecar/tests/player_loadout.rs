@@ -267,13 +267,13 @@ async fn an_adopted_aircraft_shows_its_loadout_on_the_player_and_in_events() {
         s.client_slot(2, 2, "m1");
     });
     until(|| async { players_now(&ch).await.len() == 1 }).await;
-    let key = players_now(&ch).await[0].key.clone();
+    let key = players_now(&ch).await[0].ucid.clone();
     let all = subscribe(&ch, c, pb::EventFilter::default());
     let by_key = subscribe(
         &ch,
         c,
         pb::EventFilter {
-            player_key: key.clone(),
+            ucid: key.clone(),
             ..pb::EventFilter::default()
         },
     );
@@ -290,7 +290,7 @@ async fn an_adopted_aircraft_shows_its_loadout_on_the_player_and_in_events() {
         c,
         pb::EventFilter {
             dcs_ids: vec![BIRTH],
-            player_key: "nobody".into(),
+            ucid: "nobody".into(),
             ..pb::EventFilter::default()
         },
     );
@@ -304,10 +304,9 @@ async fn an_adopted_aircraft_shows_its_loadout_on_the_player_and_in_events() {
     // The agent takes the `BIND` a step after the sidecar sends it.
     until(|| async { fake(&hub, |s| s.binding_of(object)).is_some_and(|(_, g)| g != 0) }).await;
     let (_, group) = fake(&hub, |s| s.binding_of(object)).expect("a row");
-    assert!(
-        store_unit_missing(&ch, c, unit).await,
-        "the adopted unit has no store row"
-    );
+    // The adopted unit is in the World service (spec/world.md, "Adopted
+    // entities"), so it shows the loadout on its Unit too.
+    until(|| async { !store_unit_missing(&ch, c, unit).await }).await;
     fake(&hub, |s| {
         s.emit_ammo(object, 1, &[(AIM9, 2.0), (AIM9, 2.0), (GUN, 940.0)])
     });
@@ -354,7 +353,7 @@ async fn an_adopted_aircraft_shows_its_loadout_on_the_player_and_in_events() {
         assert_eq!(l.unit_id, unit);
         assert_eq!(l.group_id, group);
         assert_eq!(l.r#type, "F-16C_50");
-        assert_eq!(l.player_keys, vec![key.clone()]);
+        assert_eq!(l.ucids, vec![key.clone()]);
     }
     assert_eq!(ls[0].ammo[AIM9], 4);
     assert_eq!(
@@ -397,7 +396,7 @@ async fn an_adopted_aircraft_shows_its_loadout_on_the_player_and_in_events() {
         &ch,
         c,
         pb::EventFilter {
-            player_key: "nobody".into(),
+            ucid: "nobody".into(),
             ..pb::EventFilter::default()
         },
     )
@@ -506,7 +505,7 @@ async fn a_read_before_the_bind_still_reaches_the_player_and_the_event() {
         s.client_slot(2, 2, "m1");
     });
     until(|| async { players_now(&ch).await.len() == 1 }).await;
-    let key = players_now(&ch).await[0].key.clone();
+    let key = players_now(&ch).await[0].ucid.clone();
 
     // The object and its `AMMO` record come before the birth that seats the
     // player, so the sidecar has no `EntityId` for the object at the read:
@@ -541,7 +540,7 @@ async fn a_read_before_the_bind_still_reaches_the_player_and_the_event() {
     assert_eq!(ls.len(), 1, "{ls:?}");
     assert_eq!(ls[0].unit_id, unit);
     assert_eq!(ls[0].group_id, group);
-    assert_eq!(ls[0].player_keys, vec![key]);
+    assert_eq!(ls[0].ucids, vec![key]);
     assert_eq!(ls[0].ammo[AIM9], 4);
     let seq = events
         .iter()

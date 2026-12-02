@@ -339,8 +339,10 @@ within that time returns the first answer and does nothing again.
 
 #### `[store] world_changes_keep`
 
-**Does:** sets how many world changes the store keeps for a watch to resume from. A
-watch that starts further back fails with `REVISION_EXPIRED` and must list again.
+**Does:** sets how many world changes the sidecar keeps, in memory, for a watch to
+resume from. A watch that starts further back fails with `REVISION_EXPIRED` and must
+list again. A sidecar restart starts the count again: a watch from a revision before
+the restart gets `REVISION_EXPIRED`.
 
 **Default:** `100000`.
 

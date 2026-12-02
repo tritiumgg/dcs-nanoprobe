@@ -1,4 +1,4 @@
-//! Players: keys, the player registry and seat occupancy (spec/world.md,
+//! Players: the player registry and seat occupancy (spec/world.md,
 //! "Players"; spec/records.md, "Layout: PLAYER" and "Layout: MENU").
 //!
 //! A [`Roster`] is server-scoped. It reads every record the agent writes, as
@@ -6,11 +6,9 @@
 //! unit. It outputs
 //! [`Note`]s, which the API turns into player events.
 //!
-//! A ucid enters the roster in a `PLAYER` record or a `PLAYERS` result and
-//! stays inside it. Everything the roster hands out is keyed by the player
-//! key, the first 16 bytes of HMAC-SHA-256 of the ucid under the server's
-//! secret ([`Keyring`]). Only [`Roster::ucid_of`] gives a ucid back, for the
-//! one caller that writes a `MODERATE` command.
+//! A player is named by the ucid DCS gives, the same on every server. A ucid
+//! enters the roster in a `PLAYER` record or a `PLAYERS` result. The roster
+//! never logs one: its `Debug` text holds counts only.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -18,14 +16,13 @@ use std::fmt;
 use nanoprobe_transport::codec::Lv;
 use nanoprobe_transport::layout::result as rc;
 use nanoprobe_transport::records::Menu;
-use sha2::{Digest, Sha256};
 
 use crate::ids::EntityId;
 use crate::sim::RawRecord;
 use crate::sim::wire::{Input, lv, opcode};
 use crate::store::scope;
 
-mod attribution;
+pub mod attribution;
 pub use attribution::{Attribution, Departed, LaunchRule, Row};
 use attribution::{Memory, field};
 
@@ -46,112 +43,6 @@ const FIELD_INITIATOR_MISSION_ID: u64 = 21;
 /// The most finished occupancies kept.
 pub const HISTORY_KEPT: usize = 20_000;
 
-/// The server's secret and the map from key to ucid: what the server store
-/// keeps (spec/world.md, "Players"). Neither is ever logged or shown. The
-/// keyring is in memory; the hub writes the pairs it learns to the server
-/// store ([`Keyring::unsaved`]).
-#[derive(Clone)]
-pub struct Keyring {
-    secret: [u8; 32],
-    ucids: BTreeMap<String, String>,
-    /// Keys learned and not yet in the server store.
-    unsaved: BTreeSet<String>,
-}
-
-impl fmt::Debug for Keyring {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Keyring")
-            .field("players", &self.ucids.len())
-            .finish_non_exhaustive()
-    }
-}
-
-impl Keyring {
-    /// A keyring with a new random secret.
-    pub fn generate() -> Keyring {
-        let mut secret = [0u8; 32];
-        getrandom::fill(&mut secret).expect("the operating system gives random bytes");
-        Keyring::from_secret(secret)
-    }
-
-    /// A keyring over a secret kept earlier, or one that several servers
-    /// share.
-    pub fn from_secret(secret: [u8; 32]) -> Keyring {
-        Keyring {
-            secret,
-            ucids: BTreeMap::new(),
-            unsaved: BTreeSet::new(),
-        }
-    }
-
-    /// The pairs learned since they were last marked saved, key first.
-    pub fn unsaved(&self) -> Vec<(String, String)> {
-        self.unsaved
-            .iter()
-            .filter_map(|k| self.ucids.get(k).map(|u| (k.clone(), u.clone())))
-            .collect()
-    }
-
-    /// Mark a pair written to the server store.
-    pub fn saved(&mut self, key: &str) {
-        self.unsaved.remove(key);
-    }
-
-    /// The secret, for the server-scoped store.
-    pub fn secret(&self) -> [u8; 32] {
-        self.secret
-    }
-
-    /// The map from key to ucid, for the server-scoped store.
-    pub fn pairs(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.ucids.iter().map(|(k, u)| (k.as_str(), u.as_str()))
-    }
-
-    /// Restore a pair read from the store.
-    pub fn restore(&mut self, key: &str, ucid: &str) {
-        self.ucids.insert(key.to_owned(), ucid.to_owned());
-    }
-
-    /// The key of a ucid: 32 lower-case hex digits.
-    pub fn key_of(&self, ucid: &str) -> String {
-        let mac = hmac_sha256(&self.secret, ucid.as_bytes());
-        mac[..16].iter().map(|b| format!("{b:02x}")).collect()
-    }
-
-    /// The key of a ucid, remembering which ucid it came from.
-    pub fn learn(&mut self, ucid: &str) -> String {
-        let key = self.key_of(ucid);
-        if !self.ucids.contains_key(&key) {
-            self.ucids.insert(key.clone(), ucid.to_owned());
-            self.unsaved.insert(key.clone());
-        }
-        key
-    }
-
-    /// The ucid a key came from, if this server saw it.
-    pub fn ucid_of(&self, key: &str) -> Option<&str> {
-        self.ucids.get(key).map(String::as_str)
-    }
-}
-
-/// HMAC-SHA-256 (RFC 2104).
-fn hmac_sha256(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for (i, k) in key.iter().enumerate() {
-        ipad[i] ^= k;
-        opad[i] ^= k;
-    }
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(msg);
-    let inner = inner.finalize();
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner);
-    outer.finalize().into()
-}
-
 /// A name a player used and when it was first seen (seconds since the Unix
 /// epoch).
 #[derive(Clone, Debug, PartialEq)]
@@ -162,11 +53,11 @@ pub struct NameSeen {
     pub first_seen: f64,
 }
 
-/// One player, by key.
+/// One player, by ucid.
 #[derive(Clone, Debug, Default)]
 pub struct PlayerRec {
-    /// The player key.
-    pub key: String,
+    /// The player's ucid.
+    pub ucid: String,
     /// Every name seen, oldest first.
     pub names: Vec<NameSeen>,
     /// Whether the player is connected.
@@ -189,8 +80,8 @@ impl PlayerRec {
 /// One seat in one unit and how long a player held it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Occupancy {
-    /// The player key.
-    pub key: String,
+    /// The player's ucid.
+    pub ucid: String,
     /// The DCS object ID. Internal: the API never shows it.
     pub object: u64,
     /// The unit's `EntityId`, 0 when the binding holds none.
@@ -214,8 +105,8 @@ pub struct Occupancy {
 pub enum Note {
     /// A player connected.
     Connect {
-        /// The player key.
-        key: String,
+        /// The player's ucid.
+        ucid: String,
         /// The name.
         name: String,
         /// The DCS coalition number.
@@ -223,8 +114,8 @@ pub enum Note {
     },
     /// A player disconnected.
     Disconnect {
-        /// The player key.
-        key: String,
+        /// The player's ucid.
+        ucid: String,
         /// The name.
         name: String,
         /// The DCS coalition number.
@@ -232,8 +123,8 @@ pub enum Note {
     },
     /// A player took a seat in a unit.
     Enter {
-        /// The player key.
-        key: String,
+        /// The player's ucid.
+        ucid: String,
         /// The name.
         name: String,
         /// The DCS coalition number.
@@ -245,8 +136,8 @@ pub enum Note {
     },
     /// A player left a seat.
     Leave {
-        /// The player key.
-        key: String,
+        /// The player's ucid.
+        ucid: String,
         /// The name.
         name: String,
         /// The DCS coalition number.
@@ -260,8 +151,8 @@ pub enum Note {
     },
     /// A player sent a chat line.
     Chat {
-        /// The player key.
-        key: String,
+        /// The player's ucid.
+        ucid: String,
         /// The name.
         name: String,
         /// The DCS coalition number.
@@ -271,8 +162,8 @@ pub enum Note {
     },
     /// A player's name differs from the last one seen.
     Rename {
-        /// The player key.
-        key: String,
+        /// The player's ucid.
+        ucid: String,
         /// The new name.
         name: String,
         /// The DCS coalition number.
@@ -297,7 +188,7 @@ pub struct Ctx<'a> {
 pub type Adopt<'a> = dyn Fn(&Unmanaged) -> Option<(u64, u64)> + 'a;
 
 /// An unmanaged unit a player occupies, as its `OBJECT` record gave it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Unmanaged {
     /// The DCS object ID.
     pub object: u64,
@@ -307,6 +198,8 @@ pub struct Unmanaged {
     pub entity: u64,
     /// The `EntityId` the agent's binding holds for the group, 0 for none.
     pub group_entity: u64,
+    /// The row as its last `OBJECT` gave it.
+    pub row: attribution::Row,
 }
 
 /// A held slot: attaches to every birth with its mission ID.
@@ -329,10 +222,12 @@ pub struct Counts {
 }
 
 /// Who is on the server and where.
-#[derive(Debug)]
 pub struct Roster {
-    keys: Keyring,
     players: BTreeMap<String, PlayerRec>,
+    /// Every ucid seen on this server, the server store's and this run's.
+    known: BTreeSet<String>,
+    /// The ucids seen and not yet in the server store.
+    unsaved: BTreeSet<String>,
     conns: BTreeMap<u32, String>,
     holds: BTreeMap<String, Hold>,
     /// The object of the latest birth, by mission ID.
@@ -352,12 +247,30 @@ pub struct Roster {
     current: bool,
 }
 
+impl fmt::Debug for Roster {
+    /// Counts only: the text never holds a ucid or a name.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Roster")
+            .field("players", &self.players.len())
+            .field("open", &self.open.len())
+            .field("history", &self.history.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for Roster {
+    fn default() -> Roster {
+        Roster::new()
+    }
+}
+
 impl Roster {
-    /// A roster over a keyring.
-    pub fn new(keys: Keyring) -> Roster {
+    /// An empty roster.
+    pub fn new() -> Roster {
         Roster {
-            keys,
             players: BTreeMap::new(),
+            known: BTreeSet::new(),
+            unsaved: BTreeSet::new(),
             conns: BTreeMap::new(),
             holds: BTreeMap::new(),
             births: BTreeMap::new(),
@@ -374,51 +287,54 @@ impl Roster {
         }
     }
 
-    /// The keyring, for the server-scoped store.
-    pub fn keyring(&self) -> &Keyring {
-        &self.keys
-    }
-
-    /// The key of a ucid, remembering the ucid. For an admin's raw ucid and
-    /// for a ban list entry.
-    pub fn learn(&mut self, ucid: &str) -> String {
-        self.keys.learn(ucid)
-    }
-
-    /// The keyring, to mark pairs written to the server store.
-    pub fn keyring_mut(&mut self) -> &mut Keyring {
-        &mut self.keys
-    }
-
-    /// The ucid of a key: for the one caller that writes a `MODERATE`.
-    pub fn ucid_of(&self, key: &str) -> Option<&str> {
-        self.keys.ucid_of(key)
-    }
-
     /// The DCS connection ID of a connected player.
-    pub fn conn_of(&self, key: &str) -> Option<u32> {
+    pub fn conn_of(&self, ucid: &str) -> Option<u32> {
         self.players
-            .get(key)
+            .get(ucid)
             .filter(|p| p.connected)
             .map(|p| p.conn)
     }
 
-    /// The key of the player on a DCS connection ID.
-    pub fn key_on(&self, conn: u32) -> Option<&str> {
+    /// The ucid of the player on a DCS connection ID.
+    pub fn ucid_on(&self, conn: u32) -> Option<&str> {
         self.conns.get(&conn).map(String::as_str)
     }
 
-    /// Whether the server has seen this key.
-    pub fn knows(&self, key: &str) -> bool {
-        self.players.contains_key(key) || self.keys.ucids.contains_key(key)
+    /// Whether the server has seen this ucid: the roster's, or one the
+    /// server store held.
+    pub fn knows(&self, ucid: &str) -> bool {
+        self.players.contains_key(ucid) || self.known.contains(ucid)
+    }
+
+    /// Take a ucid the server store holds as seen.
+    pub fn restore(&mut self, ucid: &str) {
+        self.known.insert(ucid.to_owned());
+    }
+
+    /// The ucids seen and not yet marked saved.
+    pub fn unsaved(&self) -> Vec<String> {
+        self.unsaved.iter().cloned().collect()
+    }
+
+    /// Mark a ucid written to the server store.
+    pub fn saved(&mut self, ucid: &str) {
+        self.unsaved.remove(ucid);
+    }
+
+    /// Remember a ucid: a record named it, or a test gives it. It joins
+    /// [`Roster::unsaved`] unless the server store already held it.
+    pub fn learn(&mut self, ucid: &str) {
+        if self.known.insert(ucid.to_owned()) {
+            self.unsaved.insert(ucid.to_owned());
+        }
     }
 
     /// One player.
-    pub fn player(&self, key: &str) -> Option<&PlayerRec> {
-        self.players.get(key)
+    pub fn player(&self, ucid: &str) -> Option<&PlayerRec> {
+        self.players.get(ucid)
     }
 
-    /// Every player seen, by key.
+    /// Every player seen, by ucid.
     pub fn players(&self) -> impl Iterator<Item = &PlayerRec> {
         self.players.values()
     }
@@ -468,7 +384,7 @@ impl Roster {
             .open
             .iter()
             .filter(|o| o.object == object)
-            .map(|o| (o.seat, o.key.as_str()))
+            .map(|o| (o.seat, o.ucid.as_str()))
             .collect();
         seats.sort();
         seats.into_iter().map(|(_, k)| k.to_owned()).collect()
@@ -483,7 +399,7 @@ impl Roster {
             .filter(|t| !t.is_empty())
     }
 
-    /// The key a menu record's player is, when DCS names one the roster
+    /// The ucid a menu record's player is, when DCS names one the roster
     /// knows.
     pub fn selector(&self, m: &Menu) -> Option<String> {
         (m.player != 0)
@@ -502,20 +418,20 @@ impl Roster {
             scope::GROUP => {
                 for o in &self.open {
                     if o.group != 0 && o.group == m.target {
-                        out.insert(o.key.clone());
+                        out.insert(o.ucid.clone());
                     }
                 }
             }
             scope::COALITION => {
                 for p in self.players.values() {
                     if p.connected && u64::from(p.side) == m.target {
-                        out.insert(p.key.clone());
+                        out.insert(p.ucid.clone());
                     }
                 }
             }
             _ => {
                 for p in self.players.values().filter(|p| p.connected) {
-                    out.insert(p.key.clone());
+                    out.insert(p.ucid.clone());
                 }
             }
         }
@@ -579,7 +495,7 @@ impl Roster {
     /// A new mission generation: every object is new and DCS puts players
     /// back to spectators. The `PLAYERS` answer says who holds what.
     fn new_generation(&mut self, ctx: &Ctx<'_>, out: &mut Vec<Note>) {
-        let keys: Vec<String> = self.open.iter().map(|o| o.key.clone()).collect();
+        let keys: Vec<String> = self.open.iter().map(|o| o.ucid.clone()).collect();
         for k in keys {
             self.end_occupancy(&k, ctx, out);
         }
@@ -600,23 +516,23 @@ impl Roster {
         }
     }
 
-    fn name_of(&self, key: &str) -> String {
+    fn name_of(&self, ucid: &str) -> String {
         self.players
-            .get(key)
+            .get(ucid)
             .map_or_else(String::new, |p| p.name().to_owned())
     }
 
-    fn side_of(&self, key: &str) -> u32 {
-        self.players.get(key).map_or(0, |p| p.side)
+    fn side_of(&self, ucid: &str) -> u32 {
+        self.players.get(ucid).map_or(0, |p| p.side)
     }
 
     /// Record a name seen. A name that differs from the last one is a
     /// rename.
-    fn see_name(&mut self, key: &str, name: &str, now: f64) -> Option<String> {
+    fn see_name(&mut self, ucid: &str, name: &str, now: f64) -> Option<String> {
         if name.is_empty() {
             return None;
         }
-        let p = self.players.get_mut(key)?;
+        let p = self.players.get_mut(ucid)?;
         if p.names.last().is_some_and(|n| n.name == name) {
             return None;
         }
@@ -639,52 +555,52 @@ impl Roster {
                 if p.client.is_empty() {
                     return;
                 }
-                let key = self.keys.learn(&p.client);
-                self.connect(&key, p.player, p.side, &p.name, ctx, out);
-                self.set_slot(&key, &p.slot, p.seat, ctx, out);
+                self.learn(&p.client);
+                let ucid = p.client.clone();
+                self.connect(&ucid, p.player, p.side, &p.name, ctx, out);
+                self.set_slot(&ucid, &p.slot, p.seat, ctx, out);
             }
             pe::DISCONNECT => {
                 let conn = if p.client.is_empty() {
                     p.player
                 } else {
-                    let key = self.keys.key_of(&p.client);
                     self.players
-                        .get(&key)
+                        .get(&p.client)
                         .filter(|r| r.connected)
                         .map_or(p.player, |r| r.conn)
                 };
                 self.disconnect(conn, ctx, out);
             }
             pe::SLOT => {
-                let Some(key) = self.key_for(p) else {
+                let Some(ucid) = self.key_for(p) else {
                     return;
                 };
-                if !p.client.is_empty() && !self.players.get(&key).is_some_and(|r| r.connected) {
+                if !p.client.is_empty() && !self.players.get(&ucid).is_some_and(|r| r.connected) {
                     // A slot change from a client the roster missed joining:
                     // the join is implied.
-                    self.connect(&key, p.player, p.side, &p.name, ctx, out);
+                    self.connect(&ucid, p.player, p.side, &p.name, ctx, out);
                 }
-                if let Some(rec) = self.players.get_mut(&key) {
+                if let Some(rec) = self.players.get_mut(&ucid) {
                     rec.side = p.side;
                 }
-                self.rename(&key, &p.name, ctx, out);
-                self.set_slot(&key, &p.slot, p.seat, ctx, out);
+                self.rename(&ucid, &p.name, ctx, out);
+                self.set_slot(&ucid, &p.slot, p.seat, ctx, out);
             }
             pe::CHAT => {
-                let Some(key) = self.key_for(p) else {
+                let Some(ucid) = self.key_for(p) else {
                     return;
                 };
                 // The record carries the name and side of a player the roster
                 // does not know yet.
-                let known = self.players.get(&key).is_some_and(|r| r.connected);
+                let known = self.players.get(&ucid).is_some_and(|r| r.connected);
                 out.push(Note::Chat {
                     name: if known {
-                        self.name_of(&key)
+                        self.name_of(&ucid)
                     } else {
                         p.name.clone()
                     },
-                    side: if known { self.side_of(&key) } else { p.side },
-                    key,
+                    side: if known { self.side_of(&ucid) } else { p.side },
+                    ucid,
                     text: p.text.clone(),
                 });
             }
@@ -692,21 +608,22 @@ impl Roster {
         }
     }
 
-    /// The key of the player a record names: by the client when the record
+    /// The ucid of the player a record names: by the client when the record
     /// carries one, else by the connection.
     fn key_for(&mut self, p: &nanoprobe_transport::records::Player) -> Option<String> {
         if !p.client.is_empty() {
-            return Some(self.keys.learn(&p.client));
+            self.learn(&p.client);
+            return Some(p.client.clone());
         }
         self.conns.get(&p.player).cloned()
     }
 
-    fn rename(&mut self, key: &str, name: &str, ctx: &Ctx<'_>, out: &mut Vec<Note>) {
-        if let Some(from) = self.see_name(key, name, ctx.now) {
+    fn rename(&mut self, ucid: &str, name: &str, ctx: &Ctx<'_>, out: &mut Vec<Note>) {
+        if let Some(from) = self.see_name(ucid, name, ctx.now) {
             out.push(Note::Rename {
-                key: key.to_owned(),
+                ucid: ucid.to_owned(),
                 name: name.to_owned(),
-                side: self.side_of(key),
+                side: self.side_of(ucid),
                 from,
             });
         }
@@ -714,7 +631,7 @@ impl Roster {
 
     fn connect(
         &mut self,
-        key: &str,
+        ucid: &str,
         conn: u32,
         side: u32,
         name: &str,
@@ -723,11 +640,11 @@ impl Roster {
     ) {
         let already = self
             .players
-            .get(key)
+            .get(ucid)
             .is_some_and(|p| p.connected && p.conn == conn);
         if let Some(old) = self
             .players
-            .get(key)
+            .get(ucid)
             .filter(|p| p.connected)
             .map(|p| p.conn)
             && old != conn
@@ -736,35 +653,35 @@ impl Roster {
             self.disconnect(old, ctx, out);
         }
         if let Some(other) = self.conns.get(&conn).cloned()
-            && other != key
+            && other != ucid
         {
             // The connection ID now belongs to someone else.
             self.disconnect(conn, ctx, out);
         }
         let rec = self
             .players
-            .entry(key.to_owned())
+            .entry(ucid.to_owned())
             .or_insert_with(|| PlayerRec {
-                key: key.to_owned(),
+                ucid: ucid.to_owned(),
                 ..PlayerRec::default()
             });
         rec.connected = true;
         rec.conn = conn;
         rec.side = side;
-        self.conns.insert(conn, key.to_owned());
+        self.conns.insert(conn, ucid.to_owned());
         if already {
-            self.rename(key, name, ctx, out);
+            self.rename(ucid, name, ctx, out);
             return;
         }
-        let from = self.see_name(key, name, ctx.now);
+        let from = self.see_name(ucid, name, ctx.now);
         out.push(Note::Connect {
-            key: key.to_owned(),
-            name: self.name_of(key),
+            ucid: ucid.to_owned(),
+            name: self.name_of(ucid),
             side,
         });
         if let Some(from) = from {
             out.push(Note::Rename {
-                key: key.to_owned(),
+                ucid: ucid.to_owned(),
                 name: name.to_owned(),
                 side,
                 from,
@@ -773,23 +690,23 @@ impl Roster {
     }
 
     fn disconnect(&mut self, conn: u32, ctx: &Ctx<'_>, out: &mut Vec<Note>) {
-        let Some(key) = self.conns.remove(&conn) else {
+        let Some(ucid) = self.conns.remove(&conn) else {
             return;
         };
-        self.end_occupancy(&key, ctx, out);
-        self.end_hold(&key);
-        let name = self.name_of(&key);
-        let side = self.side_of(&key);
-        if let Some(p) = self.players.get_mut(&key) {
+        self.end_occupancy(&ucid, ctx, out);
+        self.end_hold(&ucid);
+        let name = self.name_of(&ucid);
+        let side = self.side_of(&ucid);
+        if let Some(p) = self.players.get_mut(&ucid) {
             p.connected = false;
             p.conn = 0;
             p.slot.clear();
         }
-        out.push(Note::Disconnect { key, name, side });
+        out.push(Note::Disconnect { ucid, name, side });
     }
 
-    fn end_hold(&mut self, key: &str) {
-        if let Some(h) = self.holds.remove(key)
+    fn end_hold(&mut self, ucid: &str) {
+        if let Some(h) = self.holds.remove(ucid)
             && !h.matched
         {
             self.counts.unmatched += 1;
@@ -798,15 +715,15 @@ impl Roster {
 
     /// The player's slot is now `slot`: the old occupancy and hold end, the
     /// new hold joins a birth already seen with its mission ID.
-    fn set_slot(&mut self, key: &str, slot: &str, seat: u32, ctx: &Ctx<'_>, out: &mut Vec<Note>) {
-        let same = self.players.get(key).is_some_and(|p| p.slot == slot)
-            && self.holds.contains_key(key) == !slot.is_empty();
+    fn set_slot(&mut self, ucid: &str, slot: &str, seat: u32, ctx: &Ctx<'_>, out: &mut Vec<Note>) {
+        let same = self.players.get(ucid).is_some_and(|p| p.slot == slot)
+            && self.holds.contains_key(ucid) == !slot.is_empty();
         if same {
             return;
         }
-        self.end_occupancy(key, ctx, out);
-        self.end_hold(key);
-        if let Some(p) = self.players.get_mut(key) {
+        self.end_occupancy(ucid, ctx, out);
+        self.end_hold(ucid);
+        if let Some(p) = self.players.get_mut(ucid) {
             p.slot = slot.to_owned();
         }
         if slot.is_empty() {
@@ -816,7 +733,7 @@ impl Roster {
         let seat = if seat == 0 { seat_of(slot) } else { seat };
         let object = self.births.get(&base).copied();
         self.holds.insert(
-            key.to_owned(),
+            ucid.to_owned(),
             Hold {
                 base,
                 seat,
@@ -824,12 +741,12 @@ impl Roster {
             },
         );
         if let Some(object) = object {
-            self.occupy(key, object, ctx, out);
+            self.occupy(ucid, object, ctx, out);
         }
     }
 
-    fn occupy(&mut self, key: &str, object: u64, ctx: &Ctx<'_>, out: &mut Vec<Note>) {
-        let Some(h) = self.holds.get_mut(key) else {
+    fn occupy(&mut self, ucid: &str, object: u64, ctx: &Ctx<'_>, out: &mut Vec<Note>) {
+        let Some(h) = self.holds.get_mut(ucid) else {
             return;
         };
         h.matched = true;
@@ -837,19 +754,19 @@ impl Roster {
         if self
             .open
             .iter()
-            .any(|o| o.key == key && o.object == object && o.seat == seat)
+            .any(|o| o.ucid == ucid && o.object == object && o.seat == seat)
         {
             return;
         }
         // A respawn into the held slot replaces the occupancy before it.
-        self.end_occupancy(key, ctx, out);
+        self.end_occupancy(ucid, ctx, out);
         let (unit, group) = self.unit_of(object, ctx);
         if unit == 0 {
             self.counts.unbound += 1;
         }
-        let side = self.side_of(key);
+        let side = self.side_of(ucid);
         self.open.push(Occupancy {
-            key: key.to_owned(),
+            ucid: ucid.to_owned(),
             object,
             unit,
             group,
@@ -860,23 +777,23 @@ impl Roster {
             to: None,
         });
         out.push(Note::Enter {
-            key: key.to_owned(),
-            name: self.name_of(key),
+            ucid: ucid.to_owned(),
+            name: self.name_of(ucid),
             side,
             unit,
             seat,
         });
     }
 
-    fn end_occupancy(&mut self, key: &str, ctx: &Ctx<'_>, out: &mut Vec<Note>) {
+    fn end_occupancy(&mut self, ucid: &str, ctx: &Ctx<'_>, out: &mut Vec<Note>) {
         let mut i = 0;
         while i < self.open.len() {
-            if self.open[i].key == key {
+            if self.open[i].ucid == ucid {
                 let mut o = self.open.remove(i);
                 o.to = Some(ctx.now);
                 out.push(Note::Leave {
-                    key: o.key.clone(),
-                    name: self.name_of(&o.key),
+                    ucid: o.ucid.clone(),
+                    name: self.name_of(&o.ucid),
                     side: o.side,
                     unit: o.unit,
                     object: o.object,
@@ -924,6 +841,7 @@ impl Roster {
             group: row.group,
             entity: row.entity,
             group_entity: row.group_entity,
+            row: row.clone(),
         })
         .unwrap_or((0, 0))
     }
@@ -1058,7 +976,7 @@ impl Roster {
             .open
             .iter()
             .filter(|o| o.object == object)
-            .map(|o| o.key.clone())
+            .map(|o| o.ucid.clone())
             .collect();
         for k in keys {
             self.end_occupancy(&k, ctx, out);
@@ -1079,7 +997,7 @@ impl Roster {
                 continue;
             }
             present.insert(conn);
-            let key = self.keys.learn(&ucid);
+            self.learn(&ucid);
             let side = lv::num_at(row, "side").map_or(0, |n| n as u32);
             let name = lv::str_at(row, "name").unwrap_or_default();
             // DCS gives a slot as text or as a number; a number is the slot
@@ -1090,18 +1008,18 @@ impl Roster {
             };
             let known = self
                 .players
-                .get(&key)
+                .get(&ucid)
                 .is_some_and(|p| p.connected && p.conn == conn);
             if known {
-                if let Some(rec) = self.players.get_mut(&key) {
+                if let Some(rec) = self.players.get_mut(&ucid) {
                     rec.side = side;
                 }
             } else {
-                self.connect(&key, conn, side, &name, ctx, out);
+                self.connect(&ucid, conn, side, &name, ctx, out);
             }
-            self.rename(&key, &name, ctx, out);
+            self.rename(&ucid, &name, ctx, out);
             let seat = seat_of(&slot);
-            self.set_slot(&key, &slot, seat, ctx, out);
+            self.set_slot(&ucid, &slot, seat, ctx, out);
         }
         let gone: Vec<u32> = self
             .conns
@@ -1141,32 +1059,22 @@ mod tests {
     use attribution::{BDA, DEAD, HIT, KILL, SHOT};
     use nanoprobe_transport::records::{Event, Frame, Hello, Player};
 
-    fn ring() -> Keyring {
-        Keyring::from_secret(std::array::from_fn(|i| i as u8))
-    }
-
     #[test]
-    fn a_key_is_hmac_sha_256_of_the_ucid_cut_to_16_bytes() {
-        // Computed with Python's hmac and hashlib.
-        assert_eq!(ring().key_of("ucid-a"), "a561c2129b5770c002b63bb5edfed6c8");
-        assert_eq!(ring().key_of("ucid-b"), "a523f63baa0efaf56795635c4493862e");
-        let other = Keyring::from_secret([7; 32]);
-        assert_eq!(other.key_of("ucid-a"), "100620224910f614faf381c03d076fcb");
-    }
-
-    #[test]
-    fn a_new_secret_is_random_and_the_debug_text_hides_it() {
-        let (a, b) = (Keyring::generate(), Keyring::generate());
-        assert_ne!(a.secret(), b.secret());
-        assert_ne!(a.key_of("u"), b.key_of("u"));
-        let mut r = ring();
-        r.learn("ucid-a");
-        let ring_text = format!("{r:?}");
-        let text = format!("{ring_text} {:?}", Roster::new(r));
+    fn the_debug_text_holds_counts_and_no_ucid_or_name() {
+        let mut r = Roster::new();
+        let bound = |_: u64| None;
+        let ctx = Ctx {
+            now: 1.0,
+            bound: &bound,
+            adopt: None,
+        };
+        r.fold(&player(pe::CONNECT, 2, "ucid-secret-a", "Ann", ""), &ctx);
+        let text = format!("{r:?}");
         assert!(
-            !text.contains("ucid-a") && !text.contains("a561c212"),
+            !text.contains("ucid-secret-a") && !text.contains("Ann"),
             "{text}"
         );
+        assert!(text.contains("players: 1"), "{text}");
     }
 
     #[test]
@@ -1224,7 +1132,7 @@ mod tests {
     #[test]
     fn a_birth_before_the_slot_and_a_slot_before_the_birth_both_join() {
         for slot_first in [false, true] {
-            let mut r = Roster::new(ring());
+            let mut r = Roster::new();
             run(&mut r, &[player(pe::CONNECT, 2, "ucid-a", "Ann", "")]);
             let slot = player(pe::SLOT, 2, "ucid-a", "Ann", "77");
             let notes = if slot_first {
@@ -1247,7 +1155,7 @@ mod tests {
                 ),
                 "{notes:?}"
             );
-            assert_eq!(r.players_of(5), vec![r.keys.key_of("ucid-a")]);
+            assert_eq!(r.players_of(5), vec!["ucid-a".to_owned()]);
             assert_eq!(r.occupied_units().len(), 1);
             assert_eq!(r.counts().unmatched, 0);
         }
@@ -1255,7 +1163,7 @@ mod tests {
 
     #[test]
     fn a_held_slot_follows_a_respawn_and_ends_with_a_slot_change() {
-        let mut r = Roster::new(ring());
+        let mut r = Roster::new();
         run(&mut r, &[player(pe::CONNECT, 2, "ucid-a", "Ann", "77")]);
         run(&mut r, &[birth(5, "77")]);
         // The respawn: a new object with the same mission ID.
@@ -1286,7 +1194,7 @@ mod tests {
 
     #[test]
     fn a_slot_with_no_birth_is_counted_when_it_ends_and_never_guessed() {
-        let mut r = Roster::new(ring());
+        let mut r = Roster::new();
         run(&mut r, &[player(pe::CONNECT, 2, "ucid-a", "Ann", "77")]);
         assert_eq!(r.held_unmatched(), 1);
         // A birth that carries no mission ID cannot match.
@@ -1303,12 +1211,12 @@ mod tests {
 
     #[test]
     fn crew_seats_join_to_one_unit() {
-        let mut r = Roster::new(ring());
+        let mut r = Roster::new();
         run(&mut r, &[player(pe::CONNECT, 2, "ucid-a", "Ann", "10")]);
         run(&mut r, &[player(pe::CONNECT, 3, "ucid-b", "Bo", "10_2")]);
         run(&mut r, &[birth(5, "10")]);
         let keys = r.players_of(5);
-        assert_eq!(keys, vec![r.keys.key_of("ucid-a"), r.keys.key_of("ucid-b")]);
+        assert_eq!(keys, vec!["ucid-a".to_owned(), "ucid-b".to_owned()]);
     }
 
     /// A move to another crew seat of the same aircraft is a leave of the
@@ -1318,7 +1226,7 @@ mod tests {
     #[test]
     fn a_crew_seat_change_is_a_leave_then_an_enter_of_the_same_unit() {
         for (record_seat, want) in [(2, 2), (0, 1)] {
-            let mut r = Roster::new(ring());
+            let mut r = Roster::new();
             run(&mut r, &[player(pe::CONNECT, 2, "ucid-a", "Ann", "10")]);
             run(&mut r, &[birth(5, "10")]);
             let slot = rec(Input::Player(Player {
@@ -1350,13 +1258,13 @@ mod tests {
                 ),
                 "seat {record_seat}: {n:?}"
             );
-            assert_eq!(r.players_of(5), vec![r.keys.key_of("ucid-a")]);
+            assert_eq!(r.players_of(5), vec!["ucid-a".to_owned()]);
         }
     }
 
     #[test]
     fn a_name_that_differs_is_a_rename_and_names_keep_their_first_time() {
-        let mut r = Roster::new(ring());
+        let mut r = Roster::new();
         let n = run(&mut r, &[player(pe::CONNECT, 2, "ucid-a", "Ann", "")]);
         assert!(matches!(&n[..], [Note::Connect { .. }]));
         let n = run(&mut r, &[player(pe::SLOT, 2, "ucid-a", "Anna", "")]);
@@ -1365,7 +1273,7 @@ mod tests {
         );
         let n = run(&mut r, &[player(pe::SLOT, 2, "ucid-a", "Anna", "")]);
         assert!(n.is_empty());
-        let key = r.keys.key_of("ucid-a");
+        let key = "ucid-a".to_owned();
         let names = &r.player(&key).unwrap().names;
         assert_eq!(names.len(), 2);
         assert_eq!(names[0].first_seen, 10.0);
@@ -1373,7 +1281,7 @@ mod tests {
 
     #[test]
     fn a_new_agent_boot_disconnects_everyone_and_asks_for_players() {
-        let mut r = Roster::new(ring());
+        let mut r = Roster::new();
         run(&mut r, &[player(pe::CONNECT, 2, "ucid-a", "Ann", "")]);
         let hello = |boot| {
             rec(Input::Hello(Hello {
@@ -1443,7 +1351,7 @@ mod tests {
 
     /// A player in object 7 and a victim, object 8, both in the table.
     fn duel() -> (Roster, String) {
-        let mut r = Roster::new(ring());
+        let mut r = Roster::new();
         run(
             &mut r,
             &[
@@ -1454,7 +1362,7 @@ mod tests {
                 birth(7, "40"),
             ],
         );
-        let key = r.keyring().key_of("ucid-a");
+        let key = "ucid-a".to_owned();
         assert_eq!(r.players_of(7), vec![key.clone()]);
         (r, key)
     }
@@ -1545,7 +1453,7 @@ mod tests {
     fn an_unmanaged_unit_is_adopted_once_and_a_platform_name_is_not() {
         let calls = std::cell::RefCell::new(Vec::new());
         let adopt = |u: &Unmanaged| {
-            calls.borrow_mut().push(*u);
+            calls.borrow_mut().push(u.clone());
             Some((900 + u.object, 950))
         };
         let bound = |_: u64| None;
@@ -1554,7 +1462,7 @@ mod tests {
             bound: &bound,
             adopt: Some(&adopt),
         };
-        let mut r = Roster::new(ring());
+        let mut r = Roster::new();
         let managed = crate::ids::name(
             crate::ids::NameKind::Unit,
             crate::ids::CampaignId(5),
@@ -1590,7 +1498,7 @@ mod tests {
             target: 950,
             ..Menu::default()
         };
-        assert_eq!(r.candidates(&m), vec![r.keyring().key_of("ucid-a")]);
+        assert_eq!(r.candidates(&m), vec!["ucid-a".to_owned()]);
     }
 
     #[test]
@@ -1602,7 +1510,7 @@ mod tests {
             bound: &bound,
             adopt: Some(&adopt),
         };
-        let mut r = Roster::new(ring());
+        let mut r = Roster::new();
         for x in [
             player(pe::CONNECT, 2, "ucid-a", "Ann", ""),
             player(pe::SLOT, 2, "ucid-a", "Ann", "40"),
@@ -1613,24 +1521,6 @@ mod tests {
         assert!(r.occupied_units().is_empty());
         r.fold(&object(7, 70, "Ann-1", "F-16C_50"), &ctx);
         assert_eq!(r.occupied_units(), BTreeSet::from([EntityId(907)]));
-    }
-
-    #[test]
-    fn a_learned_pair_is_unsaved_until_marked_and_keys_stay_stable() {
-        let mut a = Keyring::from_secret([7; 32]);
-        let key = a.learn("ucid-a");
-        assert_eq!(a.unsaved(), vec![(key.clone(), "ucid-a".to_owned())]);
-        // Learning it again adds nothing.
-        a.learn("ucid-a");
-        assert_eq!(a.unsaved().len(), 1);
-        a.saved(&key);
-        assert!(a.unsaved().is_empty());
-        // A keyring restored from the store gives the same key.
-        let mut b = Keyring::from_secret(a.secret());
-        b.restore(&key, "ucid-a");
-        assert_eq!(b.key_of("ucid-a"), key);
-        assert_eq!(b.ucid_of(&key), Some("ucid-a"));
-        assert!(b.unsaved().is_empty());
     }
 
     fn players_result(rows: Vec<Lv>) -> RawRecord {
@@ -1661,7 +1551,7 @@ mod tests {
 
     #[test]
     fn a_players_answer_reads_a_numeric_slot_and_reports_a_new_name() {
-        let mut r = Roster::new(ring());
+        let mut r = Roster::new();
         run(&mut r, &[player(pe::CONNECT, 2, "ucid-a", "Ann", "77")]);
         run(&mut r, &[birth(5, "77")]);
         let n = run(
@@ -1683,7 +1573,7 @@ mod tests {
 
     #[test]
     fn a_chat_or_slot_from_a_client_not_yet_known_is_kept() {
-        let mut r = Roster::new(ring());
+        let mut r = Roster::new();
         let n = run(
             &mut r,
             &[{
@@ -1709,7 +1599,7 @@ mod tests {
 
     #[test]
     fn a_birth_replayed_from_an_earlier_generation_joins_nothing() {
-        let mut r = Roster::new(ring());
+        let mut r = Roster::new();
         let fr = |gen_: u32, replay: u32| {
             rec(Input::Frame(Frame {
                 mission_gen: gen_,

@@ -77,6 +77,9 @@ Writing a controller: read `docs/controller-guide.md`. Running a server: read
 
 - Rust, MIT license. Toolchain pinned in `rust-toolchain.toml`.
 - Public API changes go through the Protobuf schema and must pass the Buf breaking check.
+  A change that breaks the schema on purpose logs the break in `proto/BREAKING.md`, one
+  entry per release, naming the fields. `tools/protobreak.sh` shows the findings and
+  passes only for the change that edits that file; the next change has to break nothing.
 - The transport layout and opcode set are specified in `spec/` before they are coded;
   change the spec and the golden file together.
 

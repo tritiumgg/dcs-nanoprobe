@@ -53,41 +53,36 @@ use nanoprobe_transport::codec::{Lv, Writer};
 /// The service.
 pub struct Commands(pub Arc<Hub>);
 
-/// `out`, with an `ENTITY_NOT_FOUND` about one of `subjects` turned into
-/// `UNMANAGED_ENTITY` when the sidecar adopted that entity: an adopted unit
-/// or group is bound in DCS and has no entity in the store, so a call that
-/// changes its spec or order finds none (spec/world.md, "Managed and
-/// unmanaged").
+/// `out`, unless one of `subjects` is an adopted unit or group the store
+/// holds, ended or not: then `UNMANAGED_ENTITY`, and `out` is not run, so
+/// nothing is written. An adopted entity has no spec, so a call that
+/// changes a spec or an order, or captures one, does not apply to it
+/// (spec/world.md, "Adopted entities").
 fn managed_only<T>(
     g: &mut Inner,
     c: u64,
     subjects: &[u64],
-    out: Result<T, Status>,
+    out: impl FnOnce(&mut Inner) -> Result<T, Status>,
 ) -> Result<T, Status> {
-    let Err(e) = &out else { return out };
-    let Some(d) = nanoprobe_proto::errors::detail(e) else {
-        return out;
-    };
-    if e.code() != Code::NotFound
-        || d.reason != ErrorReason::EntityNotFound as i32
-        || !subjects.contains(&d.entity_id)
+    let slot = g.campaigns.get(&c).expect("resolved campaign");
+    if let Some(id) = subjects
+        .iter()
+        .copied()
+        .find(|id| *id != 0 && slot.store.is_adopted(EntityId(*id)))
     {
-        return out;
+        return Err(status(
+            Code::FailedPrecondition,
+            ErrorReason::UnmanagedEntity,
+            format!(
+                "entity {id} is a unit or group a player occupies, adopted by the sidecar; \
+                 it takes effects, marks, drawings, menu items and attacks, not a spec, \
+                 an order or a capture"
+            ),
+            id,
+            "",
+        ));
     }
-    let id = d.entity_id;
-    if g.with_rec(c, |rec, store, _| rec.is_adopted(store, EntityId(id))) != Some(true) {
-        return out;
-    }
-    Err(status(
-        Code::FailedPrecondition,
-        ErrorReason::UnmanagedEntity,
-        format!(
-            "entity {id} is an unmanaged unit or group a player occupies; \
-             it takes effects, marks, drawings and menu items, not a spec or an order"
-        ),
-        id,
-        "",
-    ))
+    out(g)
 }
 
 pub(crate) fn store_error(e: StoreError) -> Status {
@@ -1466,7 +1461,7 @@ pub fn effect_response(
         EffectKind::Move => pb::MovePlayerResponse { result: result_pb }.encode_to_vec(),
         EffectKind::Bans => pb::ListBansResponse {
             bans: if result.is_some_and(|r| r.outcome == Outcome::Applied) {
-                super::moderation::bans_of(g, result)
+                super::moderation::bans_of(result)
             } else {
                 Vec::new()
             },
@@ -2031,8 +2026,10 @@ impl CommandsService for Commands {
                 },
                 &hashed,
                 |g: &mut Inner, c: u64| {
-                    let out = put_group_with_presets(g, c, &r, &presets);
-                    managed_only(g, c, &[r.group_id], out).map(|x| (x, c))
+                    managed_only(g, c, &[r.group_id], |g| {
+                        put_group_with_presets(g, c, &r, &presets)
+                    })
+                    .map(|x| (x, c))
                 },
             )
             .await?;
@@ -2145,8 +2142,7 @@ impl CommandsService for Commands {
             "SetOrder",
             Need::Campaign,
             |g: &mut Inner, c, r: &SetOrderRequest| {
-                let out = set_order(g, c, r);
-                managed_only(g, c, &[r.group_id], out)
+                managed_only(g, c, &[r.group_id], |g| set_order(g, c, r))
             }
         )
     }
@@ -2161,8 +2157,7 @@ impl CommandsService for Commands {
             "SetOptions",
             Need::Campaign,
             |g: &mut Inner, c, r: &SetOptionsRequest| {
-                let out = set_options(g, c, r);
-                managed_only(g, c, &[r.group_id], out)
+                managed_only(g, c, &[r.group_id], |g| set_options(g, c, r))
             }
         )
     }
@@ -2177,9 +2172,10 @@ impl CommandsService for Commands {
             "Materialize",
             Need::Active,
             |g: &mut Inner, c, r: &MaterializeRequest| {
-                let out = authority(g, c, &r.entity_ids, Authority::Sim);
-                managed_only(g, c, &r.entity_ids, out)
-                    .map(|revision| MaterializeResponse { revision })
+                managed_only(g, c, &r.entity_ids, |g| {
+                    authority(g, c, &r.entity_ids, Authority::Sim)
+                })
+                .map(|revision| MaterializeResponse { revision })
             }
         )
     }
@@ -2194,9 +2190,10 @@ impl CommandsService for Commands {
             "Dematerialize",
             Need::Active,
             |g: &mut Inner, c, r: &DematerializeRequest| {
-                let out = authority(g, c, &r.entity_ids, Authority::Campaign);
-                managed_only(g, c, &r.entity_ids, out)
-                    .map(|revision| DematerializeResponse { revision })
+                managed_only(g, c, &r.entity_ids, |g| {
+                    authority(g, c, &r.entity_ids, Authority::Campaign)
+                })
+                .map(|revision| DematerializeResponse { revision })
             }
         )
     }
@@ -2211,8 +2208,7 @@ impl CommandsService for Commands {
             "RemoveEntity",
             Need::Campaign,
             |g: &mut Inner, c, r: &RemoveEntityRequest| {
-                let out = remove_entity(g, c, r);
-                managed_only(g, c, &[r.entity_id], out)
+                managed_only(g, c, &[r.entity_id], |g| remove_entity(g, c, r))
             }
         )
     }
@@ -2227,8 +2223,7 @@ impl CommandsService for Commands {
             "ResolveMember",
             Need::Campaign,
             |g: &mut Inner, c, r: &ResolveMemberRequest| {
-                let out = resolve_member(g, c, r);
-                managed_only(g, c, &[r.unit], out)
+                managed_only(g, c, &[r.unit], |g| resolve_member(g, c, r))
             }
         )
     }
@@ -2244,8 +2239,7 @@ impl CommandsService for Commands {
             "SetLostPolicy",
             Need::Campaign,
             move |g: &mut Inner, c, r: &SetLostPolicyRequest| {
-                let out = lost_policy(g, c, r, &cfg);
-                managed_only(g, c, &[r.group_id], out)
+                managed_only(g, c, &[r.group_id], |g| lost_policy(g, c, r, &cfg))
             }
         )
     }
@@ -2324,7 +2318,7 @@ impl CommandsService for Commands {
                 },
                 &hashed,
                 EffectKind::Capture(r.entity_id),
-                |g: &mut Inner, c| capture_start(g, c, &r),
+                |g: &mut Inner, c| managed_only(g, c, &[r.entity_id], |g| capture_start(g, c, &r)),
             )
             .await?;
         Ok(Response::new(resp))

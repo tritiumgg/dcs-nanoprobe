@@ -78,6 +78,9 @@ struct Driver {
     /// player occupies it: a birth, and a takeoff.
     loadout_birth_events: Vec<u32>,
     loadout_takeoff_events: Vec<u32>,
+    /// The DCS event IDs after which the initiator's flight state is read:
+    /// takeoffs, landings and runway events (spec/sampling.md, "Tiers").
+    flight_events: Vec<u32>,
     /// The slot each connected player holds, by the ID DCS gives the
     /// connection, without the seat suffix: a birth in one of them is a
     /// player's unit (spec/sampling.md, "Loadout reads").
@@ -294,6 +297,7 @@ pub fn start(root: &Path, dcs_version: &str) -> Result<String, String> {
         watch_events: Vec::new(),
         loadout_birth_events: Vec::new(),
         loadout_takeoff_events: Vec::new(),
+        flight_events: Vec::new(),
         held_slots: Vec::new(),
         open: false,
         link,
@@ -1921,6 +1925,11 @@ pub fn event(event: Event, started: Instant) -> u32 {
         if d.life_events.contains(&event.id) {
             d.sampler.mark(field(TARGET));
         }
+        // A takeoff, a landing or a runway event asks for a read of the
+        // initiator's flight state (spec/sampling.md, "Tiers").
+        if d.flight_events.contains(&event.id) {
+            d.sampler.mark_flight(field(INITIATOR));
+        }
         // A hit, a damage assessment or a kill asks for one check of
         // whether the target still exists (spec/records.md, "The object
         // table").
@@ -2126,7 +2135,7 @@ pub fn set_deaths(ids: Vec<u32>) {
 /// The DCS event IDs that ask for a read, from the shim's `world.event`:
 /// `which` 1 for the target's life, 2 for a birth, 3 for a check of whether
 /// the target still exists, 4 and 5 for the initiator's ammunition after a
-/// birth and after a takeoff.
+/// birth and after a takeoff, 6 for the initiator's flight state.
 pub fn set_reads(which: u32, ids: Vec<u32>) {
     with(|d| match which {
         1 => d.life_events = ids,
@@ -2134,6 +2143,7 @@ pub fn set_reads(which: u32, ids: Vec<u32>) {
         3 => d.watch_events = ids,
         4 => d.loadout_birth_events = ids,
         5 => d.loadout_takeoff_events = ids,
+        6 => d.flight_events = ids,
         _ => {}
     });
 }
@@ -2307,9 +2317,10 @@ pub fn spot(object: u64, p: [f64; 3]) {
     with(|d| d.sampler.spot(object, p));
 }
 
-/// Life for a slot of the batch; true to stop.
-pub fn vitals(slot: u32, life: Option<f64>) -> bool {
-    with(|d| d.sampler.vitals(slot, life, Instant::now)).unwrap_or(true)
+/// Life for a slot of the batch, and `inAir` when it was read; true to
+/// stop.
+pub fn vitals(slot: u32, life: Option<f64>, air: Option<bool>) -> bool {
+    with(|d| d.sampler.vitals(slot, life, air, Instant::now)).unwrap_or(true)
 }
 
 /// One airbase of the batch, with its stock; true to stop.
@@ -2512,6 +2523,7 @@ mod tests {
             watch_events: Vec::new(),
             loadout_birth_events: Vec::new(),
             loadout_takeoff_events: Vec::new(),
+            flight_events: Vec::new(),
             held_slots: Vec::new(),
             open: false,
             link,

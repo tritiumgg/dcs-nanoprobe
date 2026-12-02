@@ -477,6 +477,8 @@ struct FObject {
     campaign: u64,
     kind: u32,
     at: Position,
+    /// What `inAir` reads for a unit (spec/world.md, "Flight state").
+    in_air: bool,
 }
 
 /// How a killed row leaves the agent's table before its death event.
@@ -575,6 +577,12 @@ pub struct FakeSim {
     menu_order: u64,
     /// Records the agent writes in its next frame.
     queued_out: Vec<Input>,
+    /// Client units that left: the leave event is written, the unit is still
+    /// there, and the next frame removes it as `MISSING`.
+    leaving: Vec<u64>,
+    /// Rows whose first `OBJECT` after a `HELLO` has not yet been written;
+    /// each brings its flight read with it.
+    reflight: BTreeSet<u64>,
     // The link.
     attached: bool,
     sidecar_boot: u64,
@@ -772,6 +780,8 @@ impl FakeSim {
             menus: BTreeMap::new(),
             menu_order: 0,
             queued_out: Vec::new(),
+            leaving: Vec::new(),
+            reflight: BTreeSet::new(),
             applied_order: HashMap::new(),
             attached: false,
             sidecar_boot: 0,
@@ -1207,6 +1217,7 @@ impl FakeSim {
         self.objects.insert(
             id,
             FObject {
+                in_air: false,
                 name: format!("client-{mission_id}"),
                 type_name: type_name.to_owned(),
                 group,
@@ -1224,6 +1235,8 @@ impl FakeSim {
         let o = self.object_record(id, 0);
         self.sent.insert(id);
         self.queued_out.push(o);
+        // A new row's first life read reads its flight state too.
+        self.emit_flight_read(id);
         id
     }
 
@@ -1306,13 +1319,91 @@ impl FakeSim {
             }));
     }
 
-    /// A vitals row for an object, in the next frame.
+    /// A vitals row for an object, in the next frame, with no flight read.
     pub fn emit_vitals(&mut self, object: u64, life: f32) {
         self.queued_out
             .push(Input::Vitals(vec![nanoprobe_sidecar::sim::wire::Vitals {
                 object,
                 life,
+                air: None,
             }]));
+    }
+
+    /// A vitals row of a unit with its flight read, in the next frame: the
+    /// read the agent makes when a row is added or a takeoff, landing or
+    /// runway event names it (spec/sampling.md, "Tiers").
+    fn emit_flight_read(&mut self, object: u64) {
+        let Some(o) = self.objects.get(&object) else {
+            return;
+        };
+        if o.kind != object_kind::UNIT {
+            return;
+        }
+        let air = o.in_air;
+        let life = self.life_read(object);
+        self.queued_out
+            .push(Input::Vitals(vec![nanoprobe_sidecar::sim::wire::Vitals {
+                object,
+                life,
+                air: Some(air),
+            }]));
+    }
+
+    /// What `getLife()` gives for an object: its initial life, scaled by the
+    /// percentage a `DAMAGE` set.
+    fn life_read(&self, object: u64) -> f32 {
+        let life0 = self
+            .objects
+            .get(&object)
+            .and_then(|o| self.life0_of.get(&o.entity).copied())
+            .unwrap_or(1.0);
+        match self.life.get(&object) {
+            Some(p) => life0 * (*p / 100.0) as f32,
+            None => life0,
+        }
+    }
+
+    /// The flight read that goes with a row's first `OBJECT` after a `HELLO`.
+    fn flight_after_hello(&mut self, object: u64) {
+        if self.reflight.remove(&object) {
+            self.emit_flight_read(object);
+        }
+    }
+
+    /// Whether `inAir` reads true for a unit. No event and no read follow:
+    /// a subscribed row reads it with its next vitals, any other row at its
+    /// next takeoff, landing or runway event.
+    pub fn set_in_air(&mut self, object: u64, air: bool) {
+        if let Some(o) = self.objects.get_mut(&object) {
+            o.in_air = air;
+        }
+    }
+
+    /// A unit takes off: `inAir` reads true, then an `S_EVENT_TAKEOFF` (3)
+    /// naming it, then the flight read it asks for, in the next frame.
+    pub fn takeoff(&mut self, object: u64) {
+        self.flight_event(object, 3, true);
+    }
+
+    /// A unit lands: `inAir` reads false, then an `S_EVENT_LAND` (4) naming
+    /// it, then the flight read it asks for, in the next frame.
+    pub fn land(&mut self, object: u64) {
+        self.flight_event(object, 4, false);
+    }
+
+    /// A world event `id` naming a unit as initiator after `inAir` changed
+    /// to `air`, and the flight read the event asks for.
+    pub fn flight_event(&mut self, object: u64, id: u32, air: bool) {
+        self.set_in_air(object, air);
+        self.emit_event(
+            id,
+            vec![
+                (1, Lv::Number(self.model_time)),
+                (2, Lv::Number(object as f64)),
+                (17, Lv::Number(1.0)),
+            ],
+        );
+        self.emit_flight_read(object);
     }
 
     /// An `AMMO` record for an object, in the next frame: what the agent
@@ -1995,6 +2086,7 @@ impl FakeSim {
             self.objects.insert(
                 id,
                 FObject {
+                    in_air: false,
                     name: ids::name(NameKind::Unit, CampaignId(campaign), EntityId(*u)),
                     type_name: "M-113".into(),
                     group: gid,
@@ -2189,6 +2281,10 @@ impl FakeSim {
         // written whole in the first enumeration, and again until sent.
         self.sent.clear();
         self.full = true;
+        // The agent reads inAir with a row's first OBJECT after a HELLO, so
+        // a restarted sidecar gets the flight state back (spec/world.md,
+        // "Flight state").
+        self.reflight = self.table.keys().copied().collect();
         // A LIFECYCLE of the current state right after every HELLO, so a
         // sidecar that attaches to a running mission learns its theater
         // (step S10 specifies it and builds it in the agent).
@@ -2462,6 +2558,45 @@ impl FakeSim {
         self.hidden.remove(&object);
     }
 
+    /// The player leaves a client unit: an `S_EVENT_PLAYER_LEAVE_UNIT` (21)
+    /// names it while the unit still exists. DCS sends no removal event
+    /// (LIVE, docs/results/2026-12-01-players-in-the-world.md, "Player
+    /// aircraft"): the unit is gone later, and the agent reports it with
+    /// `OBJECT_GONE` and reason `MISSING`. The fake removes the unit in the
+    /// next frame; in which frame DCS removes it is UNVERIFIED.
+    pub fn leave_client_unit(&mut self, object: u64) {
+        if !self.objects.contains_key(&object) {
+            return;
+        }
+        self.emit(Input::Event(nanoprobe_transport::records::Event {
+            id: 21,
+            fields: vec![
+                (1, Lv::Number(self.model_time)),
+                (2, Lv::Number(object as f64)),
+                (17, Lv::Number(1.0)),
+            ],
+        }));
+        self.leaving.push(object);
+    }
+
+    /// The units that left in the last frame are gone: no removal event, so
+    /// the agent reports `MISSING`.
+    fn finish_leaves(&mut self) {
+        for object in std::mem::take(&mut self.leaving) {
+            let Some(o) = self.remove_object(object) else {
+                continue;
+            };
+            self.ledger
+                .removed
+                .insert((self.agent_boot, self.mission_gen_, o.campaign, o.entity));
+            self.ledger
+                .left_in
+                .insert((self.agent_boot, self.mission_gen_, o.campaign, o.entity));
+            self.unattributed(object, &o);
+            self.gone(object, gone_reason::MISSING);
+        }
+    }
+
     /// An object leaves DCS with a removal event.
     pub fn remove_with_event(&mut self, object: u64) {
         let Some(o) = self.remove_object(object) else {
@@ -2521,6 +2656,7 @@ impl FakeSim {
             self.objects.insert(
                 gid,
                 FObject {
+                    in_air: false,
                     name: name.to_owned(),
                     type_name: types[0].to_owned(),
                     group: 0,
@@ -2541,6 +2677,7 @@ impl FakeSim {
                 self.objects.insert(
                     id,
                     FObject {
+                        in_air: false,
                         name: format!("{name}-{}", i + 1),
                         type_name: (*t).to_owned(),
                         group: gid,
@@ -2623,6 +2760,7 @@ impl FakeSim {
                     let r = self.object_record(row, run.id);
                     self.emit(r);
                     run.written += 1;
+                    self.flight_after_hello(row);
                 } else {
                     seen.push(row);
                     run.seen += 1;
@@ -2643,6 +2781,7 @@ impl FakeSim {
                     let r = self.object_record(row, run.id);
                     self.emit(r);
                     run.written += 1;
+                    self.flight_after_hello(row);
                 } else {
                     self.gone(row, gone_reason::MISSING);
                 }
@@ -2698,11 +2837,15 @@ impl FakeSim {
         }
         if !self.attached {
             // The events queue for the next attach.
+            self.finish_leaves();
             self.fire_late();
         }
         if self.attached {
             let s = self.stamp();
             self.frame_record(&s, false);
+            // A leave's OBJECT_GONE belongs to the frame after the one that
+            // carried the leave event.
+            self.finish_leaves();
             self.fire_late();
             // The burst lifts the limit from the command after it on.
             let mut taken = 0;
@@ -2765,6 +2908,23 @@ impl FakeSim {
                     .collect();
                 if !rows.is_empty() {
                     self.emit(Input::Positions(rows));
+                }
+                // A subscribed unit not of a platform name, a player's, reads
+                // its life and flight state on every vitals read: here,
+                // with its positions.
+                let vitals: Vec<nanoprobe_sidecar::sim::wire::Vitals> = self
+                    .subscribed
+                    .iter()
+                    .filter_map(|o| self.objects.get(o).map(|x| (*o, x)))
+                    .filter(|(_, x)| x.kind == object_kind::UNIT && x.campaign == 0)
+                    .map(|(o, x)| nanoprobe_sidecar::sim::wire::Vitals {
+                        object: o,
+                        life: self.life_read(o),
+                        air: Some(x.in_air),
+                    })
+                    .collect();
+                if !vitals.is_empty() {
+                    self.emit(Input::Vitals(vitals));
                 }
             }
         }
@@ -3751,6 +3911,7 @@ impl FakeSim {
             self.objects.insert(
                 id,
                 FObject {
+                    in_air: false,
                     name: if uname.is_empty() {
                         format!("{name}-{}", i + 1)
                     } else {

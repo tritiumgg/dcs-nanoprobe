@@ -79,16 +79,32 @@ server's version.
      orbit's `radius` must be 0. A `PutGroup` replacement names exactly the group's
      units, keeps its category, country and `virtual`, and gives no unit a
      `position`; a `PutStatic` revision keeps the country.
-   - The World service lists managed entities only. A unit a player occupies, and its
-     group, get an `EntityId` (`Player.unit_id`, player events) and take effects,
-     marks, drawings and menu items. A spec or order change to one fails with
-     `UNMANAGED_ENTITY` while the adoption lasts, else `ENTITY_NOT_FOUND`. A unit's
-     ID never returns; a group's returns, with its marks, drawings and menu items,
-     when a player takes another unit of the same group in the same mission. An
-     attack order cannot target an adopted entity yet: it fails with
-     `ENTITY_NOT_FOUND`.
+   - Units players occupy and their DCS groups are adopted entities: `ListWorld`,
+     `WatchWorld` and `QueryArea` serve them with `managed` false, DCS names as labels,
+     state `LIVE`, revisions 0. `WorldFilter.managed_only` leaves them out. They carry
+     position, `speed`, `sampled` and `flight_state` (`GROUND`, `AIR`, else
+     `UNSPECIFIED`) with `flight_state_at`. A watch sends a unit again when it starts
+     or stops moving or changes flight state; read the current `speed` and stamps with
+     `ListWorld` or `QueryArea`. They take effects, marks, drawings, menu
+     items and attack orders. `PutGroup`, `SetOrder`, `SetOptions`, `Materialize`,
+     `Dematerialize`, `RemoveEntity`, `ResolveMember`, `SetLostPolicy` and `Capture` on
+     one fail with `UNMANAGED_ENTITY` (checked before the other fields), ended or not.
+     Skip `managed` false when you pick what to materialize.
+   - An adoption ends at the unit's `OBJECT_GONE` (`alive` false, or `left`), the group's
+     at its last unit's, and at a new agent boot, mission load or campaign. The watcher
+     gets the last state, then a `Removal` with `REMOVAL_CAUSE_ADOPTION_ENDED`. A
+     unit's ID never returns; a group's returns when a player takes another unit of the
+     same group in the same mission. Its marks, drawings and menu items stay stored
+     and belong to it again, but are not sent to DCS again (UNVERIFIED whether DCS
+     still shows them).
+     An ended entity is not an attack target.
+   - `WorldEvent.initiator_state` and `target_state` (`UnitSnapshot`: position, `sampled`,
+     `speed`, `flight_state`, `flight_state_at`) are set on `PLAYER_LEAVE_UNIT`, `LAND`,
+     `TAKEOFF`, `CRASH`, `DEAD` and `UNIT_LOST` for units the store holds. Read them on
+     the leave event to tell how a flight ended. The platform gives no verdict; the
+     controller decides.
    - A move to another crew station is `LEAVE_UNIT` then `ENTER_UNIT` with the new
-     `seat`, in the same unit. `SendChat` with a `player_key` reaches a connected
+     `seat`, in the same unit. `SendChat` with a `ucid` reaches a connected
      player who holds no slot.
    - A group or static takes the coalition the mission gives its country. Place a
      neutral object with a country the mission template lists as neutral.

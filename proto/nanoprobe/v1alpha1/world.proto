@@ -22,7 +22,8 @@ service WorldService {
   rpc QueryArea(QueryAreaRequest) returns (QueryAreaResponse);
 }
 
-// The lifecycle of a managed group or static (spec/world.md).
+// The lifecycle of a managed group or static (spec/world.md). An adopted
+// group is LIVE while it is adopted.
 enum EntityState {
   ENTITY_STATE_UNSPECIFIED = 0;
   ENTITY_STATE_VIRTUAL = 1;
@@ -50,14 +51,15 @@ message Unit {
   uint64 group_id = 2;
   // The DCS type name.
   string type = 3;
-  // The author's label.
+  // The author's label; for an adopted unit, its DCS unit name.
   string label = 4;
   bool alive = 5;
   Position position = 6;
   // As DCS sampled it. A unit DCS has not sampled has a heading derived from
   // its movement, with pitch and roll 0, or no attitude if it has not moved.
   Attitude attitude = 7;
-  // Meters per second, derived from position changes.
+  // Meters per second, from the last two position samples (spec/world.md,
+  // "Positions and theaters"). 0 until two are known.
   double speed = 8;
   // DCS's own life value. Its scale depends on the unit type; life_max is the
   // value the unit started with.
@@ -73,8 +75,10 @@ message Unit {
   // The read that gave `ammo`: its cause and the stamps it was read under.
   // Absent when no read was made.
   AmmoRead ammo_read = 16;
-  // Player keys of the occupants, by seat.
+  // Ucids of the occupants, by seat.
   repeated string occupants = 12;
+  // The frame the last position was read in. Absent until a position is
+  // read, and after a sidecar restart until the next one.
   Stamp sampled = 13;
   optional double life_max = 14;
   // How the unit left DCS without a death fact, if it did. While the mark
@@ -83,8 +87,25 @@ message Unit {
   // until the controller removes the group; a mark inferred at an
   // enumeration's end clears at the load (spec/world.md, "Respawn gate").
   UnitLeft left = 15;
+  // Whether the unit was in the air or on the ground (spec/world.md, "Flight
+  // state"). FLIGHT_STATE_UNSPECIFIED until the sidecar knows it, and after
+  // a new agent boot or mission generation until the next read.
+  FlightState flight_state = 17;
+  // When flight_state was known: the read's frame, or the TAKEOFF or LAND
+  // event's model time. Absent while flight_state is unspecified.
+  Stamp flight_state_at = 18;
   reserved 10;
   reserved "fuel";
+}
+
+// Whether a unit is in the air (spec/world.md, "Flight state").
+enum FlightState {
+  // Not known yet.
+  FLIGHT_STATE_UNSPECIFIED = 0;
+  // On the ground or on water: DCS's inAir read false, or a LAND event.
+  FLIGHT_STATE_GROUND = 1;
+  // In the air: DCS's inAir read true, or a TAKEOFF event.
+  FLIGHT_STATE_AIR = 2;
 }
 
 // The read of a player-occupied unit's ammunition.
@@ -111,9 +132,15 @@ enum UnitLeft {
   UNIT_LEFT_REMOVED = 2;
 }
 
+// A managed group, or an adopted one: the DCS group of a unit a player
+// occupies (spec/world.md, "Adopted entities"). An adopted group has
+// managed false, its DCS group name as label, the units adopted in it now,
+// and no spec, order or components.
 message Group {
   uint64 id = 1;
+  // The author's label; for an adopted group, its DCS group name.
   string label = 2;
+  // False for an adopted group.
   bool managed = 3;
   EntityState state = 4;
   Coalition coalition = 5;
@@ -406,7 +433,7 @@ message WorldFilter {
   // the deprecated fields), never passes.
   Position center = 4;
   double radius = 5;
-  // Leave unmanaged entities out.
+  // Leave adopted groups out (spec/world.md, "Adopted entities").
   bool managed_only = 6;
   // Only marks and drawings in these markup groups; "" names items with no
   // markup group. Empty does not filter. Other kinds pass.
@@ -460,6 +487,11 @@ enum RemovalCause {
   REMOVAL_CAUSE_EXPIRED = 2;
   // The sidecar: the oldest item of a markup group over its cap.
   REMOVAL_CAUSE_EVICTED = 3;
+  // The sidecar: an adopted group's last unit left DCS, or the agent boot,
+  // mission generation or campaign it was adopted in ended. The same group
+  // ID may be adopted again in the same mission (spec/world.md, "Adopted
+  // entities").
+  REMOVAL_CAUSE_ADOPTION_ENDED = 4;
 }
 
 // An entity the watcher held was removed. It follows the upsert of

@@ -60,6 +60,8 @@ impl Reconciler {
             State::Virtual => g.authority == Authority::Sim && g.theater == l.theater,
             State::Lost => g.on_lost.unwrap_or(self.cfg.on_lost) != LostPolicy::Report,
             State::Materializing | State::Live | State::Dematerializing => true,
+            // The reconciler never acts on an adopted group.
+            State::Adopted => false,
         }
     }
 
@@ -210,6 +212,11 @@ impl Reconciler {
         let Some(g) = store.group(id) else {
             return false;
         };
+        // An adopted group may be adopted again in its own mission
+        // (spec/world.md, "Adopted entities", "IDs").
+        if store.purge_waits(id) {
+            return true;
+        }
         if bound.contains(&id) || g.members.iter().any(|m| bound.contains(m)) {
             return true;
         }

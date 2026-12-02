@@ -37,6 +37,10 @@ pub struct Changes {
     /// A static group of `FARP` units and its warehouse entries
     /// ([`crate::miz_heliport`]).
     pub heliport_group: Option<crate::miz_heliport::Group>,
+    /// Client slots under a blue country ([`crate::miz_clients`]). The
+    /// template's blue coalition must list no country, so it cannot be
+    /// combined with `heliport_group`.
+    pub client_groups: Vec<crate::miz_clients::Group>,
     /// Resource files to pack: `l10n/DEFAULT/<file>` members, each with a
     /// `mapResource` entry from its key to the file name.
     pub resources: Vec<Resource>,
@@ -274,6 +278,19 @@ pub fn generate(template: &[u8], changes: &Changes) -> Result<Vec<u8>, String> {
                 .expect("checked above")
                 .1 = data;
         }
+    }
+
+    if !changes.client_groups.is_empty() {
+        if changes.heliport_group.is_some() {
+            return Err(
+                "client groups and a heliport group both need the empty blue country list".into(),
+            );
+        }
+        let mission = members
+            .iter_mut()
+            .find(|(n, _)| n == "mission")
+            .expect("checked above");
+        mission.1 = crate::miz_clients::add(&mission.1, &changes.client_groups)?.0;
     }
 
     if !changes.resources.is_empty() {

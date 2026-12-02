@@ -77,8 +77,8 @@ fn ipv6(text: &str, mut replace: impl FnMut(&str) -> String) -> String {
     out
 }
 
-/// A DCS player UCID, or a player key (spec/world.md, "Players"): 32 hex
-/// digits, in either case.
+/// A DCS player UCID (spec/world.md, "Players"): 32 hex digits, in either
+/// case. Any other 32-digit hex text goes with it.
 static UCID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b[0-9a-fA-F]{32}\b").unwrap());
 
 /// Replaces sensitive values with keyed hashes.
@@ -429,9 +429,9 @@ mod tests {
     }
 
     #[test]
-    fn any_32_hex_digit_token_is_redacted_and_the_keyring_file_is_never_collected() {
+    fn any_32_hex_digit_token_is_redacted_and_the_player_files_are_never_collected() {
         let scratch =
-            Scratch(std::env::temp_dir().join(format!("nanoprobe-keyring-{}", std::process::id())));
+            Scratch(std::env::temp_dir().join(format!("nanoprobe-players-{}", std::process::id())));
         let dir = scratch.0.clone();
         let _ = std::fs::remove_dir_all(&dir);
         let ucid = "fedcba9876543210FEDCBA9876543210";
@@ -448,7 +448,7 @@ mod tests {
         // The server store and a `players.json` not yet migrated sit in the
         // store directory, which no collected path names; wherever they are
         // placed in the profile they stay out.
-        let secret = "KEYRING-SECRET-PLANTED";
+        let secret = "PLAYER-SECRET-PLANTED";
         for place in [
             "players.json",
             "nanoprobe/players.json",

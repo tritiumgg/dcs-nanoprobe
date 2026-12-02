@@ -22,10 +22,14 @@ pub enum State {
     Lost,
     /// DCS refused the spawn. Not retried.
     Unspawnable,
+    /// Not a lifecycle state: an adopted group, the DCS group of a unit a
+    /// player occupies, which the store holds with no spec (spec/world.md,
+    /// "Adopted entities"). No trigger applies to it.
+    Adopted,
 }
 
 impl State {
-    /// Every state.
+    /// Every lifecycle state: [`State::Adopted`] is none.
     pub const ALL: [State; 7] = [
         State::Virtual,
         State::Materializing,
@@ -46,6 +50,7 @@ impl State {
             State::Dead => "dead",
             State::Lost => "lost",
             State::Unspawnable => "unspawnable",
+            State::Adopted => "adopted",
         }
     }
 

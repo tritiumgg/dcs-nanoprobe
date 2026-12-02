@@ -54,6 +54,7 @@ use crate::sampling::live::Run;
 pub mod drawing_layers;
 pub mod mission_content;
 pub mod payload_preset;
+pub mod players_in_world;
 pub mod saved_files;
 pub mod static_replace;
 pub mod static_template;

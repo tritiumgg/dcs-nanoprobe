@@ -47,7 +47,7 @@ message WorldEvent {
   string name = 2;
   optional uint64 initiator_id = 3;
   optional uint64 target_id = 4;
-  // Player keys in the initiator and in the target when it happened.
+  // Ucids of the players in the initiator and in the target when it happened.
   repeated string initiator_players = 5;
   repeated string target_players = 6;
   optional string weapon = 7;
@@ -82,6 +82,29 @@ message WorldEvent {
   // controller uses it to tell the platform's own mark events from a
   // player's.
   bool platform_mark = 19;
+  // The last state the sidecar knew of the initiator and of the target, for
+  // PLAYER_LEAVE_UNIT (21), LAND (4), TAKEOFF (3), CRASH (5), DEAD (8) and
+  // UNIT_LOST (30), when the object is a unit the store holds, managed or
+  // adopted. Absent otherwise. Read with the leave event, it tells how a
+  // player's flight ended: DCS removes the aircraft when the player leaves
+  // (spec/world.md, "Events and the store").
+  UnitSnapshot initiator_state = 20;
+  UnitSnapshot target_state = 21;
+}
+
+// A unit's last known state, from the sidecar's store with no DCS call. Each
+// part carries the stamp it was read under, which may be up to one sidecar
+// step after the event it is attached to.
+message UnitSnapshot {
+  // The last sampled position. Absent when none was read.
+  Position position = 1;
+  // The frame the position was read in.
+  Stamp sampled = 2;
+  // Meters per second, as Unit.speed.
+  double speed = 3;
+  FlightState flight_state = 4;
+  // When flight_state was known. Absent while it is unspecified.
+  Stamp flight_state_at = 5;
 }
 
 // How launch_players was found (spec/world.md, "Launch attribution").
@@ -134,7 +157,8 @@ enum PlayerEventKind {
 
 message PlayerEvent {
   PlayerEventKind kind = 1;
-  string player_key = 2;
+  // The player's ucid.
+  string ucid = 2;
   string name = 3;
   optional uint64 unit_id = 4;
   optional uint32 seat = 5;
@@ -147,16 +171,17 @@ message AuthorEvent {
   string name = 1;
   // Any value: emit accepts nil, a boolean, a number, a string or a table.
   google.protobuf.Value payload = 2;
-  repeated string player_keys = 3;
+  // Ucids of the players the event is about.
+  repeated string ucids = 3;
   // The units the event is about.
   repeated uint64 entity_ids = 4;
 }
 
 enum MenuAttribution {
   MENU_ATTRIBUTION_UNSPECIFIED = 0;
-  // DCS named the player who selected the item: player_keys holds that one.
+  // DCS named the player who selected the item: ucids holds that one.
   MENU_ATTRIBUTION_SELECTOR = 1;
-  // DCS did not say. player_keys holds the players who could have selected
+  // DCS did not say. ucids holds the players who could have selected
   // it by occupancy and connection when the record arrived; the platform
   // never picks one. To know exactly who chose an item, give it to a group
   // with one player seat.
@@ -167,7 +192,7 @@ enum MenuAttribution {
 message MenuEvent {
   uint64 item_id = 1;
   // With SELECTOR the player; with AUDIENCE the candidates.
-  repeated string player_keys = 2;
+  repeated string ucids = 2;
   MenuAttribution attribution = 3;
 }
 
@@ -189,8 +214,8 @@ message LoadoutEvent {
   uint64 group_id = 2;
   // The unit's type name.
   string type = 3;
-  // The players in the unit, by seat.
-  repeated string player_keys = 4;
+  // The ucids of the players in the unit, by seat.
+  repeated string ucids = 4;
   // Counts by weapon type name; rows of one type are added up.
   map<string, uint32> ammo = 5;
   // The cause of the read and the stamps it was made under.
@@ -200,8 +225,8 @@ message LoadoutEvent {
 // A moderation call DCS applied.
 message ModerationEvent {
   ModerationAction action = 1;
-  // The player acted on. Never a ucid.
-  string player_key = 2;
+  // The ucid of the player acted on.
+  string ucid = 2;
   string reason = 3;
   // The role of the token that made the call.
   Role role = 4;
@@ -249,8 +274,8 @@ message EventFilter {
   uint64 campaign_id = 1;
   // Only these DCS event IDs; empty for all.
   repeated uint32 dcs_ids = 2;
-  // Only events that name this player.
-  string player_key = 3;
+  // Only events that name the player with this ucid.
+  string ucid = 3;
   // Read the server log: events recorded while no campaign was active.
   // campaign_id must be 0.
   bool server_log = 4;

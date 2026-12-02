@@ -902,12 +902,16 @@ impl World {
             )));
         }
         for g in self.store.groups() {
+            // An adopted unit has no platform name: the ledger knows it
+            // under campaign 0.
+            let named = if g.state == State::Adopted {
+                0
+            } else {
+                self.store.campaign().0
+            };
             for m in &g.members {
                 let u = self.store.unit(*m).expect("unit");
-                if u.dead
-                    && !l.deaths.contains(&(self.store.campaign().0, m.0))
-                    && !self.born_dead.contains(m)
-                {
+                if u.dead && !l.deaths.contains(&(named, m.0)) && !self.born_dead.contains(m) {
                     return Err(Violation(format!(
                         "unit {m} has a death fact and did not die"
                     )));
@@ -1096,6 +1100,11 @@ impl World {
             ));
         }
         for g in self.store.groups() {
+            // An adopted group is observed, never reconciled: no rule of the
+            // lifecycle holds it.
+            if g.state == State::Adopted {
+                continue;
+            }
             let in_dcs = held.iter().find(|(e, _, _)| *e == g.id.0);
             let want_dcs = g.authority == Authority::Sim && g.theater == self.sim.theater();
             if g.state != State::Dead && self.store.all_dead(g.id) {
@@ -1165,6 +1174,8 @@ impl World {
                         }
                     }
                 }
+                // Skipped above.
+                State::Adopted => {}
                 State::Dead | State::Unspawnable | State::Lost | State::Virtual => {
                     let why = match g.state {
                         // Every member died, or it was lost and the policy is

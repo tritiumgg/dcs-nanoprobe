@@ -30,7 +30,7 @@ use crate::lifecycle::State;
 use crate::stock::Stock;
 
 /// The schema version this sidecar writes (spec/persistence.md).
-pub const SCHEMA: u32 = 3;
+pub const SCHEMA: u32 = 4;
 
 /// What [`Store::prune_journal`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,6 +239,7 @@ pub struct Migration {
 pub const MIGRATIONS: &[Migration] = &[
     Migration { to: 2, run: step_2 },
     Migration { to: 3, run: step_3 },
+    Migration { to: 4, run: step_4 },
 ];
 
 /// Schema 2: the marker and layer tables, empty (spec/persistence.md,
@@ -253,6 +254,17 @@ fn step_2(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 /// reads as before.
 fn step_3(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(MISSION_FILE_TABLE)
+}
+
+/// Schema 4: players are named by their ucid (spec/persistence.md, "Schema
+/// version and migration"). No table of the store holds a player key, so the
+/// step changes none. A campaign's event history does, in its own file: the
+/// sidecar rewrites that file's keys to ucids when it loads the campaign
+/// (`meta.player_ids` of the events file, spec/persistence.md, "Event
+/// history"), and the pre-migration backup this version takes covers the store
+/// as the key-naming sidecar left it.
+fn step_4(_tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    Ok(())
 }
 
 /// The mission file table, from schema 3.
@@ -1370,6 +1382,7 @@ impl Disk {
             expired: _,
             purged_deaths: _,
             orphan_destroys: _,
+            frame_stamp: _,
         } = store;
         let _ = take_overflow();
         // The step's clock when the driver set one, so the journal's times
@@ -1774,7 +1787,11 @@ impl Disk {
     fn unit_differs(&self, un: &Unit, full: bool) -> bool {
         match self.units.get(&un.id) {
             None => true,
-            Some(w) if full => w != un,
+            // The sample stamps, speed and flight state are kept in memory
+            // only: a checkpoint does not write them either.
+            Some(w) if full => {
+                !(durable_eq(w, un) && w.state == un.state && w.loadout == un.loadout)
+            }
             Some(w) => !durable_eq(w, un),
         }
     }
@@ -1868,6 +1885,7 @@ fn durable_eq(a: &Unit, b: &Unit) -> bool {
         captured,
         // Volatile: never written.
         loadout: _,
+        sampled: _,
         extra,
     } = a;
     *id == b.id
@@ -2525,12 +2543,14 @@ fn state_name(v: State) -> &'static str {
         State::Dead => "dead",
         State::Lost => "lost",
         State::Unspawnable => "unspawnable",
+        State::Adopted => "adopted",
     }
 }
 
 fn dec_state(v: &str) -> Result<State, DiskError> {
     State::ALL
         .into_iter()
+        .chain([State::Adopted])
         .find(|st| state_name(*st) == v)
         .ok_or_else(|| DiskError::Corrupt(format!("state {v}")))
 }
@@ -2710,6 +2730,7 @@ fn enc_unit(v: &Unit) -> Lv {
         captured,
         // Volatile: never written.
         loadout: _,
+        sampled: _,
     } = v;
     let CapturedMore {
         life0,
@@ -2769,6 +2790,7 @@ fn dec_unit(v: &Lv) -> Result<Unit, DiskError> {
             }
         },
         loadout: None,
+        sampled: super::Sampled::default(),
     })
 }
 
@@ -2871,6 +2893,7 @@ fn enc_group(v: &Group) -> Lv {
         ruin_in,
         further,
         retired,
+        adopted_in,
     } = v;
     let kind = match kind {
         Kind::Group => "group",
@@ -2970,6 +2993,8 @@ fn enc_group(v: &Group) -> Lv {
                 ])
             }),
         ),
+        // Absent for a managed entity, so its body reads as before.
+        ("adopted_in", opt_pair(*adopted_in)),
     ])
 }
 
@@ -3140,6 +3165,7 @@ fn dec_group(v: &Lv) -> Result<Group, DiskError> {
             }
             _ => return Err(DiskError::Corrupt("last_lead".into())),
         },
+        adopted_in: r.pair("adopted_in")?,
     })
 }
 
@@ -3330,6 +3356,9 @@ fn enc_entry(e: &Entry) -> Lv {
         ),
         Entry::Captured { entity } => k("captured", vec![("entity", u(entity.0))]),
         Entry::Death { unit } => k("death", vec![("unit", u(unit.0))]),
+        Entry::Adopted { unit, group } => {
+            k("adopted", vec![("unit", u(unit.0)), ("group", u(group.0))])
+        }
         Entry::Resolve { unit, dead } => {
             k("resolve", vec![("unit", u(unit.0)), ("dead", b(*dead))])
         }
@@ -3362,6 +3391,7 @@ fn enc_entry(e: &Entry) -> Lv {
                         RemoveCause::Controller => "controller",
                         RemoveCause::Expired => "expired",
                         RemoveCause::Evicted => "evicted",
+                        RemoveCause::AdoptionEnded => "adoption_ended",
                     }),
                 ),
             ],
@@ -3454,6 +3484,10 @@ fn dec_entry(v: &Lv) -> Result<Entry, DiskError> {
         },
         "captured" => Entry::Captured { entity: entity()? },
         "death" => Entry::Death { unit: unit()? },
+        "adopted" => Entry::Adopted {
+            unit: unit()?,
+            group: EntityId(r.u("group")?),
+        },
         "resolve" => Entry::Resolve {
             unit: unit()?,
             dead: r.b("dead")?,
@@ -3484,6 +3518,7 @@ fn dec_entry(v: &Lv) -> Result<Entry, DiskError> {
                     "controller" => RemoveCause::Controller,
                     "expired" => RemoveCause::Expired,
                     "evicted" => RemoveCause::Evicted,
+                    "adoption_ended" => RemoveCause::AdoptionEnded,
                     c => return Err(DiskError::Corrupt(format!("removal cause {c}"))),
                 },
             },
@@ -3850,6 +3885,8 @@ fn cause_name(c: RemoveCause) -> &'static str {
         RemoveCause::Controller => "controller",
         RemoveCause::Expired => "expired",
         RemoveCause::Evicted => "evicted",
+        // A marker never ends by adoption; the name keeps the match whole.
+        RemoveCause::AdoptionEnded => "adoption_ended",
     }
 }
 
@@ -4420,7 +4457,42 @@ mod tests {
         assert_eq!(schema_of(&path).expect("schema"), 1);
         let s = Store::open(&path, 10).expect("migrated");
         assert_eq!(s.markers().count(), 0);
+        assert_eq!(schema_of(&path).expect("schema"), SCHEMA);
+    }
+
+    /// A schema 3 file migrates to schema 4 with every table as it was: the
+    /// step changes none (no table holds a player key).
+    #[test]
+    fn a_schema_3_file_migrates_to_schema_4_and_keeps_its_tables() {
+        let d = tempfile::tempdir().expect("dir");
+        let path = d.path().join("store.sqlite");
+        let mut s = Store::new(CampaignId(7), 10);
+        s.save_as(&path, record()).expect("save");
+        s.close().expect("close");
+        let tables = |path: &Path| -> Vec<String> {
+            let conn = connect(path).expect("conn");
+            let mut st = conn
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+                .expect("prepare");
+            st.query_map([], |r| r.get(0))
+                .expect("query")
+                .map(Result::unwrap)
+                .collect()
+        };
+        let before = tables(&path);
+        connect(&path)
+            .expect("conn")
+            .execute(
+                "UPDATE meta SET value = ?1 WHERE key = 'schema'",
+                params![encode(&Lv::Number(3.0))],
+            )
+            .expect("schema 3");
         assert_eq!(schema_of(&path).expect("schema"), 3);
+        let s = Store::open(&path, 10).expect("migrated");
+        assert_eq!(schema_of(&path).expect("schema"), 4);
+        assert_eq!(SCHEMA, 4);
+        drop(s);
+        assert_eq!(tables(&path), before);
     }
 
     #[test]
@@ -4442,7 +4514,7 @@ mod tests {
         }
         assert_eq!(mission_files_of(&path).expect("no table"), Vec::new());
         let mut s = Store::open(&path, 10).expect("migrated");
-        assert_eq!(schema_of(&path).expect("schema"), 3);
+        assert_eq!(schema_of(&path).expect("schema"), SCHEMA);
         assert_eq!(s.mission_files().count(), 0);
         let key = crate::store::MissionFileKey {
             kind: 3,
@@ -4805,6 +4877,41 @@ mod tests {
                 encode(&enc_entry(&Entry::Removed {
                     entity: g,
                     cause: RemoveCause::Expired,
+                })),
+            ),
+            // An adoption and its end (spec/world.md, "Adopted entities").
+            (
+                "entry.adopted".to_owned(),
+                encode(&enc_entry(&Entry::Adopted { unit: m, group: g })),
+            ),
+            // An adopted group and unit, as `adopted.rs` builds them.
+            (
+                "group.adopted".to_owned(),
+                encode(&enc_group(&Group {
+                    state: State::Adopted,
+                    adopted_in: Some((11, 2)),
+                    members: Vec::new(),
+                    extra: Lv::Nil,
+                    ..s.group(g).expect("g").clone()
+                })),
+            ),
+            (
+                "unit.adopted".to_owned(),
+                encode(&enc_unit(&Unit {
+                    object: 4242,
+                    captured: CapturedMore {
+                        life0: 2.0,
+                        ..CapturedMore::default()
+                    },
+                    extra: Lv::Nil,
+                    ..s.unit(m).expect("u").clone()
+                })),
+            ),
+            (
+                "entry.removed.adoption_ended".to_owned(),
+                encode(&enc_entry(&Entry::Removed {
+                    entity: g,
+                    cause: RemoveCause::AdoptionEnded,
                 })),
             ),
             // A layer's oldest item a put over its cap removed, and a

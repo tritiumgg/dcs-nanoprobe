@@ -788,9 +788,9 @@ impl Store {
         out
     }
 
-    /// Remove every marker of `GROUP` scope whose target is neither a group
-    /// of the store nor named by `adopted`: the group is not bound in this
-    /// scope. Each removal is journalled. Returns the IDs removed now.
+    /// Remove every marker of `GROUP` scope whose target is neither a
+    /// managed group of the store nor named by `adopted`: the group is not
+    /// bound in this scope. Each removal is journalled. Returns the IDs removed now.
     pub fn remove_unbound_group_markers(&mut self, adopted: &[EntityId]) -> Vec<EntityId> {
         let hit: Vec<EntityId> = self
             .markers
@@ -801,7 +801,10 @@ impl Store {
                 !m.removed
                     && m.scope == scope::GROUP
                     && !adopted.contains(&g)
-                    && !self.groups.contains_key(&g)
+                    && !self
+                        .groups
+                        .get(&g)
+                        .is_some_and(|x| x.state != crate::lifecycle::State::Adopted)
             })
             .map(|m| m.id)
             .collect();

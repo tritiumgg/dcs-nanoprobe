@@ -66,9 +66,16 @@ fn reopen(w: &mut World, path: &Path) {
     w.sidecar_of(s);
 }
 
+/// The units, without what the store keeps in memory only.
 fn units(s: &Store) -> Vec<Unit> {
     s.groups()
-        .flat_map(|g| g.members.iter().map(|m| s.unit(*m).expect("unit").clone()))
+        .flat_map(|g| {
+            g.members.iter().map(|m| {
+                let mut u = s.unit(*m).expect("unit").clone();
+                u.sampled = Default::default();
+                u
+            })
+        })
         .collect()
 }
 

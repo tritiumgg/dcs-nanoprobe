@@ -70,7 +70,7 @@ fi
 buf build "$OUT/$NAME.binpb" -o "$TMP/files.json#format=json" 2>"$TMP/err" ||
     { fail "buf cannot read the descriptor set: $(cat "$TMP/err")"; }
 missing=
-for f in $(git ls-files -- proto | sed 's|^proto/||'); do
+for f in $(git ls-files -- 'proto/*.proto' | sed 's|^proto/||'); do
     grep -q "\"name\": *\"$f\"" "$TMP/files.json" || missing="$missing $f"
 done
 grep -q '"name": *"google/protobuf/' "$TMP/files.json" || missing="$missing google/protobuf/*"

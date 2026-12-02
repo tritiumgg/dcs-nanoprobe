@@ -38,7 +38,7 @@ pub mod field {
 pub const KEPT: usize = 20_000;
 
 /// A row of the agent's table, as the last `OBJECT` record gave it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Row {
     /// `object_kind`.
     pub kind: u32,
@@ -55,6 +55,18 @@ pub struct Row {
     /// Whether the name is a platform name: a managed entity, or one of
     /// another campaign.
     pub platform: bool,
+    /// The object's and its group's DCS names, country, category and
+    /// `getLife0()`: what an adopted unit and group show (spec/world.md,
+    /// "Adopted entities").
+    pub name: String,
+    /// The group's DCS name, empty for a static.
+    pub group_name: String,
+    /// DCS country number.
+    pub country: u32,
+    /// DCS category number.
+    pub category: u32,
+    /// `getLife0()`.
+    pub life0: f32,
 }
 
 impl Row {
@@ -68,6 +80,11 @@ impl Row {
             coalition: o.coalition,
             type_name: o.type_name.clone(),
             platform: ids::parse(&o.name).is_some(),
+            name: o.name.clone(),
+            group_name: o.group_name.clone(),
+            country: o.country,
+            category: o.category,
+            life0: o.life0,
         }
     }
 }

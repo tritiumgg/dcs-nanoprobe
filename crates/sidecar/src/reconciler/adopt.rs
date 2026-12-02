@@ -3,11 +3,11 @@
 //!
 //! The sidecar gives a unit a player occupies, and its DCS group, `EntityId`s
 //! and writes them to the agent in `BIND` commands. The unit is then
-//! subscribed by `EntityId` and a `GROUP` scope names its group. An adopted
-//! entity has no spec in the store: it is observed and reported, never
-//! reconciled, ordered or destroyed. The calls that act on a store entity
-//! find none for its ID; an effect may name it, which
-//! [`Reconciler::is_bound`] answers.
+//! subscribed by `EntityId` and a `GROUP` scope names its group. The store
+//! holds the unit and group with no spec, in state `adopted`
+//! (`store/adopted.rs`): observed and reported, never reconciled, ordered or
+//! destroyed. An effect may name them, which [`Reconciler::is_bound`]
+//! answers.
 //!
 //! The adoption belongs to the agent boot, mission generation and campaign
 //! it was made in, as the binding does. The agent's `OBJECT` record carries
@@ -23,9 +23,13 @@ use nanoprobe_transport::records::Bind;
 use super::{Binding, Reconciler};
 use crate::ids::EntityId;
 use crate::players::Unmanaged;
+use crate::players::attribution::Row;
 use crate::sim::SimAdapter;
-use crate::sim::wire::{Body, Object, object_kind};
-use crate::store::Store;
+use crate::sim::wire::{Body, Object, gone_reason, object_kind};
+use crate::store::{AdoptedUnit, Ended, LeftAs, Store};
+
+/// The most ended adoptions [`Adopted`] keeps for late events.
+const ENDED_KEPT: usize = 4096;
 
 /// What the reconciler holds of the units it adopted.
 #[derive(Debug, Default)]
@@ -34,6 +38,10 @@ pub(super) struct Adopted {
     scope: Option<(u64, u32, u64)>,
     /// The adopted units, by DCS object ID.
     rows: HashMap<u64, Binding>,
+    /// Units whose adoption ended in this scope, by DCS object ID: an event
+    /// read in the same step as the `OBJECT_GONE`, such as the player's
+    /// leave, still names its unit. At most [`ENDED_KEPT`].
+    ended: HashMap<u64, Binding>,
     /// The adopted DCS groups.
     groups: HashMap<u64, EntityId>,
     /// Objects whose binding the agent lacks.
@@ -53,11 +61,16 @@ fn scope_of(store: &Store) -> Option<(u64, u32, u64)> {
 
 impl Adopted {
     /// Drop every row when the agent boot, generation or campaign changed,
-    /// and remove the marks, drawings and menu items pinned to an adopted
-    /// group: the group is not bound again in the new scope.
+    /// end the store's adoptions of another agent boot or generation, and
+    /// remove the marks, drawings and menu items pinned to an adopted group:
+    /// the group is not bound again in the new scope.
     fn refresh(&mut self, store: &mut Store) {
         let now = scope_of(store);
         if self.scope != now {
+            let ended = store.end_adoptions_outside(now.map(|(b, g, _)| (b, g)));
+            if !ended.is_empty() {
+                store.remove_markers_of_groups(&ended);
+            }
             let mut gone: Vec<EntityId> = self.rows.values().map(|b| b.group).collect();
             gone.extend(self.groups.values().copied());
             gone.retain(|g| g.0 != 0);
@@ -65,6 +78,7 @@ impl Adopted {
                 store.remove_markers_of_groups(&gone);
             }
             self.rows.clear();
+            self.ended.clear();
             self.groups.clear();
             self.rebind.clear();
             self.unbound_in.clear();
@@ -96,8 +110,10 @@ impl Reconciler {
             store.adopt_id().ok()?
         };
         let known_group = self.adopted.groups.get(&u.group).copied();
+        // A unit with no DCS group still gets a group of its own in the
+        // store, which no `BIND` names (UNVERIFIED that DCS makes one).
         let group = match (u.group, known_group) {
-            (0, _) => EntityId(0),
+            (0, _) => store.adopt_id().ok()?,
             (_, Some(g)) => g,
             (_, None) if u.group_entity != 0 => {
                 store.reserve_id(EntityId(u.group_entity));
@@ -116,7 +132,7 @@ impl Reconciler {
         }
         // The agent binds the rows its table holds for the group: a group
         // gets a write for each unit adopted in it.
-        if group.0 != 0 {
+        if u.group != 0 {
             let groups = Bind {
                 kind: object_kind::GROUP,
                 entity: vec![group.0],
@@ -135,7 +151,56 @@ impl Reconciler {
                 dcs_group: u.group,
             },
         );
+        self.adopt_in_store(store, unit, group, u.object, &u.row);
         Some((unit.0, group.0))
+    }
+
+    /// Write an adoption into the store. A failure, such as an ID the store
+    /// holds as a managed entity, is counted: the binding still serves
+    /// effects.
+    fn adopt_in_store(
+        &mut self,
+        store: &mut Store,
+        unit: EntityId,
+        group: EntityId,
+        object: u64,
+        row: &Row,
+    ) {
+        let a = AdoptedUnit {
+            unit,
+            group,
+            object,
+            type_name: row.type_name.clone(),
+            name: row.name.clone(),
+            group_name: row.group_name.clone(),
+            coalition: row.coalition,
+            country: row.country,
+            category: row.category,
+            life0: row.life0,
+        };
+        if store.adopt(&a).is_err() {
+            self.counters.adopt_refused += 1;
+        }
+    }
+
+    /// The adopted unit's `EntityId` of a DCS object, while it is adopted.
+    pub(super) fn adopted_unit(&self, object: u64) -> Option<EntityId> {
+        self.adopted.rows.get(&object).map(|b| b.unit)
+    }
+
+    /// The DCS group ID of an adopted group, and the DCS object ID of an
+    /// adopted unit, while they are adopted: what an attack order on them
+    /// names.
+    pub(super) fn adopted_target(&self, id: EntityId) -> Option<(bool, u64)> {
+        if let Some((o, _)) = self.adopted.rows.iter().find(|(_, b)| b.unit == id) {
+            return Some((false, *o));
+        }
+        self.adopted
+            .groups
+            .iter()
+            .find(|(dcs, g)| **g == id && **dcs != 0)
+            .filter(|_| self.adopted.rows.values().any(|b| b.group == id))
+            .map(|(dcs, _)| (true, *dcs))
     }
 
     /// The unit and group `EntityId`s of a DCS object: the managed binding,
@@ -150,6 +215,7 @@ impl Reconciler {
         self.adopted
             .rows
             .get(&object)
+            .or_else(|| self.adopted.ended.get(&object))
             .map(|b| (b.unit.0, b.group.0))
     }
 
@@ -199,27 +265,54 @@ impl Reconciler {
             }
             return;
         }
+        // The store holds the adoption as journalled, or, with the store
+        // off, nothing of it.
         if o.entity != 0
             && o.kind == object_kind::UNIT
             && crate::ids::parse(&o.name).is_none()
-            && store.unit(EntityId(o.entity)).is_none()
+            && (store.unit(EntityId(o.entity)).is_none() || store.is_adopted(EntityId(o.entity)))
             && scope_of(store).is_some()
         {
             store.reserve_id(EntityId(o.entity));
-            if o.group_entity != 0 {
+            let group = if o.group_entity != 0 {
                 store.reserve_id(EntityId(o.group_entity));
                 self.adopted
                     .groups
                     .insert(o.group, EntityId(o.group_entity));
-            }
+                EntityId(o.group_entity)
+            } else {
+                // The agent binds the unit and not its group: the group's
+                // `BIND` was never written (it failed), or the unit has no
+                // DCS group. Keep the group the store holds the unit in,
+                // else take the adopted group of the DCS group, else a new
+                // one.
+                let kept = store
+                    .unit(EntityId(o.entity))
+                    .map(|u| u.group)
+                    .filter(|g| g.0 != 0);
+                let known = self.adopted.groups.get(&o.group).copied();
+                let Some(group) = kept
+                    .or(known.filter(|_| o.group != 0))
+                    .or_else(|| store.adopt_id().ok())
+                else {
+                    return;
+                };
+                if o.group != 0 {
+                    self.adopted.groups.insert(o.group, group);
+                    // Write the group's `BIND` with the next plan.
+                    self.adopted.rebind.insert(o.object);
+                }
+                group
+            };
             self.adopted.rows.insert(
                 o.object,
                 Binding {
                     unit: EntityId(o.entity),
-                    group: EntityId(o.group_entity),
+                    group,
                     dcs_group: o.group,
                 },
             );
+            self.adopt_in_store(store, EntityId(o.entity), group, o.object, &Row::of(o));
         }
     }
 
@@ -246,16 +339,41 @@ impl Reconciler {
         if self.adopted.scope != scope_of(store) || self.adopted.scope.is_none() {
             return;
         }
+        // A unit the store holds as adopted whose `OBJECT` the enumeration
+        // did not read back left while no sidecar read the agent
+        // (spec/world.md, "Adopted entities", "Restart").
+        for (unit, _, object) in store.adopted_units() {
+            if !self.adopted.rows.contains_key(&object) {
+                store.end_adoption(unit, Ended::Left(LeftAs::Missing));
+            }
+        }
         let mut keep: Vec<EntityId> = self.adopted.groups.values().copied().collect();
         keep.extend(self.adopted.rows.values().map(|b| b.group));
         store.remove_unbound_group_markers(&keep);
     }
 
-    /// An `OBJECT_GONE` record: the row is no longer adopted.
-    pub(super) fn adopt_gone(&mut self, object: u64) {
-        self.adopted.rows.remove(&object);
+    /// An `OBJECT_GONE` record: the row is no longer adopted, and the
+    /// store ends its adoption by the record's reason. `entity` is the unit
+    /// the record's binding names, for a row this reconciler did not hold.
+    pub(super) fn adopt_gone(&mut self, store: &mut Store, object: u64, entity: u64, reason: u32) {
+        let row = self.adopted.rows.remove(&object);
         self.adopted.rebind.remove(&object);
         self.adopted.unbound_in.remove(&object);
+        if let Some(b) = row {
+            if self.adopted.ended.len() >= ENDED_KEPT {
+                self.adopted.ended.clear();
+            }
+            self.adopted.ended.insert(object, b);
+        }
+        let unit = row.map_or(EntityId(entity), |b| b.unit);
+        let how = match reason {
+            gone_reason::DEAD => Ended::Dead,
+            gone_reason::MISSING => Ended::Left(LeftAs::Missing),
+            _ => Ended::Left(LeftAs::Removed),
+        };
+        if unit.0 != 0 && store.is_adopted(unit) {
+            store.end_adoption(unit, how);
+        }
     }
 
     /// Write the `BIND`s of rows the agent lost. Returns false when a write

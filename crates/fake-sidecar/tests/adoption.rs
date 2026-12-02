@@ -1,6 +1,6 @@
 //! Unmanaged units that players occupy, through the API on the fake sim:
 //! adoption, the attribution of events (type names, late kills, launch
-//! players) and the player keys in the server store.
+//! players) and the ucids in the server store.
 
 use std::time::Duration;
 
@@ -16,7 +16,6 @@ use nanoprobe_proto::v1alpha1::world_service_client::WorldServiceClient;
 use nanoprobe_proto::v1alpha1::{
     self as pb, AcquireLeaseRequest, CreateCampaignRequest, Idempotency, Lease, Write,
 };
-use nanoprobe_sidecar::players::Keyring;
 use nanoprobe_sidecar::server::ServerStore;
 use nanoprobe_sim_fake::FakeSim;
 use nanoprobe_transport::codec::Lv;
@@ -231,8 +230,9 @@ async fn a_player_in_an_unmanaged_aircraft_enters_a_unit_with_an_id_and_is_subsc
                 && p.unit_id == Some(unit_entity)
     )));
 
-    // The store has no entity for it: every call that changes a spec or an
-    // order is refused with UNMANAGED_ENTITY, naming the entity.
+    // The store holds it with no spec: every call that changes a spec or an
+    // order, and a capture, is refused with UNMANAGED_ENTITY, naming the
+    // entity.
     let mut commands = CommandsServiceClient::new(ch.clone());
     let before = world_revision(&ch, c).await;
     unmanaged(
@@ -340,6 +340,15 @@ async fn a_player_in_an_unmanaged_aircraft_enters_a_unit_with_an_id_and_is_subsc
             .await,
         group_entity,
     );
+    unmanaged(
+        commands
+            .capture(pb::CaptureRequest {
+                write: write(&l, "capture", c),
+                entity_id: group_entity,
+            })
+            .await,
+        group_entity,
+    );
     // An entity the campaign never had is still not found.
     let e = commands
         .set_order(pb::SetOrderRequest {
@@ -355,8 +364,8 @@ async fn a_player_in_an_unmanaged_aircraft_enters_a_unit_with_an_id_and_is_subsc
     // The refused calls wrote nothing.
     assert_eq!(world_revision(&ch, c).await, before);
 
-    // An attack order cannot target an adopted group yet: the target is not
-    // found, and the error names it.
+    // An attack order may target the adopted group: it is compiled with the
+    // DCS group ID.
     let attacker = commands
         .put_group(pb::PutGroupRequest {
             write: write(&l, "attacker", c),
@@ -382,20 +391,19 @@ async fn a_player_in_an_unmanaged_aircraft_enters_a_unit_with_an_id_and_is_subsc
         .expect("a managed group")
         .into_inner()
         .group_id;
-    not_found(
-        commands
-            .set_order(pb::SetOrderRequest {
-                write: write(&l, "attack", c),
-                group_id: attacker,
-                order: Some(pb::Order {
-                    intent: Some(pb::order::Intent::Attack(pb::AttackOrder {
-                        target_id: group_entity,
-                    })),
-                }),
-            })
-            .await,
-        group_entity,
-    );
+    commands
+        .set_order(pb::SetOrderRequest {
+            write: write(&l, "attack", c),
+            group_id: attacker,
+            order: Some(pb::Order {
+                intent: Some(pb::order::Intent::Attack(pb::AttackOrder {
+                    target_id: group_entity,
+                })),
+            }),
+        })
+        .await
+        .expect("an adopted group is a target");
+    until(|| async { fake(&hub, |s| s.attack_of(c, attacker)).is_some() }).await;
     // DCS still holds the unit: the reconciler never destroys it.
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(fake(&hub, |s| s.binding_of(object)).is_some());
@@ -437,35 +445,37 @@ async fn a_player_in_an_unmanaged_aircraft_enters_a_unit_with_an_id_and_is_subsc
     assert!(stored(&hub));
 
     // The unit leaves DCS: its adoption ends, and so does its group's, which
-    // had only this unit. The group's ID is then not found.
+    // had only this unit. The store keeps the group, removed, so a call that
+    // changes it is still UNMANAGED_ENTITY, and an attack on it is refused.
     fake(&hub, |s| s.kill(object));
-    let mut n = 0;
-    until(|| {
-        n += 1;
-        let mut commands = commands.clone();
-        let key = format!("order-after-{n}");
-        let w = write(&l, &key, c);
-        async move {
-            let r = commands
-                .set_order(pb::SetOrderRequest {
-                    write: w,
-                    group_id: group_entity,
-                    order: Some(pb::Order {
-                        intent: Some(pb::order::Intent::Hold(pb::HoldOrder {})),
-                    }),
-                })
-                .await;
-            r.is_err_and(|e| e.code() == Code::NotFound)
-        }
+    until(|| async {
+        hub.lock().campaigns[&c]
+            .store
+            .group(nanoprobe_sidecar::ids::EntityId(group_entity))
+            .is_some_and(|g| g.removed)
     })
     .await;
-    not_found(
+    unmanaged(
         commands
             .set_order(pb::SetOrderRequest {
                 write: write(&l, "order-gone", c),
                 group_id: group_entity,
                 order: Some(pb::Order {
                     intent: Some(pb::order::Intent::Hold(pb::HoldOrder {})),
+                }),
+            })
+            .await,
+        group_entity,
+    );
+    not_found(
+        commands
+            .set_order(pb::SetOrderRequest {
+                write: write(&l, "attack-gone", c),
+                group_id: attacker,
+                order: Some(pb::Order {
+                    intent: Some(pb::order::Intent::Attack(pb::AttackOrder {
+                        target_id: group_entity,
+                    })),
                 }),
             })
             .await,
@@ -494,7 +504,8 @@ async fn a_player_in_an_unmanaged_aircraft_enters_a_unit_with_an_id_and_is_subsc
             .await,
         group_entity,
     );
-    // The first unit's ID does not come back.
+    // The first unit's ID does not come back: the group's new adoption
+    // dropped it.
     not_found(
         commands
             .remove_entity(pb::RemoveEntityRequest {
@@ -514,9 +525,7 @@ async fn events_carry_types_late_kills_dates_and_launch_players() {
     let c = campaign(&ch, &l).await;
     until(|| async { fake(&hub, |s| s.attached()) }).await;
     let shooter = pilot(&hub, &ch, 77).await;
-    let key = Keyring::generate().key_of("unused");
-    assert_eq!(key.len(), 32);
-    let key = players_now(&ch).await[0].key.clone();
+    let key = players_now(&ch).await[0].ucid.clone();
     let victim = fake(&hub, |s| s.birth_client_unit_in("m2", 88, "Su-27"));
     let victim2 = fake(&hub, |s| s.birth_client_unit_in("m3", 89, "Su-25"));
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -635,14 +644,14 @@ async fn campaign_keyed(ch: &Channel, l: &Lease, key: &str) -> u64 {
         .id
 }
 
-/// The key the API gives the one connected player, after it connects.
-async fn key_on_join(hub: &Hub, ch: &Channel, conn: u32) -> String {
+/// The ucid the API gives the one connected player, after it connects.
+async fn ucid_on_join(hub: &Hub, ch: &Channel, conn: u32) -> String {
     until(|| async { fake(hub, |s| s.attached()) }).await;
     fake(hub, |s| {
         s.connect_client(conn, UCID, "Ann", 2);
     });
     until(|| async { players_now(ch).await.len() == 1 }).await;
-    let key = players_now(ch).await[0].key.clone();
+    let key = players_now(ch).await[0].ucid.clone();
     fake(hub, |s| s.disconnect_client(conn));
     until(|| async { players_now(ch).await.is_empty() }).await;
     key
@@ -675,7 +684,7 @@ fn campaign_event_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn keys_are_stable_across_a_restart_with_persistence() {
+async fn the_ucid_is_stable_across_a_restart_with_persistence() {
     let scratch =
         Scratch(std::env::temp_dir().join(format!("nanoprobe-adoption-{}", std::process::id())));
     let dir = scratch.0.clone();
@@ -684,34 +693,51 @@ async fn keys_are_stable_across_a_restart_with_persistence() {
         store: Some(StoreFiles::new(dir.clone())),
         ..cfg()
     };
-    // The key the API gives in campaign a, in campaign b, and in b again
+    // The ucid the API gives in campaign a, in campaign b, and in b again
     // after a restart.
     let (hub, ch) = in_process(with_dir(), fake_config()).await.expect("server");
     let l = lease(&ch).await;
     campaign_keyed(&ch, &l, "a").await;
-    let in_a = key_on_join(&hub, &ch, 2).await;
+    let in_a = ucid_on_join(&hub, &ch, 2).await;
     campaign_keyed(&ch, &l, "b").await;
-    let in_b = key_on_join(&hub, &ch, 3).await;
-    until(|| async { hub.lock().roster.keyring().unsaved().is_empty() }).await;
+    let in_b = ucid_on_join(&hub, &ch, 3).await;
+    until(|| async { hub.lock().roster.unsaved().is_empty() }).await;
     // A clean stop releases the store dir for the next sidecar.
     hub.lock().close_all().expect("closes");
     hub.close();
     let (hub, ch) = in_process(with_dir(), fake_config())
         .await
         .expect("restart");
-    let after = key_on_join(&hub, &ch, 4).await;
+    let after = ucid_on_join(&hub, &ch, 4).await;
     hub.lock().close_all().expect("closes");
     hub.close();
-    assert!(!in_a.is_empty());
-    assert_eq!(in_a, in_b, "the same key in two campaigns");
-    assert_eq!(in_a, after, "the same key after a restart");
+    assert_eq!(in_a, UCID, "the API names the player by the ucid DCS gave");
+    assert_eq!(in_a, in_b, "the same ucid in two campaigns");
+    assert_eq!(in_a, after, "the same ucid after a restart");
     let server = ServerStore::open(&dir, 0).expect("server store");
     assert_eq!(
         server.players().expect("players"),
-        vec![(in_a.clone(), UCID.to_owned())],
-        "the server store is the one place a ucid is kept"
+        vec![UCID.to_owned()],
+        "the server store holds the ucids the server has seen"
     );
     assert!(!dir.join("players.json").exists());
+}
+
+/// With the store off nothing outlives the process, and a player still has
+/// the same name for it after a restart: the ucid DCS gives. (A keyed hash
+/// under a secret made at each start gave another key at every start.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_ucid_is_stable_across_a_restart_with_the_store_off() {
+    let mut seen = Vec::new();
+    for conn in [2, 3] {
+        let (hub, ch) = in_process(cfg(), fake_config()).await.expect("server");
+        let l = lease(&ch).await;
+        campaign_keyed(&ch, &l, "a").await;
+        seen.push(ucid_on_join(&hub, &ch, conn).await);
+        hub.lock().close_all().expect("closes");
+        hub.close();
+    }
+    assert_eq!(seen, vec![UCID.to_owned(); 2]);
 }
 
 /// One agent record that makes two events (a returning player under a new
@@ -734,7 +760,7 @@ async fn one_record_with_two_events_is_logged_with_two_sources() {
     .expect("server");
     let l = lease(&ch).await;
     campaign_keyed(&ch, &l, "a").await;
-    key_on_join(&hub, &ch, 2).await;
+    ucid_on_join(&hub, &ch, 2).await;
     fake(&hub, |s| {
         s.connect_client(3, UCID, "Bob", 2);
     });

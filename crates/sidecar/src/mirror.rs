@@ -700,6 +700,7 @@ mod tests {
         let v = Vitals {
             object: ids.to_vec(),
             life: vec![10.0; ids.len()],
+            flags: vec![0; ids.len()],
         };
         (kind::VITALS, v.encode())
     }

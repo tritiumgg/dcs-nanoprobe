@@ -108,7 +108,7 @@ fn scan(l: &EventLog, after: u64, f: &EventFilter, limit: usize) -> (Vec<Event>,
             return (out, last, false);
         }
         for e in chunk {
-            if !passes(&e, &f.dcs_ids, &f.player_key) {
+            if !passes(&e, &f.dcs_ids, &f.ucid) {
                 last = e.sequence;
                 continue;
             }

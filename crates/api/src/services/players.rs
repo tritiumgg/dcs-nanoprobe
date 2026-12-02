@@ -76,8 +76,8 @@ fn pin_scope(
         Who::Coalition(n) => Ok((scope::COALITION, u64::from(n))),
         Who::Group(id) if group_ok => {
             let store = &g.campaigns.get(&c).expect("resolved campaign").store;
-            // An adopted group, one of the mission's own, has no row in the
-            // store; the agent binds it.
+            // An adopted group the reconciler holds now; the store holds
+            // it too once the adoption is written.
             let adopted = g.active == Some(c)
                 && g.rec
                     .as_ref()
@@ -577,10 +577,10 @@ fn chat_start(g: &mut Inner, c: u64, r: &SendChatRequest) -> Result<(u64, u64), 
     if r.text.is_empty() || r.text.len() > 1024 {
         return Err(invalid("text", "1 to 1024 bytes"));
     }
-    let conn = if r.player_key.is_empty() {
+    let conn = if r.ucid.is_empty() {
         0
     } else {
-        connected(g, &r.player_key, "player_key")?
+        connected(g, &r.ucid, "ucid")?
     };
     g.with_rec(c, |rec, store, sim| rec.chat(store, sim, conn, &r.text))
         .flatten()
@@ -604,7 +604,7 @@ impl PlayersService for Players {
                 let seat = g
                     .roster
                     .occupancies()
-                    .filter(|o| o.key == p.key && o.to.is_none())
+                    .filter(|o| o.ucid == p.ucid && o.to.is_none())
                     .min_by_key(|o| o.seat);
                 // The loadout of the seat's unit, when the unit has an ID.
                 let loadout = seat
@@ -614,7 +614,7 @@ impl PlayersService for Players {
                     ammo: loadout
                         .map_or_else(Default::default, |l| l.ammo.clone().into_iter().collect()),
                     ammo_read: loadout.map(crate::convert::ammo_read),
-                    key: p.key.clone(),
+                    ucid: p.ucid.clone(),
                     name: p.name().to_owned(),
                     connected: p.connected,
                     coalition: coalition_of_dcs(p.side) as i32,
@@ -647,12 +647,12 @@ impl PlayersService for Players {
             .roster
             .occupancies()
             .filter(|o| o.campaign == campaign)
-            .filter(|o| r.player_key.is_empty() || o.key == r.player_key)
+            .filter(|o| r.ucid.is_empty() || o.ucid == r.ucid)
             .filter(|o| r.unit_id == 0 || o.unit == r.unit_id)
             .filter(|o| from.is_none_or(|f| o.to.is_none_or(|t| t >= f)))
             .filter(|o| to.is_none_or(|t| o.from <= t))
             .map(|o| pb::Occupancy {
-                player_key: o.key.clone(),
+                ucid: o.ucid.clone(),
                 unit_id: o.unit,
                 seat: o.seat,
                 from: Some(ts(o.from)),

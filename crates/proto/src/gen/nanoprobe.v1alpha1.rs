@@ -1139,7 +1139,7 @@ pub struct Unit {
     /// The DCS type name.
     #[prost(string, tag = "3")]
     pub r#type: ::prost::alloc::string::String,
-    /// The author's label.
+    /// The author's label; for an adopted unit, its DCS unit name.
     #[prost(string, tag = "4")]
     pub label: ::prost::alloc::string::String,
     #[prost(bool, tag = "5")]
@@ -1150,7 +1150,8 @@ pub struct Unit {
     /// its movement, with pitch and roll 0, or no attitude if it has not moved.
     #[prost(message, optional, tag = "7")]
     pub attitude: ::core::option::Option<Attitude>,
-    /// Meters per second, derived from position changes.
+    /// Meters per second, from the last two position samples (spec/world.md,
+    /// "Positions and theaters"). 0 until two are known.
     #[prost(double, tag = "8")]
     pub speed: f64,
     /// DCS's own life value. Its scale depends on the unit type; life_max is the
@@ -1170,9 +1171,11 @@ pub struct Unit {
     /// Absent when no read was made.
     #[prost(message, optional, tag = "16")]
     pub ammo_read: ::core::option::Option<AmmoRead>,
-    /// Player keys of the occupants, by seat.
+    /// Ucids of the occupants, by seat.
     #[prost(string, repeated, tag = "12")]
     pub occupants: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// The frame the last position was read in. Absent until a position is
+    /// read, and after a sidecar restart until the next one.
     #[prost(message, optional, tag = "13")]
     pub sampled: ::core::option::Option<Stamp>,
     #[prost(double, optional, tag = "14")]
@@ -1184,6 +1187,15 @@ pub struct Unit {
     /// enumeration's end clears at the load (spec/world.md, "Respawn gate").
     #[prost(enumeration = "UnitLeft", tag = "15")]
     pub left: i32,
+    /// Whether the unit was in the air or on the ground (spec/world.md, "Flight
+    /// state"). FLIGHT_STATE_UNSPECIFIED until the sidecar knows it, and after
+    /// a new agent boot or mission generation until the next read.
+    #[prost(enumeration = "FlightState", tag = "17")]
+    pub flight_state: i32,
+    /// When flight_state was known: the read's frame, or the TAKEOFF or LAND
+    /// event's model time. Absent while flight_state is unspecified.
+    #[prost(message, optional, tag = "18")]
+    pub flight_state_at: ::core::option::Option<Stamp>,
 }
 /// The read of a player-occupied unit's ammunition.
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
@@ -1194,12 +1206,18 @@ pub struct AmmoRead {
     #[prost(message, optional, tag = "2")]
     pub read: ::core::option::Option<Stamp>,
 }
+/// A managed group, or an adopted one: the DCS group of a unit a player
+/// occupies (spec/world.md, "Adopted entities"). An adopted group has
+/// managed false, its DCS group name as label, the units adopted in it now,
+/// and no spec, order or components.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Group {
     #[prost(uint64, tag = "1")]
     pub id: u64,
+    /// The author's label; for an adopted group, its DCS group name.
     #[prost(string, tag = "2")]
     pub label: ::prost::alloc::string::String,
+    /// False for an adopted group.
     #[prost(bool, tag = "3")]
     pub managed: bool,
     #[prost(enumeration = "EntityState", tag = "4")]
@@ -1631,7 +1649,7 @@ pub struct WorldFilter {
     pub center: ::core::option::Option<Position>,
     #[prost(double, tag = "5")]
     pub radius: f64,
-    /// Leave unmanaged entities out.
+    /// Leave adopted groups out (spec/world.md, "Adopted entities").
     #[prost(bool, tag = "6")]
     pub managed_only: bool,
     /// Only marks and drawings in these markup groups; "" names items with no
@@ -1748,7 +1766,8 @@ pub struct QueryAreaResponse {
     #[prost(uint64, tag = "3")]
     pub campaign_id: u64,
 }
-/// The lifecycle of a managed group or static (spec/world.md).
+/// The lifecycle of a managed group or static (spec/world.md). An adopted
+/// group is LIVE while it is adopted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum EntityState {
@@ -1825,6 +1844,39 @@ impl RateClass {
             "RATE_CLASS_NORMAL" => Some(Self::Normal),
             "RATE_CLASS_FAST" => Some(Self::Fast),
             "RATE_CLASS_SLOW" => Some(Self::Slow),
+            _ => None,
+        }
+    }
+}
+/// Whether a unit is in the air (spec/world.md, "Flight state").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum FlightState {
+    /// Not known yet.
+    Unspecified = 0,
+    /// On the ground or on water: DCS's inAir read false, or a LAND event.
+    Ground = 1,
+    /// In the air: DCS's inAir read true, or a TAKEOFF event.
+    Air = 2,
+}
+impl FlightState {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "FLIGHT_STATE_UNSPECIFIED",
+            Self::Ground => "FLIGHT_STATE_GROUND",
+            Self::Air => "FLIGHT_STATE_AIR",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "FLIGHT_STATE_UNSPECIFIED" => Some(Self::Unspecified),
+            "FLIGHT_STATE_GROUND" => Some(Self::Ground),
+            "FLIGHT_STATE_AIR" => Some(Self::Air),
             _ => None,
         }
     }
@@ -1952,6 +2004,11 @@ pub enum RemovalCause {
     Expired = 2,
     /// The sidecar: the oldest item of a markup group over its cap.
     Evicted = 3,
+    /// The sidecar: an adopted group's last unit left DCS, or the agent boot,
+    /// mission generation or campaign it was adopted in ended. The same group
+    /// ID may be adopted again in the same mission (spec/world.md, "Adopted
+    /// entities").
+    AdoptionEnded = 4,
 }
 impl RemovalCause {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -1964,6 +2021,7 @@ impl RemovalCause {
             Self::Controller => "REMOVAL_CAUSE_CONTROLLER",
             Self::Expired => "REMOVAL_CAUSE_EXPIRED",
             Self::Evicted => "REMOVAL_CAUSE_EVICTED",
+            Self::AdoptionEnded => "REMOVAL_CAUSE_ADOPTION_ENDED",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -1973,6 +2031,7 @@ impl RemovalCause {
             "REMOVAL_CAUSE_CONTROLLER" => Some(Self::Controller),
             "REMOVAL_CAUSE_EXPIRED" => Some(Self::Expired),
             "REMOVAL_CAUSE_EVICTED" => Some(Self::Evicted),
+            "REMOVAL_CAUSE_ADOPTION_ENDED" => Some(Self::AdoptionEnded),
             _ => None,
         }
     }
@@ -2502,7 +2561,7 @@ pub struct WorldEvent {
     pub initiator_id: ::core::option::Option<u64>,
     #[prost(uint64, optional, tag = "4")]
     pub target_id: ::core::option::Option<u64>,
-    /// Player keys in the initiator and in the target when it happened.
+    /// Ucids of the players in the initiator and in the target when it happened.
     #[prost(string, repeated, tag = "5")]
     pub initiator_players: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(string, repeated, tag = "6")]
@@ -2552,6 +2611,36 @@ pub struct WorldEvent {
     /// player's.
     #[prost(bool, tag = "19")]
     pub platform_mark: bool,
+    /// The last state the sidecar knew of the initiator and of the target, for
+    /// PLAYER_LEAVE_UNIT (21), LAND (4), TAKEOFF (3), CRASH (5), DEAD (8) and
+    /// UNIT_LOST (30), when the object is a unit the store holds, managed or
+    /// adopted. Absent otherwise. Read with the leave event, it tells how a
+    /// player's flight ended: DCS removes the aircraft when the player leaves
+    /// (spec/world.md, "Events and the store").
+    #[prost(message, optional, tag = "20")]
+    pub initiator_state: ::core::option::Option<UnitSnapshot>,
+    #[prost(message, optional, tag = "21")]
+    pub target_state: ::core::option::Option<UnitSnapshot>,
+}
+/// A unit's last known state, from the sidecar's store with no DCS call. Each
+/// part carries the stamp it was read under, which may be up to one sidecar
+/// step after the event it is attached to.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct UnitSnapshot {
+    /// The last sampled position. Absent when none was read.
+    #[prost(message, optional, tag = "1")]
+    pub position: ::core::option::Option<Position>,
+    /// The frame the position was read in.
+    #[prost(message, optional, tag = "2")]
+    pub sampled: ::core::option::Option<Stamp>,
+    /// Meters per second, as Unit.speed.
+    #[prost(double, tag = "3")]
+    pub speed: f64,
+    #[prost(enumeration = "FlightState", tag = "4")]
+    pub flight_state: i32,
+    /// When flight_state was known. Absent while it is unspecified.
+    #[prost(message, optional, tag = "5")]
+    pub flight_state_at: ::core::option::Option<Stamp>,
 }
 /// Progress of a group along its route order (spec/world.md, "Route
 /// progress"). The sidecar writes it from position samples, so it is as
@@ -2582,8 +2671,9 @@ pub struct RouteEvent {
 pub struct PlayerEvent {
     #[prost(enumeration = "PlayerEventKind", tag = "1")]
     pub kind: i32,
+    /// The player's ucid.
     #[prost(string, tag = "2")]
-    pub player_key: ::prost::alloc::string::String,
+    pub ucid: ::prost::alloc::string::String,
     #[prost(string, tag = "3")]
     pub name: ::prost::alloc::string::String,
     #[prost(uint64, optional, tag = "4")]
@@ -2603,8 +2693,9 @@ pub struct AuthorEvent {
     /// Any value: emit accepts nil, a boolean, a number, a string or a table.
     #[prost(message, optional, tag = "2")]
     pub payload: ::core::option::Option<::prost_types::Value>,
+    /// Ucids of the players the event is about.
     #[prost(string, repeated, tag = "3")]
-    pub player_keys: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    pub ucids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     /// The units the event is about.
     #[prost(uint64, repeated, tag = "4")]
     pub entity_ids: ::prost::alloc::vec::Vec<u64>,
@@ -2616,7 +2707,7 @@ pub struct MenuEvent {
     pub item_id: u64,
     /// With SELECTOR the player; with AUDIENCE the candidates.
     #[prost(string, repeated, tag = "2")]
-    pub player_keys: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    pub ucids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(enumeration = "MenuAttribution", tag = "3")]
     pub attribution: i32,
 }
@@ -2634,9 +2725,9 @@ pub struct LoadoutEvent {
     /// The unit's type name.
     #[prost(string, tag = "3")]
     pub r#type: ::prost::alloc::string::String,
-    /// The players in the unit, by seat.
+    /// The ucids of the players in the unit, by seat.
     #[prost(string, repeated, tag = "4")]
-    pub player_keys: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    pub ucids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     /// Counts by weapon type name; rows of one type are added up.
     #[prost(btree_map = "string, uint32", tag = "5")]
     pub ammo: ::prost::alloc::collections::BTreeMap<::prost::alloc::string::String, u32>,
@@ -2649,9 +2740,9 @@ pub struct LoadoutEvent {
 pub struct ModerationEvent {
     #[prost(enumeration = "ModerationAction", tag = "1")]
     pub action: i32,
-    /// The player acted on. Never a ucid.
+    /// The ucid of the player acted on.
     #[prost(string, tag = "2")]
-    pub player_key: ::prost::alloc::string::String,
+    pub ucid: ::prost::alloc::string::String,
     #[prost(string, tag = "3")]
     pub reason: ::prost::alloc::string::String,
     /// The role of the token that made the call.
@@ -2691,9 +2782,9 @@ pub struct EventFilter {
     /// Only these DCS event IDs; empty for all.
     #[prost(uint32, repeated, tag = "2")]
     pub dcs_ids: ::prost::alloc::vec::Vec<u32>,
-    /// Only events that name this player.
+    /// Only events that name the player with this ucid.
     #[prost(string, tag = "3")]
-    pub player_key: ::prost::alloc::string::String,
+    pub ucid: ::prost::alloc::string::String,
     /// Read the server log: events recorded while no campaign was active.
     /// campaign_id must be 0.
     #[prost(bool, tag = "4")]
@@ -2842,9 +2933,9 @@ impl PlayerEventKind {
 #[repr(i32)]
 pub enum MenuAttribution {
     Unspecified = 0,
-    /// DCS named the player who selected the item: player_keys holds that one.
+    /// DCS named the player who selected the item: ucids holds that one.
     Selector = 1,
-    /// DCS did not say. player_keys holds the players who could have selected
+    /// DCS did not say. ucids holds the players who could have selected
     /// it by occupancy and connection when the record arrived; the platform
     /// never picks one. To know exactly who chose an item, give it to a group
     /// with one player seat.
@@ -6407,8 +6498,9 @@ pub struct RouteOrder {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct AttackOrder {
     /// The group, unit or static to attack. A unit's group, or a static, that
-    /// gets new DCS object IDs gets the attack compiled again. A unit or group
-    /// a player occupies is not a target yet: it fails with ENTITY_NOT_FOUND.
+    /// gets new DCS object IDs gets the attack compiled again. An adopted unit
+    /// or group, a player's aircraft, is a target while its adoption lasts; the
+    /// order waits while it has ended (spec/world.md, "Adopted entities").
     #[prost(uint64, tag = "1")]
     pub target_id: u64,
 }
@@ -6787,7 +6879,8 @@ pub struct AdjustWarehouseStockResponse {
 pub struct CaptureRequest {
     #[prost(message, optional, tag = "1")]
     pub write: ::core::option::Option<Write>,
-    /// A live group or static.
+    /// A live managed group or static. An adopted one is UNMANAGED_ENTITY: the
+    /// World service serves its sampled state.
     #[prost(uint64, tag = "2")]
     pub entity_id: u64,
 }
@@ -8980,8 +9073,9 @@ pub struct PublishEventRequest {
     pub name: ::prost::alloc::string::String,
     #[prost(message, optional, tag = "3")]
     pub payload: ::core::option::Option<::prost_types::Value>,
+    /// Ucids of the players the event is about.
     #[prost(string, repeated, tag = "4")]
-    pub player_keys: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    pub ucids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(uint64, repeated, tag = "5")]
     pub entity_ids: ::prost::alloc::vec::Vec<u64>,
 }
@@ -10115,8 +10209,9 @@ pub mod extension_service_server {
 pub struct KickRequest {
     #[prost(message, optional, tag = "1")]
     pub write: ::core::option::Option<Write>,
+    /// The ucid of a connected player.
     #[prost(string, tag = "2")]
-    pub player_key: ::prost::alloc::string::String,
+    pub ucid: ::prost::alloc::string::String,
     /// Shown to the player.
     #[prost(string, tag = "3")]
     pub reason: ::prost::alloc::string::String,
@@ -10130,6 +10225,11 @@ pub struct KickResponse {
 pub struct BanRequest {
     #[prost(message, optional, tag = "1")]
     pub write: ::core::option::Option<Write>,
+    /// The ucid to ban. The API bans a connected player only; a ban of a player
+    /// with no connection is refused with UNIMPLEMENTED and reason UNVERIFIED
+    /// until E34 verifies it.
+    #[prost(string, tag = "2")]
+    pub ucid: ::prost::alloc::string::String,
     /// How long, above 0. 0 (the DCS default) is refused with UNIMPLEMENTED and
     /// reason UNVERIFIED until E34 verifies it.
     #[prost(double, tag = "4")]
@@ -10137,24 +10237,6 @@ pub struct BanRequest {
     /// Shown to the player.
     #[prost(string, tag = "5")]
     pub reason: ::prost::alloc::string::String,
-    /// One of a player key or a ucid. The API bans a connected player only; a
-    /// ban of a player with no connection is refused with UNIMPLEMENTED and
-    /// reason UNVERIFIED until E34 verifies it.
-    #[prost(oneof = "ban_request::Target", tags = "2, 3")]
-    pub target: ::core::option::Option<ban_request::Target>,
-}
-/// Nested message and enum types in `BanRequest`.
-pub mod ban_request {
-    /// One of a player key or a ucid. The API bans a connected player only; a
-    /// ban of a player with no connection is refused with UNIMPLEMENTED and
-    /// reason UNVERIFIED until E34 verifies it.
-    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
-    pub enum Target {
-        #[prost(string, tag = "2")]
-        PlayerKey(::prost::alloc::string::String),
-        #[prost(string, tag = "3")]
-        Ucid(::prost::alloc::string::String),
-    }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct BanResponse {
@@ -10165,18 +10247,9 @@ pub struct BanResponse {
 pub struct UnbanRequest {
     #[prost(message, optional, tag = "1")]
     pub write: ::core::option::Option<Write>,
-    #[prost(oneof = "unban_request::Target", tags = "2, 3")]
-    pub target: ::core::option::Option<unban_request::Target>,
-}
-/// Nested message and enum types in `UnbanRequest`.
-pub mod unban_request {
-    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
-    pub enum Target {
-        #[prost(string, tag = "2")]
-        PlayerKey(::prost::alloc::string::String),
-        #[prost(string, tag = "3")]
-        Ucid(::prost::alloc::string::String),
-    }
+    /// The ucid to unban.
+    #[prost(string, tag = "2")]
+    pub ucid: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct UnbanResponse {
@@ -10190,9 +10263,9 @@ pub struct ListBansRequest {
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Ban {
-    /// The key of the banned ucid, derived like any player key.
+    /// The banned ucid.
     #[prost(string, tag = "1")]
-    pub player_key: ::prost::alloc::string::String,
+    pub ucid: ::prost::alloc::string::String,
     #[prost(string, tag = "2")]
     pub name: ::prost::alloc::string::String,
     /// When the ban ends. Absent when DCS gives none.
@@ -10212,8 +10285,9 @@ pub struct ListBansResponse {
 pub struct MovePlayerRequest {
     #[prost(message, optional, tag = "1")]
     pub write: ::core::option::Option<Write>,
+    /// The ucid of a connected player.
     #[prost(string, tag = "2")]
-    pub player_key: ::prost::alloc::string::String,
+    pub ucid: ::prost::alloc::string::String,
     /// Where the player goes. COALITION_UNSPECIFIED keeps the player's side
     /// with no slot, and takes the slot's coalition with a slot; the agent reads the
     /// player's side when the move runs. COALITION_NEUTRAL is spectators, and a
@@ -10242,11 +10316,10 @@ pub mod moderation_service_client {
     )]
     use tonic::codegen::*;
     use tonic::codegen::http::Uri;
-    /// Players are named by player key. The API never carries a ucid: a ucid
-    /// goes in only where an admin bans or unbans one. Each
-    /// applied call is a ModerationEvent in the event stream, with the role of
-    /// the token that made it. Every call needs a campaign to be active, since it
-    /// reaches DCS through the active campaign's command stream.
+    /// Players are named by the ucid DCS gives them. Each applied call is a
+    /// ModerationEvent in the event stream, with the role of the token that made
+    /// it. Every call needs a campaign to be active, since it reaches DCS through
+    /// the active campaign's command stream.
     #[derive(Debug, Clone)]
     pub struct ModerationServiceClient<T> {
         inner: tonic::client::Grpc<T>,
@@ -10349,7 +10422,7 @@ pub mod moderation_service_client {
                 .insert(GrpcMethod::new("nanoprobe.v1alpha1.ModerationService", "Kick"));
             self.inner.unary(req, path, codec).await
         }
-        /// Ban a connected player, by key or ucid, for a time above 0 seconds.
+        /// Ban a connected player, by ucid, for a time above 0 seconds.
         pub async fn ban(
             &mut self,
             request: impl tonic::IntoRequest<super::BanRequest>,
@@ -10472,7 +10545,7 @@ pub mod moderation_service_server {
             &self,
             request: tonic::Request<super::KickRequest>,
         ) -> std::result::Result<tonic::Response<super::KickResponse>, tonic::Status>;
-        /// Ban a connected player, by key or ucid, for a time above 0 seconds.
+        /// Ban a connected player, by ucid, for a time above 0 seconds.
         async fn ban(
             &self,
             request: tonic::Request<super::BanRequest>,
@@ -10502,11 +10575,10 @@ pub mod moderation_service_server {
             tonic::Status,
         >;
     }
-    /// Players are named by player key. The API never carries a ucid: a ucid
-    /// goes in only where an admin bans or unbans one. Each
-    /// applied call is a ModerationEvent in the event stream, with the role of
-    /// the token that made it. Every call needs a campaign to be active, since it
-    /// reaches DCS through the active campaign's command stream.
+    /// Players are named by the ucid DCS gives them. Each applied call is a
+    /// ModerationEvent in the event stream, with the role of the token that made
+    /// it. Every call needs a campaign to be active, since it reaches DCS through
+    /// the active campaign's command stream.
     #[derive(Debug)]
     pub struct ModerationServiceServer<T> {
         inner: Arc<T>,
@@ -10847,9 +10919,10 @@ pub mod moderation_service_server {
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Player {
-    /// Constant across sessions, names and campaigns.
+    /// The ucid DCS gives the player. Constant across sessions, names, campaigns
+    /// and servers.
     #[prost(string, tag = "1")]
-    pub key: ::prost::alloc::string::String,
+    pub ucid: ::prost::alloc::string::String,
     #[prost(string, tag = "2")]
     pub name: ::prost::alloc::string::String,
     #[prost(bool, tag = "3")]
@@ -10875,8 +10948,9 @@ pub struct Player {
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Occupancy {
+    /// The ucid of the player.
     #[prost(string, tag = "1")]
-    pub player_key: ::prost::alloc::string::String,
+    pub ucid: ::prost::alloc::string::String,
     #[prost(uint64, tag = "2")]
     pub unit_id: u64,
     #[prost(uint32, tag = "3")]
@@ -10903,9 +10977,9 @@ pub struct ListOccupancyRequest {
     /// The campaign to read, 0 for the active one.
     #[prost(uint64, tag = "1")]
     pub campaign_id: u64,
-    /// Empty for every player.
+    /// The ucid of one player. Empty for every player.
     #[prost(string, tag = "2")]
-    pub player_key: ::prost::alloc::string::String,
+    pub ucid: ::prost::alloc::string::String,
     /// 0 for every unit.
     #[prost(uint64, tag = "3")]
     pub unit_id: u64,
@@ -10957,9 +11031,9 @@ pub struct PlaySoundResponse {
 pub struct SendChatRequest {
     #[prost(message, optional, tag = "1")]
     pub write: ::core::option::Option<Write>,
-    /// Empty for everyone.
+    /// The ucid of the player to tell. Empty for everyone.
     #[prost(string, tag = "2")]
-    pub player_key: ::prost::alloc::string::String,
+    pub ucid: ::prost::alloc::string::String,
     #[prost(string, tag = "3")]
     pub text: ::prost::alloc::string::String,
 }
@@ -11080,11 +11154,12 @@ pub struct PutMenuItemResponse {
 pub struct ErasePlayerRequest {
     #[prost(message, optional, tag = "1")]
     pub write: ::core::option::Option<Write>,
+    /// The ucid whose records are erased or moved.
     #[prost(string, tag = "2")]
-    pub player_key: ::prost::alloc::string::String,
-    /// Move the records to this key instead of erasing them. Empty erases.
+    pub ucid: ::prost::alloc::string::String,
+    /// Move the records to this ucid instead of erasing them. Empty erases.
     #[prost(string, tag = "3")]
-    pub new_key: ::prost::alloc::string::String,
+    pub new_ucid: ::prost::alloc::string::String,
     /// Must be true.
     #[prost(bool, tag = "4")]
     pub confirm: bool,
@@ -11665,7 +11740,7 @@ pub mod players_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /// Erase one player's records, or move them to a new key. Not built yet:
+        /// Erase one player's records, or move them to a new ucid. Not built yet:
         /// fails with UNIMPLEMENTED.
         pub async fn erase_player(
             &mut self,
@@ -11804,7 +11879,7 @@ pub mod players_service_server {
             tonic::Response<super::RemovePlayerMarkResponse>,
             tonic::Status,
         >;
-        /// Erase one player's records, or move them to a new key. Not built yet:
+        /// Erase one player's records, or move them to a new ucid. Not built yet:
         /// fails with UNIMPLEMENTED.
         async fn erase_player(
             &self,

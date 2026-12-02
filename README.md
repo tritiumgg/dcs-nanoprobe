@@ -163,8 +163,8 @@ keeps working as long as the DCS functions it calls are still there. After an up
   players, and dates the kill from when it happened.
 - **Weapon hits credited to the shooter.** A hit or kill names the players who
   launched the weapon, even when the shooter has gone.
-- **Player keys.** Every event names the players involved by a stable, private key.
-  It stays the same across sessions, name changes and campaigns.
+- **Player ucids.** Every event names the players involved by the ucid DCS gives each
+  client. It stays the same across sessions, name changes, campaigns and servers.
 - **Route progress.** An event says when a group reaches each waypoint and the end of
   its route. nanoprobe works this out from positions.
 - **Loadouts.** An event gives a player's ammunition when they take a slot and at each
@@ -187,8 +187,9 @@ keeps working as long as the DCS functions it calls are still there. After an up
 - Set who owns an airbase and what its warehouse holds.
 - Damage units and clear away wrecks. Explosions, smoke, flares and illumination are
   in the API and not built yet.
-- See every unit's position and life (its health), and follow every event as it
-  happens.
+- See every unit's position and life (its health), the aircraft players fly included, and
+  follow every event as it happens. A player's leave event carries the aircraft's last
+  position, speed and in-air state, so a controller can tell how a flight ended.
 - Set the next mission's date, time, weather, briefing text and briefing images, and pack
   images, sounds and kneeboard pages into it.
 - Reach players with messages, sounds, radio broadcasts, chat, F10 map marks and

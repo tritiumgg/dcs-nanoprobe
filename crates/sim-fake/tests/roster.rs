@@ -1,9 +1,9 @@
 //! Players and moderation of step S16 through the reconciler and the fake
-//! sim: keys, the roster and its occupancy join, menu candidates, and
+//! sim: ucids, the roster and its occupancy join, menu candidates, and
 //! the `MODERATE`, `PLAYERS` and `BANS` commands.
 
 use nanoprobe_sidecar::ids::EntityId;
-use nanoprobe_sidecar::players::{Ctx, Keyring, Note, Roster};
+use nanoprobe_sidecar::players::{Ctx, Note, Roster};
 use nanoprobe_sidecar::replay::Batch;
 use nanoprobe_sidecar::sim::wire::{Body, lv, moderation, opcode};
 use nanoprobe_sidecar::store::{LostPolicy, MarkerSpec, Outcome, scope};
@@ -11,8 +11,6 @@ use nanoprobe_sim_fake::harness::World;
 use nanoprobe_transport::codec::Lv;
 use nanoprobe_transport::layout::result as rc;
 use nanoprobe_transport::records::Menu;
-
-const SECRET: [u8; 32] = [9; 32];
 
 /// A world and a roster that reads every record the world's reconciler read.
 struct Probe {
@@ -28,7 +26,7 @@ impl Probe {
         w.settle().expect("settles");
         let mut p = Probe {
             w,
-            roster: Roster::new(Keyring::from_secret(SECRET)),
+            roster: Roster::new(),
             cursor: 0,
             notes: Vec::new(),
         };
@@ -65,8 +63,9 @@ impl Probe {
         std::mem::take(&mut self.notes)
     }
 
+    /// The name the API gives a player: the ucid itself.
     fn key(&self, ucid: &str) -> String {
-        self.roster.keyring().key_of(ucid)
+        ucid.to_owned()
     }
 
     /// Send a `MODERATE` for a player the roster knows, as the API does, and
@@ -94,27 +93,16 @@ fn moderate(action: u32, player: u32, ucid: &str, slot: &str, side: u32) -> Body
     }
 }
 
+/// A player is named by the ucid DCS gives, in a roster that starts again too.
 #[test]
-fn keys_are_stable_across_restarts_and_differ_by_secret() {
-    let a = Keyring::from_secret(SECRET);
-    let b = Keyring::from_secret(SECRET);
-    let c = Keyring::from_secret([1; 32]);
-    assert_eq!(a.key_of("ucid-1"), b.key_of("ucid-1"));
-    assert_ne!(a.key_of("ucid-1"), c.key_of("ucid-1"));
-    assert_ne!(a.key_of("ucid-1"), a.key_of("ucid-2"));
-    let k = a.key_of("ucid-1");
-    assert_eq!(k.len(), 32);
-    assert!(
-        k.bytes()
-            .all(|x| x.is_ascii_digit() || (b'a'..=b'f').contains(&x))
-    );
-
-    // A roster that restarts with the same secret names the player the same.
-    let mut p = Probe::new(0);
-    p.w.sim.connect_client(2, "ucid-1", "Ann", 2);
-    p.ticks(3);
-    assert_eq!(p.roster.key_on(2), Some(k.as_str()));
-    assert!(p.roster.player(&k).unwrap().connected);
+fn a_player_is_named_by_the_ucid_across_restarts() {
+    for _ in 0..2 {
+        let mut p = Probe::new(0);
+        p.w.sim.connect_client(2, "ucid-1", "Ann", 2);
+        p.ticks(3);
+        assert_eq!(p.roster.ucid_on(2), Some("ucid-1"));
+        assert!(p.roster.player("ucid-1").unwrap().connected);
+    }
 }
 
 #[test]
@@ -131,7 +119,7 @@ fn connect_chat_rename_and_disconnect_become_notes() {
     p.ticks(3);
     let notes = p.take();
     assert!(
-        matches!(&notes[0], Note::Connect { key, name, side: 2 } if *key == k && name == "Ann")
+        matches!(&notes[0], Note::Connect { ucid, name, side: 2 } if *ucid == k && name == "Ann")
     );
     assert!(matches!(&notes[1], Note::Chat { text, name, .. } if text == "hello" && name == "Ann"));
     assert!(
@@ -413,8 +401,8 @@ fn a_players_query_after_a_restart_rebuilds_who_is_connected_and_where() {
     p.w.sim.connect_client(3, "ucid-2", "Bo", 1);
     p.w.sim.client_slot(3, 1, "41");
     p.ticks(4);
-    // A new roster with the same secret knows no one, until PLAYERS answers.
-    let mut fresh = Roster::new(Keyring::from_secret(SECRET));
+    // A new roster knows no one, until PLAYERS answers.
+    let mut fresh = Roster::new();
     let cmd = p.w.rec.query_players(&mut p.w.store, &mut p.w.sim).unwrap();
     p.ticks(4);
     assert_eq!(

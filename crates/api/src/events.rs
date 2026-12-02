@@ -9,7 +9,7 @@
 //! the events of a step before it publishes them. A log keeps its newest
 //! events in memory and reads older ones from the file.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, SystemTime};
 
 use nanoprobe_proto::v1alpha1::{
@@ -406,7 +406,10 @@ pub struct Link {
     /// Campaign of the last `FRAME`, 0 for none.
     pub frame_campaign: u64,
     /// Wall-clock minus the agent's real time, from the last live `FRAME`.
-    pub offset: Option<f64>,
+    /// The agent boot it was measured in: a record of another agent boot,
+    /// such as one a new DCS process replays before its first live FRAME,
+    /// is not dated by it.
+    pub offset: Option<(u64, f64)>,
     /// When the last record was read.
     pub last_record: Option<SystemTime>,
     /// The latest `EXTENSION` record of each extension, by name, from the
@@ -423,14 +426,23 @@ pub struct Lookup<'a> {
     /// Whether the platform issued a DCS mark ID in an agent boot:
     /// `(boot, mark_id)`.
     pub issued: &'a dyn Fn(u64, u64) -> bool,
+    /// The last known state of a unit the store holds, by `EntityId`
+    /// (spec/world.md, "Events and the store", "Last known state").
+    pub state: &'a dyn Fn(u64) -> Option<pb::UnitSnapshot>,
 }
+
+/// The world events that carry the last known state of their initiator
+/// and target: PLAYER_LEAVE_UNIT, LAND, TAKEOFF, CRASH, DEAD and UNIT_LOST
+/// (spec/world.md, "Events and the store"; IDs LIVE,
+/// lua/mock/api/server.txt).
+const STATE_EVENTS: [u32; 6] = [21, 4, 3, 5, 8, 30];
 
 /// The API's player event for what the roster saw.
 pub fn player_body(n: Note) -> event::Body {
-    let (kind, key, name, side, unit, seat, text, from) = match n {
-        Note::Connect { key, name, side } => (
+    let (kind, ucid, name, side, unit, seat, text, from) = match n {
+        Note::Connect { ucid, name, side } => (
             PlayerEventKind::Connect,
-            key,
+            ucid,
             name,
             side,
             None,
@@ -438,9 +450,9 @@ pub fn player_body(n: Note) -> event::Body {
             None,
             None,
         ),
-        Note::Disconnect { key, name, side } => (
+        Note::Disconnect { ucid, name, side } => (
             PlayerEventKind::Disconnect,
-            key,
+            ucid,
             name,
             side,
             None,
@@ -449,14 +461,14 @@ pub fn player_body(n: Note) -> event::Body {
             None,
         ),
         Note::Enter {
-            key,
+            ucid,
             name,
             side,
             unit,
             seat,
         } => (
             PlayerEventKind::EnterUnit,
-            key,
+            ucid,
             name,
             side,
             Some(unit).filter(|u| *u != 0),
@@ -465,7 +477,7 @@ pub fn player_body(n: Note) -> event::Body {
             None,
         ),
         Note::Leave {
-            key,
+            ucid,
             name,
             side,
             unit,
@@ -473,7 +485,7 @@ pub fn player_body(n: Note) -> event::Body {
             ..
         } => (
             PlayerEventKind::LeaveUnit,
-            key,
+            ucid,
             name,
             side,
             Some(unit).filter(|u| *u != 0),
@@ -482,13 +494,13 @@ pub fn player_body(n: Note) -> event::Body {
             None,
         ),
         Note::Chat {
-            key,
+            ucid,
             name,
             side,
             text,
         } => (
             PlayerEventKind::Chat,
-            key,
+            ucid,
             name,
             side,
             None,
@@ -497,13 +509,13 @@ pub fn player_body(n: Note) -> event::Body {
             None,
         ),
         Note::Rename {
-            key,
+            ucid,
             name,
             side,
             from,
         } => (
             PlayerEventKind::Rename,
-            key,
+            ucid,
             name,
             side,
             None,
@@ -515,7 +527,7 @@ pub fn player_body(n: Note) -> event::Body {
     // A rename carries the name before it in `text`.
     event::Body::Player(PlayerEvent {
         kind: kind as i32,
-        player_key: key,
+        ucid,
         name,
         unit_id: unit,
         seat,
@@ -576,7 +588,7 @@ impl Link {
     /// replayed frame keeps the time it was made; before the first live
     /// frame it is now.
     pub fn stamp(&self) -> pb::Stamp {
-        let at = match self.offset {
+        let at = match self.offset_now() {
             Some(o) => o + self.real_time,
             None => now_s(),
         };
@@ -587,6 +599,14 @@ impl Link {
             self.model_time,
             wall(at),
         )
+    }
+
+    /// The offset that dates a record read now: the one measured in the
+    /// record's own agent boot.
+    fn offset_now(&self) -> Option<f64> {
+        self.offset
+            .filter(|(boot, _)| *boot == self.record_boot)
+            .map(|(_, o)| o)
     }
 
     /// The agent boot of what is read now: that of the last record while
@@ -604,6 +624,7 @@ impl Link {
                 unit: &|_| None,
                 roster: None,
                 issued: &|_, _| false,
+                state: &|_| None,
             },
         )
     }
@@ -621,6 +642,7 @@ impl Link {
                 unit: entity,
                 roster: None,
                 issued: &|_, _| false,
+                state: &|_| None,
             },
         )
     }
@@ -642,7 +664,7 @@ impl Link {
                 self.frame_campaign = f.campaign;
                 self.real_time = f.real_time;
                 if f.replay == 0 && f.real_time.is_finite() {
-                    self.offset = Some(now_s() - f.real_time);
+                    self.offset = Some((r.agent_boot, now_s() - f.real_time));
                 }
                 None
             }
@@ -689,7 +711,7 @@ impl Link {
                         gen_,
                         0,
                         model,
-                        self.offset.and_then(|o| wall(o + real)),
+                        self.offset_now().and_then(|o| wall(o + real)),
                     )
                 };
                 Some(Read {
@@ -708,12 +730,12 @@ impl Link {
                 body: event::Body::World(self.world_event(&e, look)),
             }),
             Input::AuthorEvent(a) => {
-                let mut player_keys: Vec<String> = Vec::new();
+                let mut ucids: Vec<String> = Vec::new();
                 if let Some(roster) = look.roster {
                     for o in &a.objects {
                         for k in roster.players_of(*o) {
-                            if !player_keys.contains(&k) {
-                                player_keys.push(k);
+                            if !ucids.contains(&k) {
+                                ucids.push(k);
                             }
                         }
                     }
@@ -724,13 +746,13 @@ impl Link {
                     body: event::Body::Author(AuthorEvent {
                         name: a.name,
                         payload: Some(from_lua(&a.payload)),
-                        player_keys,
+                        ucids,
                         entity_ids: a.objects.iter().filter_map(|o| entity(*o)).collect(),
                     }),
                 })
             }
             Input::Menu(m) => {
-                let (attribution, player_keys) = match look.roster {
+                let (attribution, ucids) = match look.roster {
                     Some(roster) if m.player != 0 => match roster.selector(&m) {
                         Some(k) => (MenuAttribution::Selector, vec![k]),
                         // DCS named a connection the server has no player on:
@@ -746,7 +768,7 @@ impl Link {
                     stamp: self.stamp(),
                     body: event::Body::Menu(MenuEvent {
                         item_id: m.entity,
-                        player_keys,
+                        ucids,
                         attribution: attribution as i32,
                     }),
                 })
@@ -785,7 +807,7 @@ mod field {
 
 /// Fields shown in `WorldEvent.extra`, by name. The others hold DCS object
 /// IDs, which the API never shows: the initiator and target become entities
-/// and player keys.
+/// and player ucids.
 const EXTRA: [(u64, &str); 6] = [
     (field::TIME, "time"),
     (field::SUBPLACE, "subplace"),
@@ -861,6 +883,10 @@ impl Link {
         w.platform_mark = w
             .mark_id
             .is_some_and(|id| (look.issued)(self.agent_boot, id));
+        if STATE_EVENTS.contains(&e.id) {
+            w.initiator_state = w.initiator_id.and_then(|id| (look.state)(id));
+            w.target_state = w.target_id.and_then(|id| (look.state)(id));
+        }
         w
     }
 }
@@ -887,6 +913,109 @@ pub fn route_body(e: &nanoprobe_sidecar::store::RouteEvent) -> event::Body {
 
 /// The DCS event ID of `S_EVENT_TAKEOFF`.
 pub const S_EVENT_TAKEOFF: u32 = 3;
+/// What [`rekey_to_ucids`] did to one events file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rekeyed {
+    /// The event bodies rewritten.
+    pub rewritten: u64,
+    /// The player keys with no ucid in the pairs: they stay as they are.
+    pub unmapped: u64,
+}
+
+/// Apply `one` to every player key an event holds. Returns whether the event
+/// holds any.
+fn rekey_event(e: &mut Event, one: &mut dyn FnMut(&mut String)) -> bool {
+    let mut touched = false;
+    let Some(body) = e.body.as_mut() else {
+        return false;
+    };
+    match body {
+        event::Body::World(w) => {
+            for k in w
+                .initiator_players
+                .iter_mut()
+                .chain(&mut w.target_players)
+                .chain(&mut w.launch_players)
+            {
+                one(k);
+                touched = true;
+            }
+        }
+        event::Body::Player(p) => {
+            one(&mut p.ucid);
+            touched = true;
+        }
+        event::Body::Author(a) => {
+            for k in &mut a.ucids {
+                one(k);
+                touched = true;
+            }
+        }
+        event::Body::Loadout(l) => {
+            for k in &mut l.ucids {
+                one(k);
+                touched = true;
+            }
+        }
+        event::Body::Moderation(m) => {
+            one(&mut m.ucid);
+            touched = true;
+        }
+        event::Body::Menu(m) => {
+            for k in &mut m.ucids {
+                one(k);
+                touched = true;
+            }
+        }
+        _ => {}
+    }
+    touched
+}
+
+/// Rewrite the player keys an events file holds, from before players were
+/// named by ucid, to ucids (spec/persistence.md, "Event history"). `legacy`
+/// maps each key to its ucid. A key with no pair stays and is counted. A file
+/// already marked as naming ucids is left alone. The rewrite and the mark
+/// are one transaction.
+pub fn rekey_to_ucids(
+    file: &mut EventFile,
+    legacy: &BTreeMap<String, String>,
+) -> Result<Rekeyed, DiskError> {
+    if file.names_ucids()? {
+        return Ok(Rekeyed::default());
+    }
+    let mut unmapped = 0u64;
+    let mut one = |k: &mut String| match legacy.get(k.as_str()) {
+        Some(u) => *k = u.clone(),
+        None => unmapped += 1,
+    };
+    let rewritten = file.rewrite_bodies(&mut |body| {
+        let mut e = Event::decode(body).ok()?;
+        rekey_event(&mut e, &mut one).then(|| e.encode_to_vec())
+    })?;
+    Ok(Rekeyed {
+        rewritten,
+        unmapped,
+    })
+}
+
+/// [`rekey_to_ucids`], with a line on stderr when keys were left as they
+/// were. The line holds a count and no ucid.
+pub fn rekey_reporting(
+    what: &str,
+    file: &mut EventFile,
+    legacy: &BTreeMap<String, String>,
+) -> Result<(), DiskError> {
+    let r = rekey_to_ucids(file, legacy)?;
+    if r.unmapped > 0 {
+        eprintln!(
+            "nanoprobe: {what}: {} player keys in the event history have no ucid on record and stay as they are",
+            r.unmapped
+        );
+    }
+    Ok(())
+}
+
 /// The DCS event ID of `S_EVENT_BIRTH`.
 pub const S_EVENT_BIRTH: u32 = 15;
 
@@ -895,36 +1024,33 @@ pub fn loadout_body(
     unit_id: u64,
     group_id: u64,
     type_name: &str,
-    player_keys: Vec<String>,
+    ucids: Vec<String>,
     l: &Loadout,
 ) -> event::Body {
     event::Body::Loadout(pb::LoadoutEvent {
         unit_id,
         group_id,
         r#type: type_name.to_owned(),
-        player_keys,
+        ucids,
         ammo: l.ammo.clone().into_iter().collect(),
         read: Some(crate::convert::ammo_read(l)),
     })
 }
 
-/// Whether an event passes a filter's DCS IDs and player key. Gap and
+/// Whether an event passes a filter's DCS IDs and player ucid. Gap and
 /// lifecycle events pass every filter.
-pub fn passes(e: &Event, dcs_ids: &[u32], player_key: &str) -> bool {
+pub fn passes(e: &Event, dcs_ids: &[u32], ucid: &str) -> bool {
     match &e.body {
         Some(event::Body::Gap(_) | event::Body::Lifecycle(_)) | None => true,
         Some(event::Body::World(w)) => {
             (dcs_ids.is_empty() || dcs_ids.contains(&w.dcs_id))
-                && (player_key.is_empty()
-                    || w.initiator_players.iter().any(|p| p == player_key)
-                    || w.target_players.iter().any(|p| p == player_key))
+                && (ucid.is_empty()
+                    || w.initiator_players.iter().any(|p| p == ucid)
+                    || w.target_players.iter().any(|p| p == ucid))
         }
-        Some(event::Body::Player(p)) => {
-            dcs_ids.is_empty() && (player_key.is_empty() || p.player_key == player_key)
-        }
+        Some(event::Body::Player(p)) => dcs_ids.is_empty() && (ucid.is_empty() || p.ucid == ucid),
         Some(event::Body::Author(a)) => {
-            dcs_ids.is_empty()
-                && (player_key.is_empty() || a.player_keys.iter().any(|k| k == player_key))
+            dcs_ids.is_empty() && (ucid.is_empty() || a.ucids.iter().any(|k| k == ucid))
         }
         // A loadout read passes the filter of the event that caused it.
         Some(event::Body::Loadout(l)) => {
@@ -934,15 +1060,14 @@ pub fn passes(e: &Event, dcs_ids: &[u32], player_key: &str) -> bool {
                 _ => None,
             };
             (dcs_ids.is_empty() || cause.is_some_and(|c| dcs_ids.contains(&c)))
-                && (player_key.is_empty() || l.player_keys.iter().any(|k| k == player_key))
+                && (ucid.is_empty() || l.ucids.iter().any(|k| k == ucid))
         }
-        Some(event::Body::Route(_)) => dcs_ids.is_empty() && player_key.is_empty(),
+        Some(event::Body::Route(_)) => dcs_ids.is_empty() && ucid.is_empty(),
         Some(event::Body::Moderation(m)) => {
-            dcs_ids.is_empty() && (player_key.is_empty() || m.player_key == player_key)
+            dcs_ids.is_empty() && (ucid.is_empty() || m.ucid == ucid)
         }
         Some(event::Body::Menu(m)) => {
-            dcs_ids.is_empty()
-                && (player_key.is_empty() || m.player_keys.iter().any(|k| k == player_key))
+            dcs_ids.is_empty() && (ucid.is_empty() || m.ucids.iter().any(|k| k == ucid))
         }
     }
 }
@@ -1397,6 +1522,149 @@ mod tests {
         assert_eq!(mark(25, f64::NAN).mark_id, None, "NaN");
         assert_eq!(mark(25, f64::INFINITY).mark_id, None, "infinite");
         assert_eq!(mark(25, 1e300).mark_id, None, "too large");
+    }
+
+    /// The stored keys of a HIT event's initiators, targets and launch
+    /// players are all rewritten to ucids; a key with no pair stays.
+    #[test]
+    fn a_rekey_rewrites_the_launch_players_of_a_world_event_too() {
+        let mut e = Event {
+            sequence: 1,
+            stamp: None,
+            body: Some(event::Body::World(WorldEvent {
+                dcs_id: 10,
+                initiator_players: vec!["old-i".into()],
+                target_players: vec!["old-t".into(), "old-t2".into()],
+                launch_players: vec!["old-l".into(), "unpaired".into()],
+                ..WorldEvent::default()
+            })),
+            campaign_id: 1,
+        };
+        let legacy: BTreeMap<String, String> = [
+            ("old-i", "ucid-i"),
+            ("old-t", "ucid-t"),
+            ("old-t2", "ucid-t2"),
+            ("old-l", "ucid-l"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        let mut unmapped = 0u64;
+        let touched = rekey_event(&mut e, &mut |k| match legacy.get(k.as_str()) {
+            Some(u) => *k = u.clone(),
+            None => unmapped += 1,
+        });
+        assert!(touched);
+        assert_eq!(unmapped, 1);
+        let Some(event::Body::World(w)) = e.body else {
+            panic!("world event")
+        };
+        assert_eq!(w.initiator_players, vec!["ucid-i"]);
+        assert_eq!(w.target_players, vec!["ucid-t", "ucid-t2"]);
+        assert_eq!(w.launch_players, vec!["ucid-l", "unpaired"]);
+    }
+
+    /// An offset measured in one agent boot does not date a record of
+    /// another: a replay read after a new HELLO is dated now until the new
+    /// boot's first live FRAME, and then by that boot's offset.
+    #[test]
+    fn an_offset_dates_only_the_records_of_its_own_agent_boot() {
+        use nanoprobe_transport::records::{Frame, Hello};
+        let rec = |boot: u64, i: Input| {
+            let (kind, payload) = i.encode();
+            RawRecord {
+                agent_boot: boot,
+                number: 0,
+                kind,
+                payload,
+                resync: false,
+            }
+        };
+        let frame = |real_time: f64, replay: u32| {
+            Input::Frame(Frame {
+                real_time,
+                replay,
+                ..Frame::default()
+            })
+        };
+        let mut link = Link::default();
+        link.read(&rec(1, frame(100.0, 0)));
+        link.read(&rec(
+            2,
+            Input::Hello(Hello {
+                agent_boot: 2,
+                ..Hello::default()
+            }),
+        ));
+        link.read(&rec(2, frame(5.0, 1)));
+        let now = now_s() as i64;
+        let w = link.stamp().wall.expect("wall").seconds;
+        assert!((now - 1..=now + 1).contains(&w), "{w} vs {now}");
+        // The new boot's live FRAME sets its own offset; a replay made 50 s
+        // before it is dated 50 s ago.
+        link.read(&rec(2, frame(200.0, 0)));
+        link.read(&rec(2, frame(150.0, 1)));
+        let w = link.stamp().wall.expect("wall").seconds;
+        let now = now_s() as i64;
+        assert!((now - 51..=now - 49).contains(&w), "{w} vs {now}");
+    }
+
+    /// The last known state of the initiator and target is set for the
+    /// events in `STATE_EVENTS` and for no other.
+    #[test]
+    fn the_last_known_state_goes_to_the_events_that_carry_it() {
+        use nanoprobe_transport::codec::Lv;
+        let snapshot = |id: u64| pb::UnitSnapshot {
+            speed: id as f64,
+            ..pb::UnitSnapshot::default()
+        };
+        let unit = |o: u64| match o {
+            1000 => Some(100),
+            2000 => Some(200),
+            _ => None,
+        };
+        let read = |id: u32, with_target: bool| {
+            let mut fields = vec![(field::INITIATOR as u16, Lv::Number(1000.0))];
+            if with_target {
+                fields.push((field::TARGET as u16, Lv::Number(2000.0)));
+            }
+            let mut link = Link::default();
+            let (kind, payload) = Input::Event(records::Event { id, fields }).encode();
+            let r = link
+                .read_with(
+                    &RawRecord {
+                        agent_boot: 1,
+                        number: 0,
+                        kind,
+                        payload,
+                        resync: false,
+                    },
+                    &Lookup {
+                        unit: &unit,
+                        roster: None,
+                        issued: &|_, _| false,
+                        state: &|e| Some(snapshot(e)),
+                    },
+                )
+                .expect("an event");
+            let event::Body::World(w) = r.body else {
+                panic!("world event")
+            };
+            w
+        };
+        for id in STATE_EVENTS {
+            let w = read(id, true);
+            assert_eq!(w.initiator_state, Some(snapshot(100)), "event {id}");
+            assert_eq!(w.target_state, Some(snapshot(200)), "event {id}");
+            let w = read(id, false);
+            assert_eq!(w.initiator_state, Some(snapshot(100)), "event {id}");
+            assert_eq!(w.target_state, None, "event {id} has no target");
+        }
+        for id in [10, 54, 55] {
+            let w = read(id, true);
+            assert_eq!(w.initiator_state, None, "event {id}");
+            assert_eq!(w.target_state, None, "event {id}");
+        }
     }
 
     #[test]

@@ -1,12 +1,10 @@
 //! `ModerationService`: kick, ban, unban, the ban list and slot moves.
 //! Admin only (spec/commands.md, "Moderation").
 //!
-//! A player is named by key. The roster maps the key to the ucid and the DCS
-//! connection ID the `MODERATE` command carries; the ucid goes to the agent
-//! and no further. A ucid enters the API only as an admin's input, to ban a
-//! connected player or to unban one; a ban of a player who is not connected is
-//! refused with `UNVERIFIED`. Each applied call is a `ModerationEvent` with the
-//! role of the caller's token.
+//! A player is named by the ucid DCS gives. The roster maps the ucid to the
+//! DCS connection ID the `MODERATE` command carries, with the ucid itself. A
+//! ban of a player who is not connected is refused with `UNVERIFIED`. Each
+//! applied call is a `ModerationEvent` with the role of the caller's token.
 
 use std::sync::Arc;
 
@@ -34,46 +32,11 @@ pub struct Moderation(pub Arc<Hub>);
 /// The longest reason, in bytes.
 const REASON_MAX: usize = 1024;
 
-fn unknown_player(field: &str) -> Status {
-    status(
-        Code::NotFound,
-        ErrorReason::PlayerNotFound,
-        "the server has no player with this key",
-        0,
-        field,
-    )
-}
-
 fn check_text(v: &str, field: &str, max: usize) -> Result<(), Status> {
     if v.len() > max {
         Err(invalid(field, format!("at most {max} bytes")))
     } else {
         Ok(())
-    }
-}
-
-/// Who a ban or unban names: the key and the ucid, with `learn` for a
-/// ucid an admin gave.
-fn target(
-    g: &mut Inner,
-    key: Option<&str>,
-    ucid: Option<&str>,
-) -> Result<(String, String), Status> {
-    match (key, ucid) {
-        (Some(k), _) => {
-            let ucid = g
-                .roster
-                .ucid_of(k)
-                .ok_or_else(|| unknown_player("player_key"))?
-                .to_owned();
-            Ok((k.to_owned(), ucid))
-        }
-        (None, Some(u)) => {
-            check_ucid(u)?;
-            let k = g.roster.learn(u);
-            Ok((k, u.to_owned()))
-        }
-        (None, None) => Err(invalid("target", "name a player key or a ucid")),
     }
 }
 
@@ -103,7 +66,7 @@ fn send(
     body: Body,
     role: pb::Role,
     action: ModerationAction,
-    key: String,
+    ucid: String,
     reason: String,
 ) -> Result<(u64, u64), Status> {
     let cmd = g
@@ -113,7 +76,7 @@ fn send(
     g.moderation.push(PendingModeration {
         cmd,
         action,
-        player_key: key,
+        ucid,
         reason,
         role,
     });
@@ -127,7 +90,6 @@ fn moderate(
     role: pb::Role,
     action: ModerationAction,
     code: u32,
-    key: String,
     ucid: String,
     player: u32,
     side: u32,
@@ -140,17 +102,15 @@ fn moderate(
         player,
         side,
         seconds,
-        ucid,
+        ucid: ucid.clone(),
         slot: slot.to_owned(),
         reason: reason.to_owned(),
     };
-    send(g, c, body, role, action, key, reason.to_owned())
+    send(g, c, body, role, action, ucid, reason.to_owned())
 }
 
-/// The ban list a `BANS` result holds, by player key, with no ucid. An entry
-/// whose ucid maps to no key gets the key derived from it, and the map
-/// remembers it, so the key can be unbanned.
-pub(crate) fn bans_of(g: &mut Inner, result: Option<&EffectResult>) -> Vec<pb::Ban> {
+/// The ban list a `BANS` result holds, by ucid.
+pub(crate) fn bans_of(result: Option<&EffectResult>) -> Vec<pb::Ban> {
     let Some(v) = result.and_then(|r| r.result.as_ref()).map(|r| &r.value) else {
         return Vec::new();
     };
@@ -166,7 +126,7 @@ pub(crate) fn bans_of(g: &mut Inner, result: Option<&EffectResult>) -> Vec<pb::B
                 nanos: ((t - t.floor()) * 1e9) as i32,
             });
         out.push(pb::Ban {
-            player_key: g.roster.learn(&ucid),
+            ucid,
             name: lv::str_at(row, "name").unwrap_or_default(),
             until,
             reason: lv::str_at(row, "reason").unwrap_or_default(),
@@ -214,20 +174,15 @@ impl ModerationService for Moderation {
             KickResponse,
             |g: &mut Inner, c, role, r: &KickRequest| {
                 check_text(&r.reason, "reason", REASON_MAX)?;
-                let ucid = g
-                    .roster
-                    .ucid_of(&r.player_key)
-                    .ok_or_else(|| unknown_player("player_key"))?
-                    .to_owned();
-                let conn = connected(g, &r.player_key, "player_key")?;
+                check_ucid(&r.ucid)?;
+                let conn = connected(g, &r.ucid, "ucid")?;
                 moderate(
                     g,
                     c,
                     role,
                     ModerationAction::Kick,
                     moderation::KICK,
-                    r.player_key.clone(),
-                    ucid,
+                    r.ucid.clone(),
                     conn,
                     0,
                     0.0,
@@ -256,34 +211,23 @@ impl ModerationService for Moderation {
                         "a ban of DCS's default length (seconds 0)",
                     ));
                 }
-                // The refusals come before the keyring learns a ucid, so a
-                // refused call writes nothing.
-                let (key, ucid) = match &r.target {
-                    Some(pb::ban_request::Target::PlayerKey(k)) => target(g, Some(k), None)?,
-                    Some(pb::ban_request::Target::Ucid(u)) => {
-                        check_ucid(u)?;
-                        (g.roster.keyring().key_of(u), u.to_owned())
-                    }
-                    None => target(g, None, None)?,
-                };
+                check_ucid(&r.ucid)?;
                 // A player who is connected is banned by connection, which
                 // also removes them; any other by ucid.
-                let conn = g.roster.conn_of(&key).unwrap_or(0);
+                let conn = g.roster.conn_of(&r.ucid).unwrap_or(0);
                 if conn == 0 {
                     return Err(unverified(
-                        "target",
+                        "ucid",
                         "a ban of a player who is not connected (net.banlist_add_by_ucid)",
                     ));
                 }
-                g.roster.learn(&ucid);
                 moderate(
                     g,
                     c,
                     role,
                     ModerationAction::Ban,
                     moderation::BAN,
-                    key,
-                    ucid,
+                    r.ucid.clone(),
                     conn,
                     0,
                     r.seconds,
@@ -302,19 +246,14 @@ impl ModerationService for Moderation {
             EffectKind::Unban,
             UnbanResponse,
             |g: &mut Inner, c, role, r: &UnbanRequest| {
-                let (key, ucid) = match &r.target {
-                    Some(pb::unban_request::Target::PlayerKey(k)) => target(g, Some(k), None)?,
-                    Some(pb::unban_request::Target::Ucid(u)) => target(g, None, Some(u))?,
-                    None => target(g, None, None)?,
-                };
+                check_ucid(&r.ucid)?;
                 moderate(
                     g,
                     c,
                     role,
                     ModerationAction::Unban,
                     moderation::UNBAN,
-                    key,
-                    ucid,
+                    r.ucid.clone(),
                     0,
                     0,
                     0.0,
@@ -356,20 +295,15 @@ impl ModerationService for Moderation {
             |g: &mut Inner, c, role, r: &MovePlayerRequest| {
                 check_text(&r.slot, "slot", 128)?;
                 let side = move_side(r.coalition, &r.slot)?;
-                let ucid = g
-                    .roster
-                    .ucid_of(&r.player_key)
-                    .ok_or_else(|| unknown_player("player_key"))?
-                    .to_owned();
-                let conn = connected(g, &r.player_key, "player_key")?;
+                check_ucid(&r.ucid)?;
+                let conn = connected(g, &r.ucid, "ucid")?;
                 moderate(
                     g,
                     c,
                     role,
                     ModerationAction::Move,
                     moderation::SLOT,
-                    r.player_key.clone(),
-                    ucid,
+                    r.ucid.clone(),
                     conn,
                     side,
                     0.0,

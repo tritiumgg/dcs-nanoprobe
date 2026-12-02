@@ -35,14 +35,15 @@ service PlayersService {
   // Remove a mark the platform does not hold, such as a player's, by its DCS
   // ID. An effect.
   rpc RemovePlayerMark(RemovePlayerMarkRequest) returns (RemovePlayerMarkResponse);
-  // Erase one player's records, or move them to a new key. Not built yet:
+  // Erase one player's records, or move them to a new ucid. Not built yet:
   // fails with UNIMPLEMENTED.
   rpc ErasePlayer(ErasePlayerRequest) returns (ErasePlayerResponse);
 }
 
 message Player {
-  // Constant across sessions, names and campaigns.
-  string key = 1;
+  // The ucid DCS gives the player. Constant across sessions, names, campaigns
+  // and servers.
+  string ucid = 1;
   string name = 2;
   bool connected = 3;
   Coalition coalition = 4;
@@ -63,7 +64,8 @@ message Player {
 }
 
 message Occupancy {
-  string player_key = 1;
+  // The ucid of the player.
+  string ucid = 1;
   uint64 unit_id = 2;
   uint32 seat = 3;
   google.protobuf.Timestamp from = 4;
@@ -83,8 +85,8 @@ message ListPlayersResponse {
 message ListOccupancyRequest {
   // The campaign to read, 0 for the active one.
   uint64 campaign_id = 1;
-  // Empty for every player.
-  string player_key = 2;
+  // The ucid of one player. Empty for every player.
+  string ucid = 2;
   // 0 for every unit.
   uint64 unit_id = 3;
   google.protobuf.Timestamp from = 4;
@@ -121,8 +123,8 @@ message PlaySoundResponse {
 
 message SendChatRequest {
   Write write = 1;
-  // Empty for everyone.
-  string player_key = 2;
+  // The ucid of the player to tell. Empty for everyone.
+  string ucid = 2;
   string text = 3;
 }
 
@@ -208,9 +210,10 @@ message PutMenuItemResponse {
 
 message ErasePlayerRequest {
   Write write = 1;
-  string player_key = 2;
-  // Move the records to this key instead of erasing them. Empty erases.
-  string new_key = 3;
+  // The ucid whose records are erased or moved.
+  string ucid = 2;
+  // Move the records to this ucid instead of erasing them. Empty erases.
+  string new_ucid = 3;
   // Must be true.
   bool confirm = 4;
 }

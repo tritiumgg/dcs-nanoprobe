@@ -242,6 +242,8 @@ pub struct Vitals {
     pub object: u64,
     /// `getLife()`.
     pub life: f32,
+    /// What `inAir` gave, when the agent read it with the life.
+    pub air: Option<bool>,
 }
 
 /// Encode a `POSITIONS` batch.
@@ -273,6 +275,10 @@ pub fn encode_vitals(rows: &[Vitals]) -> Vec<u8> {
     TransportVitals {
         object: rows.iter().map(|v| v.object).collect(),
         life: rows.iter().map(|v| v.life).collect(),
+        flags: rows
+            .iter()
+            .map(|v| TransportVitals::flags_of(v.air))
+            .collect(),
     }
     .encode()
 }
@@ -284,6 +290,7 @@ pub fn decode_vitals(b: &[u8]) -> Result<Vec<Vitals>, DecodeError> {
         .map(|i| Vitals {
             object: v.object[i],
             life: v.life[i],
+            air: v.air(i),
         })
         .collect())
 }
@@ -1440,10 +1447,18 @@ mod tests {
                     z: 9.0,
                 },
             ]),
-            Input::Vitals(vec![Vitals {
-                object: 1,
-                life: 1.0,
-            }]),
+            Input::Vitals(vec![
+                Vitals {
+                    object: 1,
+                    life: 1.0,
+                    air: None,
+                },
+                Vitals {
+                    object: 2,
+                    life: 2.0,
+                    air: Some(true),
+                },
+            ]),
             Input::AuthorEvent(AuthorEvent {
                 objects: vec![7],
                 name: "tick".into(),

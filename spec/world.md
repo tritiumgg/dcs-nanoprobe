@@ -11,7 +11,7 @@ destroys groups; state lives on units. The model follows that.
 | `EntityId` | `u64` | The sidecar, from one counter per campaign | Starts at 1. Never reused within a campaign: the counter is kept in the store's own row, so an ID stays used after its entity's rows are purged ("Removal"). 0 means none. Below 2^53. |
 | DCS object ID | `u64` | DCS | The numeric ID of a unit, static or group in one DCS process. The agent and the binding use it; the public API never shows it. |
 | Mission generation | `u32` | The agent | 0 before the first mission load in the process, then one more at each load (spec/log.md, `gen`). |
-| Player key | string | The sidecar | Derived from the ID DCS gives each client. Constant across sessions, names and campaigns. |
+| Player ucid | string | DCS | The `ucid` DCS gives each client. Constant across sessions, names, campaigns and servers. The API names a player by it ("Players"). |
 
 Every number that crosses into Lua is below 2^53, because Lua 5.1 numbers are doubles.
 
@@ -175,19 +175,95 @@ An *unmanaged* entity was not: a player aircraft, a Mission Editor unit, a
 dynamic-spawn aircraft. The agent finds it by events and by the full enumeration. It is
 observed and reported, never reconciled, ordered or destroyed by the reconciler.
 
-The sidecar adopts the units players occupy, and the group of each, with a new
-`EntityId` and `BIND` (spec/commands.md). A controller may send an adopted unit or
-group an effect, and may give an adopted group marks, drawings and menu items. Other
-unmanaged objects are observed and reported with no `EntityId`. Neither has an entity
-in the store, so the World service lists neither. A unit's adoption lasts while DCS
-holds the unit, within one agent boot, mission generation and campaign: an
-`OBJECT_GONE` for the unit ends it. A group's adoption lasts while one of its adopted
-units does. A unit's `EntityId` is never adopted again. A group's is: a player who
-takes another unit of the same DCS group in the same agent boot, mission generation
-and campaign brings the group back under its old `EntityId` (UNVERIFIED that DCS keeps
-a group's ID across a respawn). After a sidecar restart the sidecar reads the
-adoptions back from the agent's `OBJECT` records; until then an adopted ID is
+The sidecar *adopts* the units players occupy, and the group of each: it gives them
+`EntityId`s, binds them in the agent with `BIND` (spec/commands.md), and keeps them in
+the store as entities with no spec ("Adopted entities"). Other unmanaged objects are
+observed and reported with no `EntityId`, and the World service does not list them.
+
+### Adopted entities
+
+**Adoption.** The sidecar adopts a unit when the roster puts a player in it ("Players",
+"Seat occupancy"), and the unit's DCS group with it. It writes the unit and the group
+into the store in the step that adopts them, journalled as `adopted`, so after a
+sidecar restart the store holds them under the same `EntityId`s and its revisions go
+on. The changes a watch resumes from are kept in memory (`world_changes_keep`,
+spec/config.md): a watch from a revision before the restart gets `REVISION_EXPIRED`
+and lists again (LIVE, docs/results/2026-12-01-players-in-the-world.md). An adopted
+group has no spec, no order, no options, no components and no lost policy. The store
+takes from the unit's `OBJECT` record (spec/records.md): its type, coalition, country
+and DCS category, which is the group's category, and the loaded mission's theater. The
+API shows:
+
+| Field | Adopted group or unit |
+|---|---|
+| `Group.managed` | false |
+| `Group.state` | `ENTITY_STATE_LIVE` while the group is adopted |
+| `Group.label`, `Unit.label` | The DCS group name and unit name |
+| `spec_revision`, `order_revision` and their applied fields | 0 |
+| `Group.units` | The units adopted in the group now, and a unit whose adoption ended, with its last state, until another unit is adopted in the group. A watch that reads the end and the new adoption together sees the unit gone; the leave and death events carry its last state ("Events and the store"). |
+| `Unit.position`, `life`, `life_max`, `speed`, `sampled` | From the samples, as for a managed unit. The sidecar subscribes the units players occupy (spec/sampling.md), so their positions go out in `PositionBatch` at the subscribed rate. |
+| `Unit.flight_state` | "Flight state" |
+| `Unit.ammo`, `ammo_read` | The loadout of the players in it ("Ammunition"). The players in a unit are in the Players service: `Player.unit_id` |
+
+`ListWorld`, `WatchWorld` and `QueryArea` serve adopted groups beside managed ones.
+`WorldFilter.managed_only` leaves them out.
+
+**End.** A unit's adoption lasts while DCS holds the unit, within one agent boot,
+mission generation and campaign. An `OBJECT_GONE` for the unit ends it
+(spec/records.md): reason `DEAD` shows the unit with `alive` false, `MISSING` and
+`REMOVED` show it with `left` `UNIT_LEFT_MISSING` or `UNIT_LEFT_REMOVED`. DCS still holds a
+player's aircraft in the handler of the player's leave event, and the agent's
+`OBJECT_GONE` for it gives `MISSING` (LIVE,
+docs/results/2026-12-01-players-in-the-world.md). Whether it still exists at the
+agent's first pump after the leave is UNVERIFIED: the run's later reads came 1 and 2 ms
+of model time after the event, which does not show that they ran in a later frame. A group's adoption lasts while one of its
+adopted units does. When the last ends, a watcher gets the group's last state, which
+shows the unit as it ended, and then a `Removal` with cause
+`REMOVAL_CAUSE_ADOPTION_ENDED`. The removal is journalled. When the agent boot,
+mission generation or campaign changes, every adoption of the old one ends the same
+way: its units show `UNIT_LEFT_REMOVED` at a new mission generation of the same agent
+boot, and `UNIT_LEFT_MISSING` after a new agent boot or under another campaign, where
+the cause is not known.
+
+**IDs.** A unit's `EntityId` is never adopted again: a player who takes the same slot
+again gets a new unit ID. A group's is. A player who takes a unit of the same DCS group
+in the same agent boot, mission generation and campaign brings the group back under its
+old `EntityId`: a watcher that got its `Removal` gets it again as an upsert, with a
+new unit (UNVERIFIED that DCS keeps a group's ID across a respawn). An adopted group
+that ended is purged by the rule of "Removal" only once the agent boot, mission
+generation or campaign it was adopted in has changed, since until then it may come
+back.
+
+**Restart.** After a sidecar restart the store holds the adopted entities as they were
+journalled. The sidecar reads the adoptions back from the agent's `OBJECT` records,
+which carry the `EntityId`s the agent's binding holds. A row whose binding holds no
+group (a group `BIND` that failed) keeps the group the store holds the unit in, else
+the adopted group of its DCS group, else a new group, and the sidecar writes the group's
+`BIND` again. A unit with DCS group 0 has a store group of its own that no `BIND` names.
+A unit the store holds as
+adopted that the first full enumeration used after the restart does not find ends as
+`UNIT_LEFT_MISSING`, unless an `OBJECT_GONE` the agent queued ended it first. Until its
+`OBJECT` is read back, an effect naming the unit or group fails with
 `ENTITY_NOT_FOUND`.
+
+**What a controller may do.** A controller may send an adopted unit or group an effect,
+give an adopted group marks, drawings and menu items, and name an adopted unit or group
+whose adoption has not ended as an attack order's target. The order is compiled as for
+a managed target, with the DCS group ID or the unit's object ID; while the target's
+adoption has ended the order waits, as for a target DCS does not hold. A `PutGroup`,
+`SetOrder`, `SetOptions`, `Materialize`, `Dematerialize`, `RemoveEntity`,
+`ResolveMember`, `SetLostPolicy` or `Capture` whose subject is an adopted unit or group
+fails with `UNMANAGED_ENTITY` (spec/errors.md), whether its adoption has ended or not,
+while the store holds it. `Capture` turns what DCS holds into a spec for `PutGroup`; an
+adopted entity has no spec, the World service already serves its sampled state, and
+the `CAPTURE` command names an entity by its platform name, which an adopted entity
+lacks. An attack order whose target is an adopted unit or group that has ended, or one
+the store does not hold, is refused as for a removed target ("Removal").
+
+**Reconciling.** The reconciler never spawns, destroys, orders, captures or respawns
+an adopted entity, never counts it `lost`, and never expires it. A suspend, a campaign
+backup and a restore carry its rows as they are; a restored campaign's adoptions end at
+its next mission ("End").
 
 The marks, drawings and menu items given to an adopted group stay in the store while
 the group's adoption has ended by `OBJECT_GONE`, and belong to it again when it is
@@ -197,11 +273,7 @@ mission generation or campaign changes, the sidecar removes from the store every
 mark, drawing and menu item whose target is an adopted group, as a journalled
 removal: a player's group ends with its generation, and so do the items given to it.
 
-A `PutGroup`, `SetOrder`, `SetOptions`, `Materialize`, `Dematerialize`, `RemoveEntity`,
-`ResolveMember` or `SetLostPolicy` whose subject is a unit or group adopted now fails
-with `UNMANAGED_ENTITY` (spec/errors.md). An ID that is not adopted now is
-`ENTITY_NOT_FOUND`. An attack order's target is a store entity: an adopted unit or
-group as `target_id` is `ENTITY_NOT_FOUND`.
+An ID the store does not hold is `ENTITY_NOT_FOUND`.
 
 ## Positions and theaters
 
@@ -219,6 +291,51 @@ theater of the mission that produced them. The public API names the axes:
 An entity on a theater that is not loaded stays under campaign authority (virtual)
 until its theater is loaded again. Moving an entity to another theater is a spec change
 by the author.
+
+**Speed and the sample stamp.** `Unit.sampled` is the stamp of the frame the unit's
+last position was read in. `Unit.speed` is the distance between the unit's last two
+position samples, in three dimensions, over the model time between them, in meters per
+second. It is 0 until two samples of one agent boot and mission generation are known.
+A sample with no model time since the last, such as a second read in the same frame,
+keeps the last speed. `WatchWorld` sends a unit again when it starts or stops moving
+(its speed becomes 0 or leaves 0), and otherwise sends the speed with the unit's next
+upsert for another change; positions go out in `PositionBatch`, which carries no
+speed. `ListWorld` and `QueryArea` give the last speed. `Unit.speed` and
+`Unit.sampled` are kept in memory only: after a sidecar restart `sampled` is absent and
+`speed` 0 until the next samples.
+
+### Flight state
+
+`Unit.flight_state` says whether a unit was in the air (`FLIGHT_STATE_AIR`) or on the
+ground or water (`FLIGHT_STATE_GROUND`), and `Unit.flight_state_at` when that was known.
+`FLIGHT_STATE_UNSPECIFIED` means it is not known yet. A static has none. It covers
+managed and adopted units alike.
+
+It comes from two sources, and the one later by model time wins:
+
+- **A read.** The agent calls `Object.inAir` on the unit (LIVE: it is in the server
+  state's API dumped from a running DCS, lua/mock/api/server.txt; about 230 ns a call, LIVE,
+  docs/results/2026-11-11-server-gate.md) with a row's life, at the reads
+  spec/sampling.md, "Tiers", names for it: every vitals read of a subscribed row, the
+  read when a row is added, the read that follows a row's first `OBJECT` after a
+  `HELLO`, and a read that `S_EVENT_TAKEOFF`, `S_EVENT_LAND`, `S_EVENT_RUNWAY_TAKEOFF`
+  or `S_EVENT_RUNWAY_TOUCH` asks for when it names the unit as initiator. The read is
+  stamped with its frame's model time.
+- **An event.** `S_EVENT_TAKEOFF` (3) sets `FLIGHT_STATE_AIR` and `S_EVENT_LAND` (4)
+  sets `FLIGHT_STATE_GROUND`, at the event's own model time (its `time` field, else
+  the frame's), as the sidecar reads the event (event IDs LIVE,
+  lua/mock/api/server.txt). `S_EVENT_RUNWAY_TAKEOFF` and `S_EVENT_RUNWAY_TOUCH` change
+  nothing themselves; the read they ask for does.
+
+A read that finds the state the last one did moves `flight_state_at` and is not a change
+a watch sends; `ListWorld` and `QueryArea` give the current stamp. A new agent boot or mission generation clears it. The flight state is kept in memory
+only: after a sidecar restart it is unspecified until the next read, which the `HELLO`
+of the new sidecar asks for. A helicopter landing in a field gives
+`S_EVENT_RUNWAY_TOUCH` and then `S_EVENT_LAND`, and `S_EVENT_RUNWAY_TAKEOFF` and then
+`S_EVENT_TAKEOFF` when it lifts off; an aircraft that hits the ground below flying
+speed gives `S_EVENT_CRASH` with no `S_EVENT_LAND`, so its last state is the last read,
+`FLIGHT_STATE_AIR` (LIVE, docs/results/2026-12-01-players-in-the-world.md). Which states a touch-and-go gives is UNVERIFIED: DCS's
+AI finishes a landing once its wheels touch.
 
 ## Facts and drift
 
@@ -270,7 +387,8 @@ with a last spawn, counts the `spec_rev` it was stored with as confirmed.
 Removing a managed group or static takes it out of the campaign for good. It goes to
 campaign authority, the API no longer reports it, its units leave the area grid, and the
 reconciler destroys any object of it that DCS still holds, as drift. A removed static's
-ruin goes the same way ("Ruins").
+ruin goes the same way ("Ruins"). An adopted group is removed only when its adoption
+ends, with cause `ADOPTION_ENDED`, and nothing is sent to DCS ("Adopted entities").
 
 The store keeps a removed entity's rows until it purges them. The purge takes a removed
 entity `removed_keep_h` after its removal (spec/config.md) once DCS holds nothing of it:
@@ -336,7 +454,8 @@ controller's. The purge then takes its rows by the rule of "Removal".
 ## Lifecycle
 
 A managed group is in one of these states. A managed static follows the same states as
-a group of one.
+a group of one. An adopted group is in none of them: it is live while it is adopted
+and removed when its adoption ends ("Adopted entities").
 
 | State | Meaning |
 |---|---|
@@ -594,13 +713,12 @@ Those events go to the server event log (spec/persistence.md, "The server store"
 its own sequence numbers and the retention of spec/config.md. The Events service reads
 it when the request asks for the server log.
 
-**Where player keys are kept.** The player-key secret and the key-to-ucid pairs
-("Players") are kept in the server store, in a folder only the sidecar's user may
-enter (spec/persistence.md, "The server store"). A
-pair learned in a step is written there by the end of the step; a failed write is
-tried again at the next. Campaign backups do not include the server store, and no
-diagnostics bundle reads it. With persistence off nothing is written, and the keys last
-as long as the sidecar process.
+**Where ucids are kept.** The ucids the server has seen ("Players") are kept in the
+server store, in a folder only the sidecar's user may enter (spec/persistence.md, "The
+server store"). A ucid learned in a step is written there by the end of the step; a
+failed write is tried again at the next. Campaign backups do not include the server
+store, and no diagnostics bundle reads it. With persistence off nothing is written, and
+a restart loses nothing a player's name depends on: the name is the ucid DCS gives.
 
 **Kill attribution.** DCS sends a weapon kill's `KILL` and `SCORE` with the late death
 event. That event comes up to 103 s after the object stops existing (LIVE, 77.1 s in
@@ -608,13 +726,27 @@ docs/results/2026-11-14-e38-life-and-ammunition.md, 103 s in
 docs/results/2026-11-16-clear-debris.md, as in spec/records.md). By then the
 victim and maybe the killer have left the agent's table. The sidecar keeps, per mission
 generation, a memory of the rows that left: object ID, `EntityId`, type, coalition, the
-player keys that occupied it, and the time it left. It resolves a late event's object
+ucids of the players that occupied it, and the time it left. It resolves a late event's object
 IDs from that memory, stamps the players who occupied them before they left, and
 dates the kill from the victim's `S_EVENT_BDA` when one came, else from the time its
 row left, never from the late event's own time. The event keeps DCS's time as well.
 
+**Last known state.** A `WorldEvent` for `S_EVENT_PLAYER_LEAVE_UNIT` (21),
+`S_EVENT_LAND` (4), `S_EVENT_TAKEOFF` (3), `S_EVENT_CRASH` (5), `S_EVENT_DEAD` (8) or
+`S_EVENT_UNIT_LOST` (30) carries `initiator_state`, and `target_state` when it has a
+target, for an object that resolves to a unit the store holds, managed or adopted: its
+last sampled position with `sampled`, its speed, and its flight state with
+`flight_state_at` ("Positions and theaters", "Flight state"). The sidecar fills them
+from the store, with no DCS call, when it writes the event, after it has folded the
+records of the same sidecar step: a sample read after the event in that step may be in
+them, and the stamps say when each part was read. An object the store holds no unit
+for, and every other event, carries neither. The platform does not say how a flight
+ended (ADR 0012): a controller reads the leave event's `initiator_state` and decides.
+A player's aircraft leaves DCS when the player leaves it, so the leave event and the
+unit's last upsert are the last the platform knows of it.
+
 **Launch attribution.** At `S_EVENT_SHOT` the sidecar maps the weapon's object ID to
-the shooter's occupants. A `HIT` or `KILL` that names that weapon carries those keys in
+the shooter's occupants. A `HIT` or `KILL` that names that weapon carries those ucids in
 `launch_players`, with the rule `WEAPON`. A gun's hit names no weapon object; it, and a
 weapon the sidecar never saw shot, fall back to the initiator's occupants before it
 left, with the rule `INITIATOR`. `initiator_players` is never rewritten. That `SHOT`
@@ -730,9 +862,8 @@ aircraft rearmed by ground crew is UNVERIFIED, an open item for a live check. Th
 loadout is the one at the last birth or takeoff. A read whose record the ring drops is
 made again on a later pump (spec/sampling.md, "Loadout reads"). The sidecar keeps it in memory with the unit. It is not stored on
 disk, not part of a capture and not carried by a restore, and a new mission generation
-clears it. A unit the store holds shows it on its `Unit`. The units the sidecar adopts
-have no entity in the store (above, "Managed and unmanaged"), so the API shows no `Unit`
-for them, and the World service lists store units only.
+clears it. A unit the store holds, managed or adopted ("Adopted entities"), shows it on
+its `Unit`.
 
 **Players.** A player's aircraft is usually an adopted unit, so the loadout also reaches
 the API through the player. `Player.ammo` and `Player.ammo_read` (fields 8 and 9) carry
@@ -745,10 +876,10 @@ keeps the table by DCS object ID in memory. Nothing of it is stored on disk.
 
 **Loadout event.** Each `AMMO` record of a unit that players occupy, managed or adopted,
 makes one `LoadoutEvent` (field 12 of `Event.body`). It carries the unit's `EntityId`,
-its group's, the unit's type name, the keys of its occupants by seat, the counts and the
+its group's, the unit's type name, the ucids of its occupants by seat, the counts and the
 read. It is journalled after the `S_EVENT_BIRTH` or `S_EVENT_TAKEOFF` world event that
 caused the read, and it is not made when the roster names no player in the unit. An
-`EventFilter` passes it on `player_key`, when one of its `player_keys` matches, and on
+`EventFilter` passes it on `ucid`, when one of its `ucids` matches, and on
 `dcs_ids`, by the cause: `S_EVENT_BIRTH` (15) for a birth read, `S_EVENT_TAKEOFF` (3) for
 a takeoff read.
 
@@ -1447,24 +1578,26 @@ UNVERIFIED.
 
 | Record | Contents |
 |---|---|
-| Player | Player key, display names with the time each was first seen |
-| Seat occupancy | Player key, unit `EntityId`, seat, from, to. A multi-crew aircraft has several. |
+| Player | Ucid, display names with the time each was first seen |
+| Seat occupancy | Ucid, unit `EntityId`, seat, from, to. A multi-crew aircraft has several. |
 
-Every event is stamped with the player keys occupying its initiator and its target at
-that moment.
+Every event is stamped with the ucids of the players occupying its initiator and its
+target at that moment.
 
-**Player key.** The key is the first 16 bytes of HMAC-SHA-256 of the client's ucid,
-keyed with a 32-byte random secret, written as 32 lowercase hex digits. The sidecar
-makes the secret once per server and keeps it in the server-scoped store and its
-backups, never in a bundle. An operator may give several servers the same secret so a
-player has one key on all of them. Without the secret a key does not tell which ucid it
-came from, and the same ucid has unrelated keys on servers with different secrets.
+**Player ucid.** The API names a player by the `ucid` DCS gives the client
+(docs/adr/0056-players-in-the-world.md). It is the same on every server and in every
+campaign (PRIOR: DCS ties it to the player's account), and a ban list is keyed by it, so a controller can join a player's records
+across servers. The sidecar adds nothing to it: no secret, no hash, no map. Every
+request that names a player takes the ucid (`Kick`, `Ban`, `Unban`, `MovePlayer`,
+`SendChat`, the filters of `ListOccupancy` and `ReadEvents`), and `ListBans` and every
+event give it. A ucid is a controller's identifier for a person: a controller that
+keeps one handles it as it would an account name. Logs, metrics and diagnostics bundles
+never carry a ucid: a log line that names a player gives the DCS connection ID or
+nothing, and a bundle redacts any text of 32 hex digits, which covers a ucid.
 
-The sidecar keeps the map from key to ucid in the server-scoped store, so the
-Moderation service can name a player by key. A raw ucid is accepted only as an admin's
-input, to ban or unban a ucid. The API, the event stream, logs, metrics and
-bundles carry keys and never a ucid; a bundle redacts any text with a ucid's form, 32 hex
-digits.
+The server store keeps the ucids the server has seen (spec/persistence.md, "The server
+store"), so a `SendChat` to a player who has left is `FAILED_PRECONDITION`, and one to a
+ucid the server never saw is `NOT_FOUND`.
 
 **Seat occupancy.** A `SLOT` record (spec/records.md) gives a player's slot ID; an
 `S_EVENT_BIRTH` gives a unit's object ID and its mission ID (`INITIATOR_MISSION_ID`).

@@ -1416,7 +1416,7 @@ the agent's queue when the ring is full, and a loss is a `GAP`, never silent.
 |---|---|---|
 | `name` | string | 1 to 128 bytes |
 | `payload` | nil, boolean, number, string or table | Encoded as `lv`. A function, userdata or thread inside it becomes its type name. At most 16 KiB encoded, and 16 tables deep. |
-| `objects` | nil, or an array of at most 16 units | Each entry is a unit object, or the number in its `id_` field, which is the object ID the agent's table uses. `id_` differs from what `getID()` returns (LIVE, docs/results/2026-11-15-s16-players-moderation.md). The sidecar stamps the event with the player keys occupying those units, as it does for a world event. |
+| `objects` | nil, or an array of at most 16 units | Each entry is a unit object, or the number in its `id_` field, which is the object ID the agent's table uses. `id_` differs from what `getID()` returns (LIVE, docs/results/2026-11-15-s16-players-moderation.md). The sidecar stamps the event with the ucids of the players occupying those units, as it does for a world event. |
 
 `emit` never raises. It returns `true`, or `false` and a reason: `name`, `too_large`,
 `too_deep` (a table in itself counts), `objects` (not an array of at most 16, or an
@@ -1441,7 +1441,7 @@ table below says, and a ban survives a DCS restart (LIVE, E34,
 docs/results/2026-11-15-s16-players-moderation.md). What `net.force_player_slot` does
 with each side and slot is in "Slot moves" below. `net.banlist_add_by_ucid`'s
 argument order is UNVERIFIED. The sidecar names a player to the agent by connection ID
-and ucid; the API names a player by player key (spec/world.md, "Players"). The API
+and ucid; the API names a player by the ucid (spec/world.md, "Players"). The API
 refuses a ban of a player with no connection and a ban of seconds 0 with
 `UNIMPLEMENTED` and reason `UNVERIFIED` until E34 verifies them. `MovePlayer` sends
 `KEEP` for `COALITION_UNSPECIFIED` and side 0, 1 or 2 for neutral, red or blue;
@@ -1552,6 +1552,6 @@ alone.
 each entry with its `ucid`, `name`, `banned_until` and `reason` fields only; any other
 field DCS returns, such as an address, is left out.
 
-A ucid travels from the agent to the sidecar and no further: the API, the event stream,
-logs, metrics and bundles carry the player key instead (spec/world.md, "Players"). No
-handler writes a ucid into a `RESULT` message or a log record.
+The API and the event stream name players by the ucid (spec/world.md, "Players");
+logs, metrics and bundles never carry one. No handler writes a ucid into a `RESULT`
+message or a log record.

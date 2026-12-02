@@ -117,7 +117,11 @@ struct Watch {
 }
 
 /// A digest of an entity without its positions and attitudes, which reach
-/// the watcher in position batches.
+/// the watcher in position batches. A unit's speed counts only as moving or
+/// stopped: a stop is sent once, and the speed of a moving unit goes out
+/// with the next change of another field (spec/world.md, "Speed and the
+/// sample stamp"). A new `flight_state_at` with the same `flight_state`, a
+/// read that found what the last one did, is not a change either.
 fn shape(e: &pb::Entity) -> u64 {
     use prost::Message;
     use std::hash::{Hash, Hasher};
@@ -127,8 +131,9 @@ fn shape(e: &pb::Entity) -> u64 {
             for u in &mut g.units {
                 u.position = None;
                 u.attitude = None;
-                u.speed = 0.0;
+                u.speed = if u.speed == 0.0 { 0.0 } else { 1.0 };
                 u.sampled = None;
+                u.flight_state_at = None;
             }
         }
         Some(pb::entity::Kind::Static(s)) => {
@@ -176,11 +181,7 @@ impl Watch {
             out.push(WorldChange {
                 change: Some(world_change::Change::Removal(pb::Removal {
                     id: grp.id.0,
-                    cause: if grp.expired {
-                        pb::RemovalCause::Expired
-                    } else {
-                        pb::RemovalCause::Controller
-                    } as i32,
+                    cause: crate::convert::group_removal_cause(grp) as i32,
                 })),
             });
         }
@@ -540,6 +541,45 @@ mod tests {
     use crate::hub::Backend;
     use nanoprobe_sidecar::sim::{Detached, RawRecord, SimAdapter};
     use nanoprobe_sidecar::store::{Authority, NewGroup, NewUnit, UnitState};
+
+    #[test]
+    fn a_stop_changes_the_shape_and_a_speed_change_while_moving_does_not() {
+        let with_speed = |speed: f64| pb::Entity {
+            kind: Some(pb::entity::Kind::Group(pb::Group {
+                id: 1,
+                units: vec![pb::Unit {
+                    id: 2,
+                    speed,
+                    ..pb::Unit::default()
+                }],
+                ..pb::Group::default()
+            })),
+        };
+        assert_eq!(shape(&with_speed(10.0)), shape(&with_speed(12.5)));
+        assert_ne!(shape(&with_speed(10.0)), shape(&with_speed(0.0)));
+    }
+
+    #[test]
+    fn a_new_flight_stamp_alone_does_not_change_the_shape() {
+        let with = |state: pb::FlightState, at: f64| pb::Entity {
+            kind: Some(pb::entity::Kind::Group(pb::Group {
+                id: 1,
+                units: vec![pb::Unit {
+                    id: 2,
+                    flight_state: state as i32,
+                    flight_state_at: Some(crate::convert::stamp(1, 1, 1, at, None)),
+                    ..pb::Unit::default()
+                }],
+                ..pb::Group::default()
+            })),
+        };
+        let air = pb::FlightState::Air;
+        assert_eq!(shape(&with(air, 1.0)), shape(&with(air, 9.0)));
+        assert_ne!(
+            shape(&with(air, 1.0)),
+            shape(&with(pb::FlightState::Ground, 1.0))
+        );
+    }
 
     /// A DCS that never answers: the store is the test's.
     struct Silent;

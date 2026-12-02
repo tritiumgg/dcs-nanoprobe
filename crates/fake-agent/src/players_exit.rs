@@ -13,7 +13,7 @@
 //! "detail":..}`. A `fail` ends the run after the probe removes what it
 //! added. The last line is `{"ev":"verdict","pass":B,...}`, and the exit status
 //! is 0 on a pass. No ucid is printed or written: a player is shown by the
-//! first eight hex digits of a keyed hash.
+//! first eight hex digits of a hash seeded at random for each run.
 //!
 //! # `--scenario functional`
 //!
@@ -93,13 +93,14 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use nanoprobe_sidecar::link::Config;
-use nanoprobe_sidecar::players::Keyring;
 use nanoprobe_sidecar::sim::wire::{Body, Command as WireCommand, Input, moderation};
 use nanoprobe_sidecar::sim::{RawRecord, SimAdapter};
 use nanoprobe_transport::codec::Lv;
 use nanoprobe_transport::layout::{flags, kind, lifecycle, result};
 use nanoprobe_transport::records::{CommandHeader, CommandResult};
 use serde_json::{Value, json};
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
 
 use crate::linksim::LinkSim;
 use crate::{arg, json_string, read_token};
@@ -167,6 +168,12 @@ fn lv_field<'a>(v: &'a Lv, key: &str) -> Option<&'a Lv> {
         Lv::String(s) if s == key.as_bytes() => Some(x),
         _ => None,
     })
+}
+
+/// Eight hex digits of a seeded hash of a ucid.
+fn tag_of(seed: &RandomState, ucid: &str) -> String {
+    let h = seed.hash_one(ucid);
+    format!("{:08x}", h as u32)
 }
 
 /// A string `lv` value as text.
@@ -334,7 +341,9 @@ struct Rig {
     sim: LinkSim,
     o: Opts,
     deadline: Instant,
-    keys: Keyring,
+    /// Seeds the tags: random for each run, so a tag names a player in one
+    /// report and means nothing in another.
+    tags: RandomState,
     epoch: Option<u64>,
     hello_flags: Option<u32>,
     next_seq: u64,
@@ -434,9 +443,10 @@ impl Rig {
         self.life = state;
     }
 
-    /// A player's tag: eight hex digits of a keyed hash of the ucid.
+    /// A player's tag: eight hex digits of a hash of the ucid under this
+    /// run's random seed. A report never holds a ucid.
     fn tag(&self, ucid: &str) -> String {
-        self.keys.key_of(ucid)[..8].to_owned()
+        tag_of(&self.tags, ucid)
     }
 
     fn check_deadline(&self, what: &str) -> Result<(), String> {
@@ -660,7 +670,7 @@ pub fn run(args: &[String]) -> Result<bool, String> {
     let mut r = Rig {
         sim: LinkSim::start(cfg, Default::default()),
         deadline: Instant::now() + Duration::from_secs(o.seconds),
-        keys: Keyring::generate(),
+        tags: RandomState::new(),
         epoch: None,
         hello_flags: None,
         next_seq: 1,
@@ -1931,10 +1941,13 @@ mod tests {
 
     #[test]
     fn a_tag_never_holds_the_ucid() {
-        let keys = Keyring::generate();
+        let (a, b) = (RandomState::new(), RandomState::new());
         let ucid = "0123456789abcdef0123456789abcdef";
-        let tag = keys.key_of(ucid)[..8].to_owned();
+        let tag = tag_of(&a, ucid);
         assert_eq!(tag.len(), 8);
         assert!(!ucid.contains(&tag));
+        assert_eq!(tag, tag_of(&a, ucid), "stable within a run");
+        assert_ne!(tag, tag_of(&a, "another-ucid"));
+        let _ = b;
     }
 }

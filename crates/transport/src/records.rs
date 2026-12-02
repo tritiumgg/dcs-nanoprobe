@@ -775,24 +775,55 @@ impl Positions {
     }
 }
 
-/// `VITALS`: a columnar batch of life. Every column has one entry per object.
+/// `VITALS`: a columnar batch of life and flight state. Every column has
+/// one entry per object.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Vitals {
     /// DCS object IDs.
     pub object: Vec<u64>,
     /// `getLife()`.
     pub life: Vec<f32>,
+    /// [`Vitals::AIR_READ`] and [`Vitals::AIR`].
+    pub flags: Vec<u8>,
 }
 
 impl Vitals {
-    /// The payload. The columns must have equal lengths; the row count is
-    /// the shortest, and a longer column is cut to it.
+    /// Flag bit 0: `inAir` was read for the row.
+    pub const AIR_READ: u8 = 1;
+    /// Flag bit 1: `inAir` returned true. Set only with [`Vitals::AIR_READ`].
+    pub const AIR: u8 = 2;
+
+    /// The flags of an `inAir` read: `None` when none was made.
+    pub fn flags_of(air: Option<bool>) -> u8 {
+        match air {
+            None => 0,
+            Some(false) => Self::AIR_READ,
+            Some(true) => Self::AIR_READ | Self::AIR,
+        }
+    }
+
+    /// What row `i`'s flags say of `inAir`: `None` when it was not read.
+    pub fn air(&self, i: usize) -> Option<bool> {
+        let f = self.flags.get(i).copied().unwrap_or(0);
+        (f & Self::AIR_READ != 0).then_some(f & Self::AIR != 0)
+    }
+
+    /// The payload. The columns must have equal lengths, which debug builds
+    /// assert; a release build writes the shortest column's count of rows.
     pub fn encode(&self) -> Vec<u8> {
-        let n = rows(&[self.object.len(), self.life.len()]);
+        debug_assert!(
+            self.object.len() == self.life.len() && self.life.len() == self.flags.len(),
+            "vitals columns differ: {} objects, {} lives, {} flags",
+            self.object.len(),
+            self.life.len(),
+            self.flags.len()
+        );
+        let n = rows(&[self.object.len(), self.life.len(), self.flags.len()]);
         let mut w = Writer::new();
         w.u32(n as u32).pad(4);
         self.object[..n].iter().for_each(|v| _ = w.u64(*v));
         self.life[..n].iter().for_each(|v| _ = w.f32(*v));
+        self.flags[..n].iter().for_each(|v| _ = w.u8(*v));
         w.finish()
     }
 
@@ -801,11 +832,13 @@ impl Vitals {
         let mut r = Reader::new(b);
         let n = r.u32()?;
         r.skip(4)?;
-        let all = columns(&mut r, n, 12)?;
-        let (object, life) = all.split_at(n as usize * 8);
+        let all = columns(&mut r, n, 13)?;
+        let (object, rest) = all.split_at(n as usize * 8);
+        let (life, flags) = rest.split_at(n as usize * 4);
         Ok(Vitals {
             object: u64_column(object),
             life: f32_column(life),
+            flags: flags.to_vec(),
         })
     }
 }
@@ -1718,9 +1751,18 @@ mod tests {
         let v = Vitals {
             object: vec![1, 2, 3],
             life: vec![1.0, 2.0, 3.0],
+            flags: vec![
+                0,
+                Vitals::flags_of(Some(false)),
+                Vitals::flags_of(Some(true)),
+            ],
         };
         let b = v.encode();
-        assert_eq!(b.len(), fixed("VITALS") + 3 * 12);
+        assert_eq!(b.len(), fixed("VITALS") + 3 * 13);
+        assert_eq!(
+            (0..3).map(|i| v.air(i)).collect::<Vec<_>>(),
+            vec![None, Some(false), Some(true)]
+        );
         assert_eq!(Vitals::decode(&b), Ok(v));
         truncations_fail(&b, Vitals::decode);
         assert_eq!(Vitals::default().encode().len(), fixed("VITALS"));

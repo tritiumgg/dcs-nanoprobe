@@ -10,6 +10,12 @@ use crate::store::DiskError;
 /// The layout version in `meta.format`.
 pub const FORMAT: u32 = 1;
 
+/// The `meta` key that says the bodies name players by ucid.
+pub const PLAYER_IDS: &str = "player_ids";
+
+/// The value of [`PLAYER_IDS`] in a file whose bodies name players by ucid.
+const UCID: &[u8] = b"ucid";
+
 /// The Protobuf package of the event bodies, in `meta.package`.
 pub const PACKAGE: &str = "nanoprobe.v1alpha1";
 
@@ -111,7 +117,13 @@ impl EventFile {
             // lock waits under the busy timeout.
             let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
             tx.execute_batch(TABLES)?;
+            // A file made now names players by ucid; one made before has no
+            // `player_ids` and is rewritten by `rewrite_bodies`.
+            let fresh = get_meta(&tx, "format")?.is_none();
             put_meta(&tx, "format", FORMAT.to_string().as_bytes())?;
+            if fresh {
+                put_meta(&tx, PLAYER_IDS, UCID)?;
+            }
             put_meta(&tx, "campaign_id", campaign.to_string().as_bytes())?;
             put_meta(&tx, "package", PACKAGE.as_bytes())?;
             tx.commit()?;
@@ -169,6 +181,55 @@ impl EventFile {
     /// The file.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Whether the bodies name players by ucid. A file made before they did
+    /// has to go through [`EventFile::rewrite_bodies`] first.
+    pub fn names_ucids(&self) -> Result<bool, DiskError> {
+        Ok(get_meta(&self.conn, PLAYER_IDS)?.as_deref() == Some(UCID))
+    }
+
+    /// Rewrite the committed bodies, `f` giving the new body of a row or
+    /// `None` to keep it, and mark the file as one whose bodies name players
+    /// by ucid, in one transaction: a failure changes nothing. Returns the
+    /// number of bodies changed.
+    pub fn rewrite_bodies(
+        &mut self,
+        f: &mut dyn FnMut(&[u8]) -> Option<Vec<u8>>,
+    ) -> Result<u64, DiskError> {
+        self.commit()?;
+        let tx = self.conn.transaction()?;
+        let mut changed = 0u64;
+        let mut bytes = self.bytes;
+        let mut from = 0i64;
+        loop {
+            let rows: Vec<(i64, Vec<u8>)> = {
+                let mut st = tx.prepare_cached(
+                    "SELECT seq, body FROM event WHERE seq > ?1 ORDER BY seq LIMIT 500",
+                )?;
+                st.query_map([from], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<_, _>>()?
+            };
+            let Some(last) = rows.last().map(|r| r.0) else {
+                break;
+            };
+            for (seq, body) in rows {
+                if let Some(new) = f(&body) {
+                    tx.execute(
+                        "UPDATE event SET body = ?1 WHERE seq = ?2",
+                        params![new, seq],
+                    )?;
+                    bytes = bytes.saturating_sub(body.len() as u64) + new.len() as u64;
+                    changed += 1;
+                }
+            }
+            from = last;
+        }
+        replace_meta(&tx, "bytes", bytes.to_string().as_bytes())?;
+        replace_meta(&tx, PLAYER_IDS, UCID)?;
+        tx.commit()?;
+        self.bytes = bytes;
+        Ok(changed)
     }
 
     /// The first sequence number held, committed or pending.
@@ -403,6 +464,22 @@ impl EventFile {
         let r = (|| {
             d.conn
                 .execute("DELETE FROM main.meta WHERE key = 'bytes'", [])?;
+            // A copy keeps the source's naming of players. A source rewritten
+            // since the last copy has other bodies for rows the copy holds, so
+            // the copy starts again.
+            let marker = |db: &str| -> Result<Option<Vec<u8>>, DiskError> {
+                Ok(d.conn
+                    .query_row(
+                        &format!("SELECT value FROM {db}.meta WHERE key = ?1"),
+                        [PLAYER_IDS],
+                        |r| r.get(0),
+                    )
+                    .optional()?)
+            };
+            let from_src = marker("src")?;
+            if from_src != marker("main")? {
+                d.conn.execute("DELETE FROM main.event", [])?;
+            }
             let newest: i64 =
                 d.conn
                     .query_row("SELECT coalesce(max(seq), 0) FROM main.event", [], |r| {
@@ -426,6 +503,12 @@ impl EventFile {
                 |r| r.get(0),
             )?;
             replace_meta(&tx, "bytes", bytes.to_string().as_bytes())?;
+            match &from_src {
+                Some(v) => replace_meta(&tx, PLAYER_IDS, v)?,
+                None => {
+                    tx.execute("DELETE FROM main.meta WHERE key = ?1", [PLAYER_IDS])?;
+                }
+            }
             tx.commit()?;
             Ok::<(), DiskError>(())
         })();
@@ -768,5 +851,70 @@ mod tests {
         f.retain(0, 0, 1_000, 600).expect("retain");
         EventFile::copy_into(&src, &dest, 1).expect("copy");
         assert_eq!(stored_bytes(&dest), (600, b"600".to_vec()));
+    }
+
+    /// A file made now names players by ucid; one made before has no mark,
+    /// and `rewrite_bodies` changes the bodies it is given and sets it, in
+    /// one transaction, with the byte count following.
+    #[test]
+    fn a_file_without_the_player_mark_is_rewritten_once_and_marked() {
+        let d = tempfile::tempdir().expect("dir");
+        let p = d.path().join("e.sqlite");
+        let mut f = EventFile::open(&p, 1).expect("open");
+        assert!(f.names_ucids().expect("mark"), "a new file is marked");
+        for seq in 1..=3 {
+            f.push(row(seq, seq, None));
+        }
+        f.commit().expect("commit");
+        drop(f);
+        Connection::open(&p)
+            .expect("conn")
+            .execute("DELETE FROM meta WHERE key = 'player_ids'", [])
+            .expect("unmark");
+        let mut f = EventFile::open(&p, 1).expect("open");
+        assert!(!f.names_ucids().expect("mark"), "an older file is not");
+        // Body 2 is replaced by a longer one, the others stay.
+        let n = f
+            .rewrite_bodies(&mut |b| (b == [2]).then(|| vec![9, 9, 9]))
+            .expect("rewrite");
+        assert_eq!(n, 1);
+        assert!(f.names_ucids().expect("mark"));
+        assert_eq!(f.bytes(), 5);
+        let rows = f.read_from(1, 10).expect("rows");
+        assert_eq!(
+            rows.iter().map(|r| r.body.clone()).collect::<Vec<_>>(),
+            vec![vec![1], vec![9, 9, 9], vec![3]]
+        );
+        drop(f);
+        assert_eq!(stored_bytes(&p), (5, b"5".to_vec()));
+        let f = EventFile::open(&p, 1).expect("reopen");
+        assert!(f.names_ucids().expect("mark"));
+    }
+
+    /// A copy carries the source's mark, and starts over when the source was
+    /// rewritten since the last copy, so no copy holds old bodies under a
+    /// new mark.
+    #[test]
+    fn a_copy_follows_the_mark_of_its_source() {
+        let d = tempfile::tempdir().expect("dir");
+        let src = d.path().join("e.sqlite");
+        let dest = d.path().join("copy.sqlite");
+        let mut f = EventFile::open(&src, 1).expect("open");
+        f.push(row(1, 1, None));
+        f.commit().expect("commit");
+        drop(f);
+        Connection::open(&src)
+            .expect("conn")
+            .execute("DELETE FROM meta WHERE key = 'player_ids'", [])
+            .expect("unmark");
+        EventFile::copy_into(&src, &dest, 1).expect("copy");
+        assert!(!EventFile::open(&dest, 1).unwrap().names_ucids().unwrap());
+        let mut f = EventFile::open(&src, 1).expect("open");
+        f.rewrite_bodies(&mut |_| Some(vec![7])).expect("rewrite");
+        drop(f);
+        EventFile::copy_into(&src, &dest, 1).expect("copy again");
+        let d = EventFile::open(&dest, 1).expect("dest");
+        assert!(d.names_ucids().unwrap());
+        assert_eq!(d.read_from(1, 10).unwrap()[0].body, vec![7]);
     }
 }

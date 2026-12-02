@@ -2133,6 +2133,7 @@ fn markers_of_an_adopted_group_are_removed_when_a_mission_load_ends_the_adoption
                 group: 90_002,
                 entity: 0,
                 group_entity: 0,
+                row: Default::default(),
             },
         )
         .expect("adopted");
@@ -2186,6 +2187,7 @@ fn an_adoption_of_an_earlier_scope_is_not_adopted_before_the_step_drops_it() {
                 group: 90_002,
                 entity: 0,
                 group_entity: 0,
+                row: Default::default(),
             },
         )
         .expect("adopted");
@@ -2229,6 +2231,7 @@ fn a_rebuilt_reconciler_removes_the_markers_of_an_adoption_that_ended() {
                     group: 90_002,
                     entity: 0,
                     group_entity: 0,
+                    row: Default::default(),
                 },
             )
             .expect("adopted");
@@ -2929,4 +2932,140 @@ fn a_ruin_spawned_before_a_revival_is_read_replaces_the_revived_object() {
         .map(|g| g.id)
         .collect();
     assert!(!dead.is_empty(), "a dead static holds its ruin");
+}
+
+/// An adapter that refuses every write after the first `ok` ones.
+struct FailAfter<'a> {
+    inner: &'a mut nanoprobe_sim_fake::FakeSim,
+    ok: usize,
+}
+
+impl nanoprobe_sidecar::sim::SimAdapter for FailAfter<'_> {
+    fn position_after(&self, opcode: u16, payload: &[u8]) -> u64 {
+        self.inner.position_after(opcode, payload)
+    }
+
+    fn send(
+        &mut self,
+        opcode: u16,
+        payload: &[u8],
+    ) -> Result<u64, nanoprobe_sidecar::sim::Detached> {
+        if self.ok == 0 {
+            return Err(nanoprobe_sidecar::sim::Detached);
+        }
+        self.ok -= 1;
+        self.inner.send(opcode, payload)
+    }
+
+    fn read(&mut self) -> Vec<nanoprobe_sidecar::sim::RawRecord> {
+        self.inner.read()
+    }
+
+    fn flush(&mut self) {
+        self.inner.flush()
+    }
+}
+
+/// The unit's `BIND` is written and the group's fails: the agent's next
+/// `OBJECT` carries the unit's entity and no group entity. The read-back
+/// gives the unit an adopted group, which the store holds and `entity_of`
+/// names, and the group's `BIND` follows.
+#[test]
+fn a_failed_group_bind_is_read_back_into_an_adopted_group() {
+    use nanoprobe_sidecar::ids::EntityId;
+    use nanoprobe_sidecar::players::Unmanaged;
+    use nanoprobe_sidecar::sim::SimAdapter as _;
+
+    let mut w = World::new(1, 0, LostPolicy::Report);
+    w.settle().unwrap();
+    let object = w.sim.birth_client_unit_in("m1", 90_002, "F-16C_50");
+    w.settle().unwrap();
+    let u = Unmanaged {
+        object,
+        group: 90_002,
+        entity: 0,
+        group_entity: 0,
+        row: Default::default(),
+    };
+    let mut cut = FailAfter {
+        inner: &mut w.sim,
+        ok: 1,
+    };
+    assert!(w.rec.adopt(&mut w.store, &mut cut, &u).is_none());
+    cut.flush();
+    for _ in 0..6 {
+        w.tick().unwrap();
+    }
+    w.settle().unwrap();
+    for _ in 0..4 {
+        w.tick().unwrap();
+    }
+    let (unit, group) = w.rec.entity_of(&w.store, object).expect("a binding");
+    assert_ne!(unit, 0);
+    assert_ne!(group, 0, "the unit has a group");
+    assert!(w.rec.is_adopted(&w.store, EntityId(group)));
+    assert!(w.store.is_adopted(EntityId(unit)));
+    assert_eq!(w.store.unit(EntityId(unit)).unwrap().group, EntityId(group));
+    assert_eq!(
+        w.rec.adopt(&mut w.store, &mut w.sim, &u),
+        Some((unit, group))
+    );
+    assert_eq!(w.sim.binding(object), (unit, group), "the group is bound");
+}
+
+/// After a restart, a unit with no DCS group is read back into the store
+/// group it was adopted in, and the marks pinned to that group survive.
+#[test]
+fn a_unit_with_no_dcs_group_keeps_its_store_group_after_a_restart() {
+    use nanoprobe_sidecar::ids::EntityId;
+    use nanoprobe_sidecar::players::Unmanaged;
+    use nanoprobe_sidecar::store::{MarkerSpec, scope};
+
+    let mut w = World::new(1, 0, LostPolicy::Report);
+    w.settle().unwrap();
+    let object = w.sim.birth_client_unit_in("m1", 0, "F-16C_50");
+    w.settle().unwrap();
+    let (unit, group) = w
+        .rec
+        .adopt(
+            &mut w.store,
+            &mut w.sim,
+            &Unmanaged {
+                object,
+                group: 0,
+                entity: 0,
+                group_entity: 0,
+                row: Default::default(),
+            },
+        )
+        .expect("adopted");
+    assert_ne!(group, 0);
+    let (menu, _) = w
+        .store
+        .put_marker(
+            EntityId(0),
+            scope::GROUP,
+            group,
+            MarkerSpec::MenuItem {
+                parent: EntityId(0),
+                submenu: true,
+                text: "m".into(),
+            },
+        )
+        .unwrap();
+    w.tick().unwrap();
+    w.tick().unwrap();
+    assert!(!w.store.marker(menu).unwrap().removed);
+
+    w.rec = nanoprobe_sidecar::reconciler::Reconciler::new(
+        nanoprobe_sidecar::reconciler::Config {
+            on_lost: LostPolicy::Report,
+            ..Default::default()
+        },
+        &w.store,
+    );
+    w.settle().unwrap();
+    assert_eq!(w.rec.entity_of(&w.store, object), Some((unit, group)));
+    assert!(w.rec.is_adopted(&w.store, EntityId(group)));
+    assert!(!w.store.marker(menu).unwrap().removed, "the mark survives");
 }

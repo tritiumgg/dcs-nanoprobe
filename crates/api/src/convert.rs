@@ -11,7 +11,8 @@ use nanoprobe_sidecar::intents::{Intent, Waypoint};
 use nanoprobe_sidecar::lifecycle::State;
 use nanoprobe_sidecar::store::drawing::{self, DrawingShape};
 use nanoprobe_sidecar::store::{
-    Group, Kind, Loadout, Marker, MarkerSpec, Point, ReadStamp, RemoveCause, Store, Unit, scope,
+    Flight, Group, Kind, Loadout, Marker, MarkerSpec, Point, ReadStamp, RemoveCause, Store, Unit,
+    scope,
 };
 use nanoprobe_transport::codec::Lv;
 use nanoprobe_transport::records::Ammo;
@@ -92,6 +93,9 @@ pub fn state(s: State) -> EntityState {
         State::Dead => EntityState::Dead,
         State::Lost => EntityState::Lost,
         State::Unspawnable => EntityState::Unspawnable,
+        // An adopted group is live while it is adopted (spec/world.md,
+        // "Adopted entities").
+        State::Adopted => EntityState::Live,
     }
 }
 
@@ -205,9 +209,9 @@ pub fn stamp(
     }
 }
 
-/// The API's read of a unit's ammunition: its cause and stamps.
-pub fn ammo_read(l: &Loadout) -> pb::AmmoRead {
-    let wall = std::time::Duration::try_from_secs_f64(l.read.wall_s)
+/// The API stamp of a store read.
+pub fn read_stamp(r: &ReadStamp) -> pb::Stamp {
+    let wall = std::time::Duration::try_from_secs_f64(r.wall_s)
         .ok()
         .and_then(|d| {
             Some(prost_types::Timestamp {
@@ -215,19 +219,40 @@ pub fn ammo_read(l: &Loadout) -> pb::AmmoRead {
                 nanos: i32::try_from(d.subsec_nanos()).ok()?,
             })
         });
+    stamp(r.agent_boot, r.mission_gen, r.frame, r.model_time, wall)
+}
+
+/// The API's flight state of a unit and when it was known.
+fn flight_state(u: &Unit) -> (pb::FlightState, Option<pb::Stamp>) {
+    match &u.sampled.flight {
+        Some((Flight::Air, at)) => (pb::FlightState::Air, Some(read_stamp(at))),
+        Some((Flight::Ground, at)) => (pb::FlightState::Ground, Some(read_stamp(at))),
+        None => (pb::FlightState::Unspecified, None),
+    }
+}
+
+/// A unit's last known state, as a world event carries it (spec/world.md,
+/// "Events and the store").
+pub fn snapshot(u: &Unit, theater: &str) -> pb::UnitSnapshot {
+    let (flight, at) = flight_state(u);
+    pb::UnitSnapshot {
+        position: u.sampled.at.map(|_| position(theater, u.state.at)),
+        sampled: u.sampled.at.as_ref().map(read_stamp),
+        speed: u.sampled.speed,
+        flight_state: flight as i32,
+        flight_state_at: at,
+    }
+}
+
+/// The API's read of a unit's ammunition: its cause and stamps.
+pub fn ammo_read(l: &Loadout) -> pb::AmmoRead {
     pb::AmmoRead {
         cause: match l.cause {
             1 => pb::AmmoReadCause::Birth,
             2 => pb::AmmoReadCause::Takeoff,
             _ => pb::AmmoReadCause::Unspecified,
         } as i32,
-        read: Some(stamp(
-            l.read.agent_boot,
-            l.read.mission_gen,
-            l.read.frame,
-            l.read.model_time,
-            wall,
-        )),
+        read: Some(read_stamp(&l.read)),
     }
 }
 
@@ -260,6 +285,10 @@ fn unit(u: &Unit, theater: &str) -> pb::Unit {
         } else {
             pb::UnitLeft::Unspecified
         } as i32,
+        speed: u.sampled.speed,
+        sampled: u.sampled.at.as_ref().map(read_stamp),
+        flight_state: flight_state(u).0 as i32,
+        flight_state_at: flight_state(u).1,
         ..pb::Unit::default()
     }
 }
@@ -303,7 +332,7 @@ pub fn entity(store: &Store, g: &Group) -> pb::Entity {
         Kind::Group => entity::Kind::Group(pb::Group {
             id: g.id.0,
             label: g.label.clone(),
-            managed: true,
+            managed: g.state != State::Adopted,
             state: state(g.state) as i32,
             coalition: coalition(store, g),
             country: g.country,
@@ -425,8 +454,20 @@ pub fn removal_cause(c: Option<RemoveCause>) -> pb::RemovalCause {
     match c {
         Some(RemoveCause::Expired) => pb::RemovalCause::Expired,
         Some(RemoveCause::Evicted) => pb::RemovalCause::Evicted,
-        _ => pb::RemovalCause::Controller,
+        Some(RemoveCause::AdoptionEnded) => pb::RemovalCause::AdoptionEnded,
+        Some(RemoveCause::Controller) | None => pb::RemovalCause::Controller,
     }
+}
+
+/// Why a removed group or static was removed.
+pub fn group_removal_cause(g: &Group) -> pb::RemovalCause {
+    removal_cause(Some(if g.state == State::Adopted {
+        RemoveCause::AdoptionEnded
+    } else if g.expired {
+        RemoveCause::Expired
+    } else {
+        RemoveCause::Controller
+    }))
 }
 
 /// The further DCS keys of a group, unit or static, as the API shows them.
@@ -442,6 +483,8 @@ pub struct Filter {
     marks: bool,
     drawings: bool,
     coalitions: Vec<i32>,
+    /// Leave adopted groups out.
+    managed_only: bool,
     area: Option<(String, f64, f64, f64)>,
     /// Marks and drawings only in these markup groups, "" for none.
     markup_groups: Option<Vec<String>>,
@@ -507,6 +550,7 @@ impl Filter {
             marks,
             drawings,
             coalitions: f.coalitions,
+            managed_only: f.managed_only,
             area,
             markup_groups: (!f.markup_groups.is_empty()).then_some(f.markup_groups),
         })
@@ -522,6 +566,7 @@ impl Filter {
         };
         kind_ok
             && !g.removed
+            && !(self.managed_only && g.state == State::Adopted)
             && (self.coalitions.is_empty() || self.coalitions.contains(&coalition(store, g)))
     }
 
