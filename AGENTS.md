@@ -89,7 +89,7 @@ Writing a controller: read `docs/controller-guide.md`. Running a server: read
 |---|---|
 | Once per checkout | `mise install`, then `mise run setup` (the secret-scanner hook) |
 | Before `mise run check` | `cargo fmt --all`, then the tests of the crates you changed |
-| Before every commit | `mise run check`: what CI runs on the host |
+| Before every commit | `mise run check`: what CI runs on the host. Skip it for a commit that changes only documentation, or only development tools no release carries (`lua/experiments/`, `crates/xtask`, results) |
 | After a change to a file the DLL build reads (`crates/agent`, `crates/agent-link`, `crates/transport`, `vendor/lua`, the workspace `Cargo.toml` and `Cargo.lock`, the toolchain) | `mise run dll`: cross-builds the DLL and checks its imports, exports and entry-point shape |
 | After a change to `proto/` | `mise run proto`: Buf lint, the breaking check, generated code current |
 | After a change to the transport tables in `spec/transport.md` | `mise run spec`: rewrites `spec/transport.golden` |
