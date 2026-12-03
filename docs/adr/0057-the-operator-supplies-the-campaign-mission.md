@@ -88,11 +88,14 @@ country, so their side follows it.
 **The campaign clock is DCS's.** The clock is the start in the running generation of
 the campaign's mission plus that generation's model time, counted from each new
 generation, not from each agent boot. Every load the sidecar builds carries the clock as
-its start. While the campaign's mission does not run, the clock is the record's. When a
-restart of the campaign's mission (the same play copy, or the operator's own file loaded
-right after it) starts at a time other than the clock reached, earlier or later, the
-sidecar records it in an event and a health reason, and the next load carries the clock
-as it is then; the time an earlier start set back is not recovered.
+its start. While the campaign's mission does not run, the clock is the record's. When the
+running play copy is restarted, it starts at its own start, earlier than the clock
+reached; the sidecar records it in an event and a health reason, and the next load
+carries the clock as it is then. The time the restart set back is not recovered. No
+record carries the start a generation runs with, so the sidecar takes the running play
+copy's start for a restart: the operator's own file loaded right after the campaign's
+mission is read as a restart of the play copy, and a later start than the clock reached
+is not detected.
 
 **Owners and stocks are restored to their last known values.** The store keeps the last
 sampled owner and inventory of every airbase, written at the checkpoint as positions
@@ -136,8 +139,9 @@ Rejected:
 - While the sidecar is down after a DCS restart, the boot mission runs with no work done;
   the load comes at the sidecar's first attach, however late.
 - An administrator's restart of the running mission inside DCS (or of the operator's own
-  file right after it) starts the clock at that start, earlier or later than the clock
-  reached; the event and the health reason say so.
+  file right after it, read as the same) starts the clock at the play copy's start,
+  earlier than the clock reached; the event and the health reason say so. A later start
+  is not detected.
 - Operators edit their file freely; an edit that breaks a check is reported and not used.
 - The sidecar writes only `.nanoprobe/` in the operator's folder.
 - A backup and an export carry the last good copy with the campaign's parameters.
@@ -145,8 +149,16 @@ Rejected:
 - `CreateCampaign` changes, `SetCampaignTemplate` goes, and `SetNextMission` becomes
   `UpdateMission`: a schema break, logged in `proto/BREAKING.md`. The store encoding
   changes for the last good copy and the airbase states.
-- UNVERIFIED, to check before or in the code step: the `forcedOptions` key names the
-  Mission Editor writes; whether DCS spawns a group of a country that is in no
-  coalition; whether a server browser shows the folder of the loaded mission; whether a
-  country can change side without a load; whether another process can read the `.miz`
-  DCS runs (the build falls back to the last good copy if it cannot).
+- The restore of an airbase's stock skips an aircraft kind whose sample lists no aircraft,
+  because that reads as unlimited. An airport whose `dynamic_spawn` is on has a limited,
+  empty aircraft stock in the play copy, so its last known aircraft are not restored;
+  the controller sets them with `SetWarehouseStock` after a load. The reconciler reads
+  only samples, and the airport number the build writes is not known to equal the name a
+  sample carries (UNVERIFIED).
+- ED-CODE: the `forcedOptions` key names the Mission Editor writes (`spec/persistence.md`).
+  LIVE under Wine: another process can read the `.miz` DCS runs
+  (`docs/results/2026-12-03-campaign-mission-live.md`, section 6); Windows is UNVERIFIED.
+  The build falls back to the last good copy if it cannot read it.
+- UNVERIFIED: whether DCS spawns a group of a country that is in no coalition; whether a
+  server browser shows the folder of the loaded mission; whether a country can change
+  side without a load.

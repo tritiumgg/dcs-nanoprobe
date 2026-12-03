@@ -560,17 +560,17 @@ fn owner(_root: &Path, _report: &mut Report) {}
 
 /// The mission folder in the profile, the one spec/config.md suggests for
 /// `[missions] dir`.
-pub const MISSIONS: &str = "nanoprobe/missions";
+pub const MISSIONS: &str = "Missions/nanoprobe";
 
-/// What doctor checks of the mission folder, which holds the per-map
-/// templates the administrator saves (`<theater>.miz`).
+/// What doctor checks of the mission folder, which holds the operators'
+/// mission files (`.miz`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Missions {
     /// `--missions`: the folder the sidecar's `[missions] dir` names, as
     /// this machine sees it. Without it, [`MISSIONS`] in the profile.
     pub dir: Option<PathBuf>,
-    /// `--theater`, once per theater: a template that must be there.
-    pub theaters: Vec<String>,
+    /// `--mission`, once per file: a mission file that must be there.
+    pub names: Vec<String>,
     /// `--sidecar-config`: the sidecar's `sidecar.toml`, on a machine that
     /// sees the paths in it as the sidecar does.
     pub sidecar_config: Option<PathBuf>,
@@ -632,7 +632,7 @@ fn sidecar_config(root: &Path, missions: &Missions, report: &mut Report) -> Opti
         used.dir = file.missions.dir;
         if used.dir.is_none() {
             report.note(
-                "[missions] dir is empty: no campaign can be activated or reloaded, and the per-map templates are not checked",
+                "[missions] dir is empty: no campaign can be activated or reloaded, and the mission files are not checked",
             );
             template_dirs(&used.template_dirs, report);
             return None;
@@ -697,12 +697,12 @@ fn writers(_meta: &std::fs::Metadata) -> Writers {
     Writers::Owner
 }
 
-/// The per-map templates: each `<theater>.miz` in the mission folder must
-/// be one the sidecar can write a shell from, the folder must hold at least
-/// one, and each theater named with `--theater` must have one. Without
-/// `--missions` and with no [`MISSIONS`] folder in the profile, the sidecar
-/// keeps its missions elsewhere, and only a note says so.
-pub fn templates(root: &Path, missions: &Missions, report: &mut Report) {
+/// The mission files in the mission folder: each `.miz` must pass the file
+/// checks of the last good copy (spec/persistence.md), and each name given
+/// with `--mission` must be there. Without `--missions` and with no
+/// [`MISSIONS`] folder in the profile, the sidecar keeps its missions
+/// elsewhere, and only a note says so.
+pub fn mission_files(root: &Path, missions: &Missions, report: &mut Report) {
     let dir = missions.dir.clone().unwrap_or_else(|| root.join(MISSIONS));
     let shown = dir.display();
     let entries = match std::fs::read_dir(&dir) {
@@ -710,10 +710,10 @@ pub fn templates(root: &Path, missions: &Missions, report: &mut Report) {
         Err(e)
             if e.kind() == std::io::ErrorKind::NotFound
                 && missions.dir.is_none()
-                && missions.theaters.is_empty() =>
+                && missions.names.is_empty() =>
         {
             report.note(format!(
-                "no {MISSIONS} folder: name the sidecar's [missions] dir with --missions to check its per-map templates"
+                "no {MISSIONS} folder: name the sidecar's [missions] dir with --missions to check its mission files"
             ));
             return;
         }
@@ -726,64 +726,66 @@ pub fn templates(root: &Path, missions: &Missions, report: &mut Report) {
         .flatten()
         .filter(|e| e.path().is_file())
         .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.ends_with(".miz"))
         .collect();
     names.sort();
     let mut good = Vec::new();
-    let mut present = Vec::new();
     for name in &names {
-        let Some(theater) = name.strip_suffix(".miz") else {
-            continue;
-        };
-        if !is_theater_name(theater) {
+        if !is_mission_name(name) {
             report.note(format!(
-                "{name} in {shown}: not a theater name, so the sidecar never reads it"
+                "{name} in {shown}: the sidecar allows no campaign to name this file (spec/config.md, [missions] dir)"
             ));
             continue;
         }
-        present.push(theater);
-        let bytes = match std::fs::read(dir.join(name)) {
+        let bytes = match read_limited(&dir.join(name)) {
             Ok(bytes) => bytes,
             Err(e) => {
-                report.fail(format!("cannot read the template {name} in {shown}: {e}"));
+                report.fail(format!(
+                    "cannot read the mission file {name} in {shown}: {e}"
+                ));
                 continue;
             }
         };
-        // A mission of another map: renaming fixes it, saving again does not.
-        if let Ok(other) = shell::theatre(&bytes)
-            && other != theater
-        {
-            report.fail(format!(
-                "the template {name} in {shown} is a mission of {other:?}: name it {other}.miz, or save a {theater} mission as {name}"
-            ));
-            continue;
-        }
-        match shell::check(&bytes, theater) {
-            Ok(()) => good.push(theater),
+        match shell::check_file(&bytes) {
+            Ok(theater) => good.push(format!("{name} ({theater})")),
             Err(e) => report.fail(format!(
-                "the template {name} in {shown}: {e}; save it again in the Mission Editor"
+                "the mission file {name} in {shown} {e}; save it again in the Mission Editor"
             )),
         }
     }
     if !good.is_empty() {
-        report.ok(format!("per-map templates in {shown}: {}", good.join(", ")));
+        report.ok(format!("mission files in {shown}: {}", good.join(", ")));
     }
-    for theater in &missions.theaters {
-        if !present.contains(&theater.as_str()) {
+    for name in &missions.names {
+        if !names.contains(name) {
             report.fail(format!(
-                "no per-map template for {theater}: a campaign without its own template for {theater} cannot be activated or reloaded on it; save one in the Mission Editor as {theater}.miz in {shown}"
+                "no mission file {name} in {shown}: a campaign cannot name it"
             ));
         }
     }
-    if present.is_empty() && missions.theaters.is_empty() {
-        report.fail(format!(
-            "no per-map template in {shown}: a campaign without its own template for its map cannot be activated or reloaded; save one per map in the Mission Editor as <theater>.miz"
+    if names.is_empty() && missions.names.is_empty() {
+        report.note(format!(
+            "no .miz file in {shown}: save the campaign's mission there from the Mission Editor"
         ));
     }
 }
 
-/// Whether `theater` can name a per-map template (spec/config.md).
-pub fn is_theater_name(theater: &str) -> bool {
-    shell::is_theater_name(theater)
+/// At most 16 MiB and a byte of `path`, so a larger file fails the size
+/// check.
+fn read_limited(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut out = Vec::new();
+    std::fs::File::open(path)?
+        .take(shell::TEMPLATE_MAX as u64 + 1)
+        .read_to_end(&mut out)?;
+    Ok(out)
+}
+
+/// Whether `name` can name a campaign's mission file (spec/config.md): 1 to
+/// 128 bytes of `A`-`Z`, `a`-`z`, `0`-`9`, `_`, `-`, `.` and space, ending in
+/// `.miz`, not starting with `.`.
+pub fn is_mission_name(name: &str) -> bool {
+    nanoprobe_sidecar::shell::copy::is_file_name(name)
 }
 
 /// Run doctor on every target. Returns the exit code: 0 when nothing
@@ -819,7 +821,7 @@ pub fn run(
         }
         let mut report = check(found);
         if let Some(used) = sidecar_config(&found.path, missions, &mut report) {
-            templates(&found.path, &used, &mut report);
+            mission_files(&found.path, &used, &mut report);
             template_dirs(&used.template_dirs, &mut report);
         }
         failed |= report.failed();

@@ -265,7 +265,7 @@ pub fn drive(
     let mut api = Api::connect(endpoint, token)?;
     let generation = api.status()?.now.map_or(0, |n| n.mission_generation);
     println!("== saved-files: a campaign on Caucasus");
-    let c = api.create("saved-files-live", &["Caucasus"], true)?;
+    let c = api.create("saved-files-live", "Caucasus.miz", true)?;
     loaded(run, &mut api, "Caucasus", generation)?;
 
     println!("== saved-files: the static template {}", saved.stm);

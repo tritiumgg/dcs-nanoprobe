@@ -144,26 +144,31 @@ mod tests {
         let record = CampaignRecord {
             name: "c".into(),
             state: CampaignState::Suspended,
-            theaters: vec!["Caucasus".into()],
             theater: "Caucasus".into(),
+            mission_file: "Caucasus.miz".into(),
             clock_ms: None,
             created_ms: 1,
             component_schemas: Default::default(),
             outcome: None,
         };
         let mut s = c.create(CampaignId(3), record).expect("create");
-        // The campaign's own template is in the store, so the backup holds
-        // it and the restore brings it back.
-        s.set_template("Caucasus", Some(b"miz".to_vec()));
+        // The last good copy is in the store, so the backup holds it and the
+        // restore brings it back.
+        s.set_last_good(Some(nanoprobe_sidecar::store::LastGood::new(
+            b"miz".to_vec(),
+            5,
+        )));
         s.commit().expect("commit");
         c.backup(CampaignId(3), 1, s.revision(), BackupReason::Manual)
             .expect("backup");
-        s.set_template("Caucasus", None);
+        s.set_last_good(None);
         s.commit().expect("commit");
         s.close().expect("close");
-        let template =
-            || nanoprobe_sidecar::store::template_of(&c.store_path(CampaignId(3)), "Caucasus");
-        assert_eq!(template().expect("read"), None);
+        let last_good = || {
+            nanoprobe_sidecar::store::last_good_of(&c.store_path(CampaignId(3)))
+                .map(|g| g.map(|g| g.body))
+        };
+        assert_eq!(last_good().expect("read"), None);
         drop(s);
         let o = Options {
             store: d.path().to_path_buf(),
@@ -183,6 +188,6 @@ mod tests {
             String::from_utf8_lossy(&err)
         );
         assert!(String::from_utf8_lossy(&out).contains("restored backup 1 of campaign 3"));
-        assert_eq!(template().expect("read").as_deref(), Some(&b"miz"[..]));
+        assert_eq!(last_good().expect("read").as_deref(), Some(&b"miz"[..]));
     }
 }

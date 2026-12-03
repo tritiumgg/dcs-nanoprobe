@@ -38,8 +38,8 @@ fn record() -> CampaignRecord {
     CampaignRecord {
         name: "no temp".into(),
         state: CampaignState::Active,
-        theaters: vec![THEATER.into()],
         theater: THEATER.into(),
+        mission_file: "Caucasus.miz".into(),
         clock_ms: Some(START_MS as i64),
         created_ms: START_MS,
         component_schemas: BTreeMap::new(),

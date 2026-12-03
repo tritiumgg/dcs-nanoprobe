@@ -19,7 +19,9 @@ service CampaignService {
   rpc CreateCampaign(CreateCampaignRequest) returns (CreateCampaignResponse);
   rpc ListCampaigns(ListCampaignsRequest) returns (ListCampaignsResponse);
   rpc GetCampaign(GetCampaignRequest) returns (GetCampaignResponse);
-  // Load the campaign's shell and restore it. Suspends the active one first.
+  // Build the campaign's play copy, load it and restore the campaign.
+  // Suspends the active one first (spec/persistence.md, "The campaign's
+  // mission").
   rpc ActivateCampaign(ActivateCampaignRequest) returns (ActivateCampaignResponse);
   // Capture, checkpoint and close the store. DCS keeps running unmanaged.
   rpc SuspendCampaign(SuspendCampaignRequest) returns (SuspendCampaignResponse);
@@ -37,13 +39,6 @@ service CampaignService {
   rpc BackupCampaign(BackupCampaignRequest) returns (BackupCampaignResponse);
   // The backups kept, oldest first. Needs no lease.
   rpc ListCampaignBackups(ListCampaignBackupsRequest) returns (ListCampaignBackupsResponse);
-  // Set or remove the campaign's own template for one of its theaters: a
-  // mission saved in the Mission Editor, used in place of the shared one in
-  // [missions] dir. Its units stay unmanaged. The sidecar copies the file
-  // into the campaign's store when the call is made, so a backup or a copy
-  // of the campaign carries it, and a later edit of the file takes effect
-  // when the template is set again.
-  rpc SetCampaignTemplate(SetCampaignTemplateRequest) returns (SetCampaignTemplateResponse);
 }
 
 enum CampaignState {
@@ -57,10 +52,6 @@ message Campaign {
   uint64 id = 1;
   string name = 2;
   CampaignState state = 3;
-  // The maps the campaign uses.
-  repeated string theaters = 4;
-  // The one loaded now, empty unless active.
-  string loaded_theater = 5;
   // The campaign's date and time. For the active campaign: the date and
   // start time its running mission was written with, plus the model time
   // since. For another, or the active one while no mission of its own runs:
@@ -76,8 +67,27 @@ message Campaign {
   google.protobuf.Struct outcome = 10;
   // The last checkpoint written to the store, absent before the first.
   CheckpointInfo last_checkpoint = 11;
-  // The theaters the campaign has its own template for.
-  repeated string templates = 12;
+  reserved 4, 5, 12;
+  reserved "theaters", "loaded_theater", "templates";
+  // The campaign's theater: the mission file's `theatre`, for the
+  // campaign's whole life (spec/persistence.md, "The campaign's mission").
+  string theater = 13;
+  // The operator's mission file, by its file name in [missions] dir.
+  string mission_file = 14;
+  // The last version of the operator's file that passed the checks and
+  // that the campaign's play copies are built from; absent when the
+  // campaign holds none (spec/persistence.md, "The last good copy").
+  MissionSource last_good = 15;
+}
+
+// A version of the operator's mission file.
+message MissionSource {
+  // When the sidecar read it.
+  google.protobuf.Timestamp read = 1;
+  // SHA-256 of the file's bytes.
+  bytes sha256 = 2;
+  // The file's size in bytes.
+  uint64 size = 3;
 }
 
 // A checkpoint of the observed state (spec/persistence.md, "Writes").
@@ -115,9 +125,13 @@ message Backup {
 message CreateCampaignRequest {
   Lease lease = 1;
   string name = 2;
-  repeated string theaters = 3;
-  // The theater to load first.
-  string first_theater = 4;
+  // The campaign's mission: the file name in [missions] dir, a plain `.miz`
+  // name (spec/config.md). The file's `theatre` is the campaign's theater.
+  string mission_file = 8;
+  reserved 3, 4;
+  reserved "theaters", "first_theater";
+  // The campaign's date and time. Absent takes the file's date and start
+  // time.
   google.protobuf.Timestamp clock = 5;
   // Activate it once created. Otherwise it starts suspended, and the first
   // specs are written to it by its ID before it is activated.
@@ -209,22 +223,4 @@ message ListCampaignBackupsRequest {
 
 message ListCampaignBackupsResponse {
   repeated Backup backups = 1;
-}
-
-message SetCampaignTemplateRequest {
-  Write write = 1;
-  // One of the campaign's theaters; the template's `theatre` member must
-  // name it exactly.
-  string theater = 2;
-  // The .miz file, at most 16 MiB, as the sidecar opens it: an absolute
-  // path that resolves, after symbolic links and `..`, to a file inside a
-  // folder that [missions] template_dirs lists (spec/config.md). Empty
-  // removes the campaign's template.
-  string path = 4;
-  reserved 3;
-  reserved "miz";
-}
-
-message SetCampaignTemplateResponse {
-  Campaign campaign = 1;
 }

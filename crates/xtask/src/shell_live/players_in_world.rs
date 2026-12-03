@@ -2,9 +2,10 @@
 //! service and flight state on a running DCS (spec/world.md, "Adopted
 //! entities" and "Flight state"; ADR 0056).
 //!
-//! The run makes a test template from the committed Caucasus one with two
-//! blue TF-51D client slots (`crate::miz_clients`): one in the air, one on
-//! the ground at Kutaisi. It activates a campaign with that template, then:
+//! The run saves a test mission file in the mission folder, made from the
+//! committed Caucasus mission with two blue TF-51D client slots
+//! (`crate::miz_clients`): one in the air, one on the ground at Kutaisi. It
+//! activates a campaign that names that file, then:
 //!
 //! 1. `ai`: three managed AI groups, given DCS tasks directly in the mission
 //!    scripting environment, since the API has no landing order: a UH-1H
@@ -80,7 +81,7 @@ pub fn drive(
     v["dcs_log"] = stopped.unwrap_or_else(|e| json!({ "error": e }));
     let removed = run
         .profile()
-        .remove_file(&format!("{}/own/{FILE}", crate::sidecar::MISSIONS_DIR));
+        .remove_file(&format!("{}/{FILE}", crate::sidecar::MISSIONS_DIR));
     v["template_removed"] = json!(removed.is_ok());
     if let Err(e) = &out {
         v["error"] = json!(e);
@@ -171,19 +172,8 @@ fn steps(
             ..crate::miz::Changes::default()
         },
     )?;
-    run.profile().write(
-        &format!("{}/own/{FILE}", crate::sidecar::MISSIONS_DIR),
-        &template,
-    )?;
-    let c = api.create("players-in-world-live", &["Caucasus"], false)?;
-    let req = pb::SetCampaignTemplateRequest {
-        write: api.write("template", c),
-        theater: "Caucasus".into(),
-        path: run.template_path(FILE),
-    };
-    api.rt
-        .block_on(api.campaigns.set_campaign_template(req))
-        .map_err(status_text("SetCampaignTemplate"))?;
+    let file = mission_file(run, FILE, &template)?;
+    let c = api.create("players-in-world-live", &file, false)?;
     let req = pb::ActivateCampaignRequest {
         lease: api.lease.clone(),
         campaign_id: c,

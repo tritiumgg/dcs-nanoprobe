@@ -482,6 +482,19 @@ impl Target for LiveTarget<'_> {
         THEATER.into()
     }
 
+    fn mission_file(&mut self, name: &str) -> Result<String, String> {
+        let file = format!("{THEATER}.{name}.miz");
+        let bytes = self
+            .run
+            .remote
+            .read(&format!("{MISSIONS_DIR}/{THEATER}.miz"))?
+            .ok_or("the mission file is not in the mission folder")?;
+        self.run
+            .remote
+            .write(&format!("{MISSIONS_DIR}/{file}"), &bytes)?;
+        Ok(file)
+    }
+
     fn endpoint(&self) -> String {
         format!("http://127.0.0.1:{}", self.local)
     }
@@ -1139,6 +1152,12 @@ impl Drop for FakeTarget {
 impl Target for FakeTarget {
     fn theater(&self) -> String {
         THEATER.into()
+    }
+
+    /// The fake sidecar has no mission folder: a name is enough, and the
+    /// theater is the part before its first dot.
+    fn mission_file(&mut self, name: &str) -> Result<String, String> {
+        Ok(format!("{THEATER}.{name}.miz"))
     }
 
     fn endpoint(&self) -> String {

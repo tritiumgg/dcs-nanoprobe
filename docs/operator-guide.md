@@ -90,7 +90,7 @@ attach. Low disk space (`store_space_low`), failed backups (`backup_error`) and 
 mark IDs left (`dcs_ids_low`) are reported apart and never change the verdict or the
 exit code. Do not restart DCS for them.
 
-The status also reports the active campaign's mission apart from the verdict: whether it
+The status also reports the active campaign's mission (`campaign_mission`) apart from the verdict: whether it
 runs, the file name DCS reports, and the reasons that hold now (`load_owed`,
 `load_failed`, `other_mission`, `copy_held`, `file_rejected`, `clock_rewound`). They
 never change the verdict or the exit code ([spec/errors.md](../spec/errors.md), "The
@@ -102,15 +102,16 @@ destroys and sets nothing in DCS.
   restart DCS.
 - `other_mission`: someone loaded another mission. A `Reload`, an activation or the
   next DCS start brings the campaign back.
-- `copy_held`: close whatever holds the `.nanoprobe/` copy, such as a Mission Editor
+- `copy_held` (`copy_error` has the operating system's error): close whatever holds the `.nanoprobe/` copy, such as a Mission Editor
   that opened it. The write retries each second.
 - `file_rejected`: fix the file and save it ([campaign-missions.md](campaign-missions.md)).
   For `names no mission file`, or a file that would not fit in the store, finish the
   campaign and create one that names a file that fits.
-- `clock_rewound`: the campaign's mission was restarted in DCS, or your own file was
-  loaded right after it, with a start that differs from the campaign clock; the clock
-  now follows that start. Nothing to fix; the next `Reload` carries the clock as it is
-  then.
+- `clock_rewound`: the campaign's mission was restarted in DCS (or your own file was
+  loaded right after it, which the sidecar reads the same way), so it started at the play
+  copy's start, earlier than the campaign clock; the clock now follows that start.
+  Nothing to fix; the next `Reload` carries the clock as it is then. A restart that
+  begins later than the clock reached is not detected.
 
 A watchdog may restart DCS on `hung` or `gone`. That policy is yours.
 

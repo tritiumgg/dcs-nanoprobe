@@ -1,21 +1,21 @@
 //! `sidecar <name> --part shell [--template FILE]`: the S19 live test. It
-//! runs on the sidecar `--part hello` starts, with the two committed
-//! templates as `[missions] dir`'s `Caucasus.miz` and `Afghanistan.miz`, and
-//! drives the API from here. In order:
+//! runs on the sidecar `--part hello` starts, with the committed Caucasus
+//! mission as `[missions] dir`'s `Caucasus.miz`, and drives the API from
+//! here. Each campaign names a mission file of its own in that folder. In
+//! order:
 //!
-//! 1. `reload`: a campaign on both theaters with a group on Caucasus; a
-//!    `SetNextMission` with a start and a weather of its own and a `Reload`:
-//!    the new mission's `env.mission` shows both;
-//! 2. `theaters`: reloads to Afghanistan (a group put there), Caucasus and
-//!    Afghanistan again: each time the other map's group is virtual and the
-//!    loaded map's is live;
-//! 3. `own_template`: with `--template FILE`, a second campaign with that
-//!    mission as its own Caucasus template and dynamic spawn on one airport:
-//!    the shell DCS loads keeps every member of the template but the runtime
-//!    fields, sets the airport's `dynamicSpawn`, and its zones and trigger
-//!    rules are in `env.mission`; the slot list the hook reads offers a
-//!    template client unit and a slot at the dynamic-spawn airport (every
-//!    slot field is recorded); without it the item is skipped;
+//! 1. `reload`: a campaign on `Caucasus.miz` with a group; an `UpdateMission`
+//!    with a start and a weather of its own and a `Reload`: the play copy's
+//!    `env.mission` shows both;
+//! 2. `theaters`: three more reloads, each building the other play copy:
+//!    the group is live after each;
+//! 3. `own_template`: with `--template FILE`, a second campaign that names
+//!    that mission as its file, with dynamic spawn on one airport: the play
+//!    copy DCS loads keeps every member of the file but the runtime fields,
+//!    sets the airport's `dynamicSpawn`, and its zones and trigger rules are
+//!    in `env.mission`; the slot list the hook reads offers a client unit of
+//!    the file and a slot at the dynamic-spawn airport (every slot field is
+//!    recorded); without it the item is skipped;
 //! 4. `finished`: a campaign made for it, with a group in its store,
 //!    finished: it is listed with that group, and a change is refused with
 //!    `CAMPAIGN_READ_ONLY`;
@@ -51,6 +51,7 @@ use tonic::transport::{Channel, Endpoint};
 use crate::install::Profile as _;
 use crate::sampling::live::Run;
 
+pub mod campaign_mission;
 pub mod drawing_layers;
 pub mod mission_content;
 pub mod payload_preset;
@@ -62,9 +63,8 @@ pub mod template;
 pub mod template_heliport;
 pub mod typed_shapes;
 
-/// The two committed templates.
+/// The committed mission.
 const CAUCASUS: &[u8] = include_bytes!("../../../tests/fixtures/templates/caucasus.miz");
-const AFGHANISTAN: &[u8] = include_bytes!("../../../tests/fixtures/templates/afghanistan.miz");
 
 /// How long a mission load may take before the step fails. Not a design
 /// limit (a load has no fixed duration); only when this test gives up.
@@ -77,9 +77,9 @@ const HUNG_LIMIT: Duration = Duration::from_secs(HEARTBEAT_STALE_S + 15);
 /// The start the reload writes: 2031-07-04 15:30:00.
 const START_S: i64 = 1_940_945_400;
 
-/// The templates `[missions] dir` holds for the part.
-pub fn templates() -> [(&'static str, &'static [u8]); 2] {
-    [("Caucasus.miz", CAUCASUS), ("Afghanistan.miz", AFGHANISTAN)]
+/// The mission files `[missions] dir` holds for the part.
+pub fn templates() -> [(&'static str, &'static [u8]); 1] {
+    [("Caucasus.miz", CAUCASUS)]
 }
 
 /// The folder `[missions] template_dirs` lists for the part, as the sidecar
@@ -127,12 +127,14 @@ impl Live for Run {
     }
 }
 
-/// Put the `--template` mission where the sidecar may read it, and give its
-/// path as the sidecar opens it (`SetCampaignTemplate` takes a path).
-fn own_template_file(run: &Run, t: &[u8]) -> Result<String, String> {
-    run.remote
-        .write(&format!("{}/own/own.miz", crate::sidecar::MISSIONS_DIR), t)?;
-    Ok(format!("{TEMPLATE_DIR}/own.miz"))
+/// Put `bytes` in the mission folder as the operator's mission file `file`,
+/// the way an operator saves a mission there. Returns the file name, which
+/// `CreateCampaign` takes. No two unfinished campaigns name one file, so
+/// each campaign of a part has a file of its own.
+fn mission_file(run: &dyn Live, file: &str, bytes: &[u8]) -> Result<String, String> {
+    run.profile()
+        .write(&format!("{}/{file}", crate::sidecar::MISSIONS_DIR), bytes)?;
+    Ok(file.to_owned())
 }
 
 #[derive(Clone)]
@@ -249,12 +251,13 @@ impl Api {
         })
     }
 
-    fn create(&mut self, name: &str, theaters: &[&str], activate: bool) -> Result<u64, String> {
+    /// A campaign named `name` whose mission is the operator's file `file`
+    /// in `[missions] dir`.
+    fn create(&mut self, name: &str, file: &str, activate: bool) -> Result<u64, String> {
         let req = pb::CreateCampaignRequest {
             lease: self.lease.clone(),
             name: name.into(),
-            theaters: theaters.iter().map(|t| (*t).to_owned()).collect(),
-            first_theater: theaters[0].into(),
+            mission_file: file.into(),
             clock: None,
             activate,
             idempotency: self.key("create"),
@@ -346,13 +349,14 @@ impl Api {
     }
 
     fn next(&mut self, campaign: u64, next: pb::NextMission) -> Result<(), String> {
-        let req = pb::SetNextMissionRequest {
+        let req = pb::UpdateMissionRequest {
             write: self.write("next", campaign),
-            next: Some(next),
+            mission: Some(next),
+            update_mask: None,
         };
         self.rt
-            .block_on(self.mission.set_next_mission(req))
-            .map_err(status_text("SetNextMission"))?;
+            .block_on(self.mission.update_mission(req))
+            .map_err(status_text("UpdateMission"))?;
         Ok(())
     }
 
@@ -448,16 +452,9 @@ fn person(
 ) -> Result<(), String> {
     println!("== person: own template with dynamic spawn, held");
     let theater = shell::theatre(t)?;
-    let c = api.create("s19-person", &[theater.as_str()], false)?;
+    let file = mission_file(run, "s19-person.miz", t)?;
+    let c = api.create("s19-person", &file, false)?;
     let airport = shell::airports(t)?.into_iter().next().ok_or("no airport")?;
-    let req = pb::SetCampaignTemplateRequest {
-        write: api.write("template", c),
-        theater: theater.clone(),
-        path: own_template_file(run, t)?,
-    };
-    api.rt
-        .block_on(api.campaigns.set_campaign_template(req))
-        .map_err(status_text("SetCampaignTemplate"))?;
     api.next(
         c,
         pb::NextMission {
@@ -709,7 +706,7 @@ fn hold_aircraft() -> Vec<String> {
 /// `SetAirbaseOwner` and stocked with `SetWarehouseStock` (4 of each hold
 /// aircraft, 50,000 kg of jet fuel), and a FARP is spawned 2 km north of it
 /// with `PutStatic` and the four dynamic-spawn keys, then stocked the same
-/// way under its DCS name (spec/persistence.md, "Mission shells";
+/// way under its DCS name (spec/persistence.md, "The campaign's mission";
 /// spec/commands.md, "Layout: STATIC_SPAWN"). Returns the FARP's DCS name.
 fn owned_and_stocked(
     run: &Run,
@@ -1060,7 +1057,7 @@ pub fn drive(
 
     // 1. Weather and time across a commanded reload.
     println!("== reload: start and weather");
-    let c1 = api.create("s19-two-maps", &["Caucasus", "Afghanistan"], true)?;
+    let c1 = api.create("s19-reload", "Caucasus.miz", true)?;
     generation = loaded(run, &mut api, "Caucasus", generation)?;
     let (x, z) = crate::sidecar::HELLO_POINTS[0];
     let a = api.group(c1, "on-caucasus", caucasus(x, z))?;
@@ -1086,7 +1083,6 @@ pub fn drive(
     api.next(
         c1,
         pb::NextMission {
-            theater: String::new(),
             start: Some(prost_types::Timestamp {
                 seconds: START_S,
                 nanos: 0,
@@ -1131,62 +1127,20 @@ pub fn drive(
         json!({ "pass": pass, "seen": seen, "clock_s": clock, "want_start_s": START_S });
     println!("   {} {seen}", if pass { "ok  " } else { "FAIL" });
 
-    // 2. Two theaters, there and back.
+    // 2. Reloads, each building the other play copy.
     println!("== theaters");
+    results["e7_airbase_ids"]["Caucasus"] = airbase_ids(run, CAUCASUS)?;
+    api.renew()?;
     let mut rounds = Vec::new();
-    let mut b = 0;
-    for (i, theater) in ["Afghanistan", "Caucasus", "Afghanistan"]
-        .iter()
-        .enumerate()
-    {
-        api.next(
-            c1,
-            pb::NextMission {
-                theater: (*theater).into(),
-                ..pb::NextMission::default()
-            },
-        )?;
+    for _ in 0..3 {
         api.reload()?;
-        generation = loaded(run, &mut api, theater, generation)?;
-        if i == 0 {
-            results["e7_airbase_ids"]["Afghanistan"] = airbase_ids(run, AFGHANISTAN)?;
-            api.renew()?;
-            // A point on land near the first airbase of the map.
-            let p = run.eval(
-                "server",
-                "s19-afghan-point",
-                "local ab = world.getAirbases()\nfor _, a in ipairs(ab) do local p = a:getPoint()\nfor _, d in ipairs({ 300, 600, 900, -300, -600 }) do local q = { x = p.x + d, y = p.z + d }\nlocal t = land.getSurfaceType(q)\nif t == 1 or t == 4 then return { q.x, q.y } end end end\nreturn nil\n",
-                60,
-            )?;
-            api.renew()?;
-            let (n, e) = (
-                p[0].as_f64().ok_or(format!("no land point: {p}"))?,
-                p[1].as_f64().ok_or("no land point")?,
-            );
-            b = api.group(
-                c1,
-                "on-afghanistan",
-                pb::Position {
-                    theater: "Afghanistan".into(),
-                    north: n,
-                    east: e,
-                    alt: 0.0,
-                },
-            )?;
-        }
-        let (here, there) = if *theater == "Caucasus" {
-            (a, b)
-        } else {
-            (b, a)
-        };
-        live(run, &mut api, c1, here)?;
-        let other = api.state(c1, there)?;
+        generation = loaded(run, &mut api, "Caucasus", generation)?;
+        live(run, &mut api, c1, a)?;
         rounds.push(json!({
-            "theater": theater,
+            "theater": "Caucasus",
             "generation": generation,
             "loaded_live": true,
-            "other": state_name(other),
-            "pass": other == pb::EntityState::Virtual as i32,
+            "pass": true,
         }));
     }
     let pass = rounds.iter().all(|r| r["pass"] == json!(true));
@@ -1202,16 +1156,9 @@ pub fn drive(
     if let Some(t) = template {
         println!("== own template");
         let theater = shell::theatre(t)?;
-        let c2 = api.create("s19-own-template", &[theater.as_str()], false)?;
+        let file = mission_file(run, "s19-own.miz", t)?;
+        let c2 = api.create("s19-own-template", &file, false)?;
         let airport = shell::airports(t)?.into_iter().next().ok_or("no airport")?;
-        let req = pb::SetCampaignTemplateRequest {
-            write: api.write("template", c2),
-            theater: theater.clone(),
-            path: own_template_file(run, t)?,
-        };
-        api.rt
-            .block_on(api.campaigns.set_campaign_template(req))
-            .map_err(status_text("SetCampaignTemplate"))?;
         api.next(
             c2,
             pb::NextMission {
@@ -1251,8 +1198,11 @@ pub fn drive(
         // The shell DCS loaded, compared with the template member by member.
         let shell_file = run
             .remote
-            .read(&format!("nanoprobe/missions/shells/{c2}.a.miz"))?
-            .ok_or("the shell is not in the mission folder")?;
+            .read(&format!(
+                "{}/.nanoprobe/a/{file}",
+                crate::sidecar::MISSIONS_DIR
+            ))?
+            .ok_or("the play copy is not in the mission folder")?;
         let (tm, sm) = (shell::members(t)?, shell::members(&shell_file)?);
         let same_members = tm.iter().map(|m| &m.0).collect::<Vec<_>>()
             == sm.iter().map(|m| &m.0).collect::<Vec<_>>();
@@ -1375,7 +1325,8 @@ pub fn drive(
     // 4. A finished campaign is readable and refuses changes: one made
     // for it, with a group in its store.
     println!("== finished");
-    let finish = api.create("s19-finished", &["Caucasus"], false)?;
+    let file = mission_file(run, "s19-finished.miz", CAUCASUS)?;
+    let finish = api.create("s19-finished", &file, false)?;
     let kept = api.group(finish, "kept", caucasus(x, z))?;
     let req = pb::FinishCampaignRequest {
         lease: api.lease.clone(),
@@ -1427,9 +1378,9 @@ pub fn drive(
         api.rt
             .block_on(api.campaigns.activate_campaign(req))
             .map_err(status_text("ActivateCampaign"))?;
-        loaded(run, &mut api, "Afghanistan", generation)?;
+        loaded(run, &mut api, "Caucasus", generation)?;
     }
-    live(run, &mut api, c1, b)?;
+    live(run, &mut api, c1, a)?;
 
     println!("== hung: a deliberate access violation");
     let n = players()?;
@@ -1503,7 +1454,7 @@ pub fn drive(
                 .then_some(()))
         },
     )?;
-    live(run, &mut api, c1, b).ok();
+    live(run, &mut api, c1, a).ok();
 
     // 6. Killed, started again by the image, restored with no call made.
     println!("== killed");
@@ -1542,8 +1493,7 @@ pub fn drive(
         },
     )?;
     let restored = wait(run, &mut api, LOAD_LIMIT, "the group live again", |api| {
-        let here = if back.theater == "Caucasus" { a } else { b };
-        Ok((api.state(c1, here)? == pb::EntityState::Live as i32).then_some(here))
+        Ok((api.state(c1, a)? == pb::EntityState::Live as i32).then_some(a))
     });
     let pass = restored.is_ok();
     results["killed"] = json!({

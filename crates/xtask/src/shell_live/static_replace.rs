@@ -872,7 +872,7 @@ pub fn drive(
     let generation = api.status()?.now.map_or(0, |n| n.mission_generation);
     let found_paused = run.eval("hook", "static-replace-paused", PAUSED_LUA, 60)?;
     println!("== static-replace: a campaign on {THEATER}");
-    let c = api.create("static-replace-live", &[THEATER], true)?;
+    let c = api.create("static-replace-live", "Caucasus.miz", true)?;
     loaded(run, &mut api, THEATER, generation)?;
     api.renew()?;
 

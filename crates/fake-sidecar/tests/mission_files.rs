@@ -69,7 +69,7 @@ async fn files_are_read_checked_listed_and_removed() {
         .create_campaign(CreateCampaignRequest {
             lease: Some(lease.clone()),
             name: "files".into(),
-            theaters: vec!["Caucasus".into()],
+            mission_file: "Caucasus.miz".into(),
             idempotency: Some(Idempotency {
                 key: "create".into(),
             }),

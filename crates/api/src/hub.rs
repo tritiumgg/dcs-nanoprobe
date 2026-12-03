@@ -18,13 +18,13 @@ use nanoprobe_sidecar::campaigns::{Backup, BackupReason, Campaigns};
 use nanoprobe_sidecar::eventfile::{EventFile, Retained};
 use nanoprobe_sidecar::ids::{CampaignId, EntityId};
 use nanoprobe_sidecar::players::{Ctx as RosterCtx, Roster, Unmanaged};
-use nanoprobe_sidecar::reconciler::{Config as RecConfig, EffectResult, Reconciler};
+use nanoprobe_sidecar::reconciler::{Config as RecConfig, EffectResult, MissionNote, Reconciler};
 use nanoprobe_sidecar::server::{ServerStore, StoreLock};
 use nanoprobe_sidecar::sim::wire::{Body, Command, Input};
 use nanoprobe_sidecar::sim::{Detached, RawRecord, SimAdapter};
 use nanoprobe_sidecar::store::{
-    CampaignRecord, CampaignState, Checkpoint, DiskError, JournalPrune, Loadout, LostPolicy,
-    Outcome, OwedLoad, Store, TierPeriod, checkpoint_of,
+    CampaignRecord, CampaignState, Checkpoint, DiskError, JournalPrune, LoadOutcome, LoadRecord,
+    Loadout, LostPolicy, NOT_TAKEN, Outcome, OwedLoad, Store, TierPeriod, checkpoint_of,
 };
 use nanoprobe_transport::records::CommandHeader;
 use prost::Message;
@@ -37,6 +37,10 @@ use crate::idem::{self, Begin, Done, Idem};
 use crate::idem::{EffectKind, Pending};
 use crate::lease::{LeaseError, Leases};
 use crate::loadouts::Loadouts;
+
+mod mission;
+mod play;
+pub use play::{Build, CopyWait, Written, mission_source};
 
 /// What the server drives: DCS with the agent in it, real or fake.
 pub trait Backend: Send + 'static {
@@ -84,6 +88,11 @@ pub trait Backend: Send + 'static {
     }
 }
 
+/// How long a load that was applied may take to begin its generation
+/// (spec/persistence.md, "The load at every DCS start"): the time DCS takes
+/// to start a load, not to finish one.
+pub const LOAD_WAIT: Duration = Duration::from_secs(60);
+
 /// The sampling tiers by their `SampleRates` field names, in the order of
 /// [`Backend::achieved`].
 const TIERS: [&str; 4] = ["position", "vitals", "warehouse", "enumeration"];
@@ -109,25 +118,56 @@ pub struct Slot {
     pub opened: bool,
 }
 
-/// Send the activation's owed mission load, or fold in its result
-/// (spec/persistence.md, "Campaign operations"). `APPLIED` clears it and
-/// holds materializing until the store records a mission after `sent_in`,
-/// the one the load was sent in; `NOT_SENT` keeps it owed
-/// to be sent again; any other outcome is logged and clears it, and so does a
+/// Send the owed mission load, or fold in its result (spec/persistence.md,
+/// "Campaign operations" and "The load at every DCS start"). The load's
+/// record in the store gets the agent boot and the generation it was sent
+/// in, and its outcome. `APPLIED` ends the owed load and starts the wait for
+/// its generation; `NOT_SENT` keeps it owed to be sent again with the same
+/// file; any other outcome is logged and ends it as a failure, and so does a
 /// sent load whose command the store no longer holds in flight.
+/// `held` is the play copy DCS may hold after this; `applied_at` is when the
+/// wait for the generation began, if it did.
 fn owed_load(
     rec: &mut Reconciler,
     store: &mut Store,
     sim: &mut dyn SimAdapter,
-    sent_in: Option<(u64, u32)>,
-    hold_after: &mut Option<(u64, u32)>,
+    held: &mut Option<u8>,
+    applied_at: &mut Option<Instant>,
 ) {
     let Some(owed) = store.owed_load().cloned() else {
         return;
     };
     match owed.cmd {
         None => {
+            // The load's generation is the one after the boot's: wait until
+            // the boot's lifecycle record is folded in.
+            if store
+                .loaded()
+                .is_none_or(|l| l.agent_boot != rec.agent_boot())
+            {
+                return;
+            }
             if let Some(key) = rec.mission_load(store, sim, &owed.path) {
+                let boot = rec.agent_boot();
+                let generation = store
+                    .loaded()
+                    .filter(|l| l.agent_boot == boot)
+                    .map_or(0, |l| l.mission_gen);
+                if !store.update_last_load(|l| {
+                    l.agent_boot = boot;
+                    l.sent_gen = Some(generation);
+                    l.began_gen = None;
+                    l.start_ms = owed.start_ms;
+                    l.outcome = None;
+                }) {
+                    store.add_load(LoadRecord {
+                        agent_boot: boot,
+                        sent_gen: Some(generation),
+                        began_gen: None,
+                        start_ms: owed.start_ms,
+                        outcome: None,
+                    });
+                }
                 store.set_owed_load(Some(OwedLoad {
                     cmd: Some(key),
                     ..owed
@@ -137,64 +177,76 @@ fn owed_load(
         Some(key) => match rec.effect_result(key).map(|r| r.outcome) {
             Some(Outcome::Applied) => {
                 store.set_owed_load(None);
-                // The new shell's start counts from the new generation's
-                // first sample, not from the running one's.
-                if owed.start_ms.is_some() {
-                    store.set_mission_start_ms(owed.start_ms);
-                    // Unless the new generation's samples came in the same
-                    // step, before the result was folded in.
-                    let running = store.loaded().map(|l| (l.agent_boot, l.mission_gen));
-                    if sent_in.is_none() || running == sent_in {
-                        store.await_generation();
-                    }
+                store.update_last_load(|l| l.outcome = Some(LoadOutcome::Applied));
+                *held = slot_in(&owed.path);
+                // The wait for the generation starts, unless the generation
+                // began in this step, before the result was folded in.
+                if store.awaiting_generation() {
+                    *applied_at = Some(Instant::now());
                 }
-                store.set_shell_slot(slot_in(&owed.path));
-                // Hold until the store records a mission other than the
-                // one the load was sent in.
-                // The command's row is read before the step that folds its
-                // result, so it is always there; without it the hold ends at
-                // the first mission the store records.
-                if sent_in.is_none() {
-                    eprintln!(
-                        "the activation's MISSION_LOAD of {} was applied with no command row read; spawning resumes at the next recorded mission",
-                        owed.path
-                    );
-                }
-                *hold_after = Some(sent_in.unwrap_or((0, 0)));
             }
-            Some(Outcome::NotSent) => store.set_owed_load(Some(OwedLoad { cmd: None, ..owed })),
+            Some(Outcome::NotSent) => {
+                // Nothing reached DCS: the load is owed and not sent, so it
+                // awaits no generation and no generation counts as its own.
+                store.update_last_load(|l| {
+                    l.sent_gen = None;
+                    l.outcome = None;
+                });
+                store.set_owed_load(Some(OwedLoad { cmd: None, ..owed }));
+            }
             Some(other) => {
                 eprintln!(
-                    "the activation's MISSION_LOAD of {} was {other:?}; the campaign runs on the mission DCS holds",
+                    "the MISSION_LOAD of {} was {other:?}; the campaign's mission does not run until a Reload",
                     owed.path
                 );
-                store.set_owed_load(None);
+                let cause = match other {
+                    Outcome::Unknown => {
+                        "the outcome of the load is unknown: DCS died or the result was lost"
+                            .to_owned()
+                    }
+                    other => format!("{NOT_TAKEN}the load was {other:?}"),
+                };
+                fail_load(store, cause);
                 // DCS may have taken the file: it is not written over next.
                 if other == Outcome::Unknown {
-                    store.set_shell_slot(slot_in(&owed.path));
+                    *held = slot_in(&owed.path);
                 }
             }
             None if !store.unanswered().iter().any(|c| (c.epoch, c.seq) == key) => {
                 eprintln!(
-                    "the activation's MISSION_LOAD of {} has no command in flight; it is cleared",
+                    "the MISSION_LOAD of {} has no command in flight; it is cleared",
                     owed.path
                 );
-                store.set_owed_load(None);
-                store.set_shell_slot(slot_in(&owed.path));
+                fail_load(
+                    store,
+                    "the load's command was not in flight at the sidecar's start".to_owned(),
+                );
+                *held = slot_in(&owed.path);
             }
             None => {}
         },
     }
 }
 
-/// The shell slot a load's path names.
+/// End the owed load as a failure with `cause`: it is logged, `load_owed`
+/// ends and `load_failed` names the cause (spec/persistence.md, "The load at
+/// every DCS start").
+fn fail_load(store: &mut Store, cause: String) {
+    store.set_owed_load(None);
+    if !store.update_last_load(|l| l.outcome = Some(LoadOutcome::Failed(cause.clone()))) {
+        store.add_load(LoadRecord {
+            agent_boot: store.loaded().map_or(0, |l| l.agent_boot),
+            sent_gen: None,
+            began_gen: None,
+            start_ms: None,
+            outcome: Some(LoadOutcome::Failed(cause)),
+        });
+    }
+}
+
+/// The play copy a load's path names.
 fn slot_in(path: &str) -> Option<u8> {
-    path.rsplit(['/', '\\'])
-        .next()
-        .and_then(|n| n.strip_suffix(".miz"))
-        .and_then(|n| n.rsplit('.').next())
-        .filter(|s| *s == "a" || *s == "b")
-        .map(|s| s.as_bytes()[0])
+    nanoprobe_sidecar::shell::copy::copy_of(path)
 }
 
 /// A moderation call sent to DCS, waiting for its result. An applied one
@@ -285,10 +337,25 @@ pub struct Inner {
     backup_job: Option<BackupJob>,
     /// Campaigns with a backup running: one at a time each.
     pub backing_up: std::collections::BTreeSet<u64>,
-    /// After an activation's `MISSION_LOAD` was applied, the mission it was
-    /// sent in, by agent boot and generation, from its command's row: nothing
-    /// materializes until the store records another.
-    pub hold_after: Option<(u64, u32)>,
+    /// When the wait for the generation of the load just applied began: no
+    /// `LOADING` within [`Inner::load_wait`] of it fails the load.
+    pub applied_at: Option<Instant>,
+    /// How long a load that was applied may take to begin its generation
+    /// (spec/persistence.md, "The load at every DCS start"): 60 s.
+    pub load_wait: Duration,
+    /// The start the play copy of the latest load carries, ms since the Unix
+    /// epoch: the clock takes it when a generation of the load begins.
+    load_start: Option<i64>,
+    /// The failed check or the read error of the operator's file at the last
+    /// build, which used the last good copy (`file_rejected`).
+    pub file_error: Option<String>,
+    /// The generation an `OTHER_MISSION` event was last pushed for, by agent
+    /// boot and generation.
+    other_emitted: Option<(u64, u32)>,
+    /// The active campaign owes a load that was never sent, from before the
+    /// sidecar started: its play copy is built and written again, as the
+    /// bytes that waited under `copy_held` went with the old sidecar.
+    rebuild_owed: bool,
     /// Finished campaigns read through a migrated copy of their store
     /// (spec/persistence.md, "Reading a finished campaign"), with when a
     /// read last named each.
@@ -296,12 +363,25 @@ pub struct Inner {
     /// Bytes the free-space rule asks for on top of what a campaign holds:
     /// a test sets it to make the file system look full.
     pub space_extra: u64,
+    /// Free bytes the free-space rule reads in place of the file system's:
+    /// a test pins it.
+    pub space_free: Option<u64>,
     /// Whether the last step's verdict was hung: a change publishes a
     /// lifecycle event (`SIM_STATE_HUNG` on entering, the real state on
     /// leaving).
     hung: bool,
     /// The server store, with `[store]` on disk.
     pub server: Option<ServerStore>,
+    /// The play copies DCS may hold, by mission file name, for a hub with no
+    /// server store: what the server store's `play_copy` rows hold otherwise.
+    held_in_memory: BTreeMap<String, nanoprobe_sidecar::server::PlayCopy>,
+    /// A play copy whose write both renames refused, kept in memory and tried
+    /// each second (`copy_held`, spec/persistence.md, "Writing a play copy").
+    /// While it is set the owed load is not sent.
+    pub copy_wait: Option<CopyWait>,
+    /// What the play copy writer does on disk; a test replaces it to refuse
+    /// a rename.
+    pub copy_fs: Box<dyn nanoprobe_sidecar::shell::copy::Fs + Send>,
     /// The lock on the store dir, held while the hub lives.
     lock: Option<StoreLock>,
     /// `idempotency_keep_h`.
@@ -412,6 +492,30 @@ pub const MISSION_FILES_MAX: usize = 64;
 pub const MISSION_FILE_BYTES_MAX: usize = 64 * 1024 * 1024;
 
 /// `FAILED_PRECONDITION` naming the theater.
+/// What a `CreateCampaign` reads from its mission file.
+pub struct Created {
+    /// The campaign's theater: the file's `theatre`.
+    pub theater: String,
+    /// The file's bytes, the campaign's first last good copy; `None` for a
+    /// backend with no mission folder.
+    pub bytes: Option<Vec<u8>>,
+    /// The file's date and start time, ms since the Unix epoch: the clock of
+    /// a campaign created with none.
+    pub start_ms: Option<i64>,
+}
+
+/// A mission file that fails a check (spec/errors.md, `MISSION_FILE_REJECTED`):
+/// `check` follows the file's name in the message.
+fn rejected(file: &str, check: &str) -> Status {
+    status(
+        Code::FailedPrecondition,
+        ErrorReason::MissionFileRejected,
+        format!("mission file {file:?} {check}"),
+        0,
+        "mission_file",
+    )
+}
+
 fn precondition(msg: String) -> Status {
     status(
         Code::FailedPrecondition,
@@ -491,9 +595,16 @@ impl Inner {
         self.roster.want_resync();
         self.sidecar_boot += 1;
         let floor = self.epoch_floor;
+        let tracked = self.backend.missions().is_some();
+        let file = self
+            .active
+            .map(|id| self.mission_file_of(id).unwrap_or_default());
         self.rec = self.active.map(|id| {
             let rc = self.rec_config(cfg, id);
             let store = &mut self.campaigns.get_mut(&id).expect("active campaign").store;
+            // Which generation is the campaign's mission is known only for a
+            // backend that loads files from the mission folder.
+            store.set_campaign_file(if tracked { file.clone() } else { None });
             // The epoch outlives the campaign (spec/commands.md).
             store.seed_epoch(floor);
             Reconciler::new(rc, store)
@@ -570,18 +681,12 @@ impl Inner {
     fn step(&mut self, cfg: &Config) {
         self.report_timings();
         self.backend.frame();
-        // The clock and the agent boot before the step: a DCS restart runs
-        // a mission the campaign did not load, and the clock carries on
-        // from where it was.
-        let before = self.active.map(|id| {
-            (
-                id,
-                self.clock_ms(id),
-                self.campaigns
-                    .get(&id)
-                    .and_then(|s| s.store.loaded().map(|l| l.agent_boot)),
-            )
-        });
+        // A play copy both renames of which were refused is tried again.
+        self.retry_play_copy();
+        self.rebuild_owed_load();
+        // The copy DCS may hold after this step's load result.
+        let mut held_copy: Option<u8> = None;
+        let mut notes: Vec<MissionNote> = Vec::new();
         let records = match (self.active, self.rec.as_mut()) {
             (Some(id), Some(rec)) => {
                 let slot = self.campaigns.get_mut(&id).expect("active campaign");
@@ -592,42 +697,21 @@ impl Inner {
                     inner: self.backend.sim(),
                     seen: Vec::new(),
                 };
-                // While a mission load is owed, and until the loaded
-                // mission's generation follows it, nothing materializes: a
-                // campaign never spawns into the mission before its own.
-                // The hold ends at the first mission the store records after
-                // the one the load was applied in. Another agent boot is a
-                // DCS restart, whose own mission ends the hold too.
-                if let Some((boot, generation)) = self.hold_after
-                    && let Some(l) = slot.store.loaded()
-                    && !l.theater.is_empty()
-                    && (l.agent_boot, l.mission_gen) != (boot, generation)
-                {
-                    if l.agent_boot != boot {
-                        eprintln!(
-                            "DCS restarted after the activation's mission load was applied; the campaign takes the mission it runs now"
-                        );
-                    }
-                    self.hold_after = None;
-                }
-                rec.hold_world(slot.store.owed_load().is_some() || self.hold_after.is_some());
-                // The mission the owed load was sent in, from its command's
-                // row, read before this step can fold in its result.
-                let sent_in = slot.store.owed_load().and_then(|o| o.cmd).and_then(|key| {
-                    slot.store
-                        .unanswered()
-                        .into_iter()
-                        .find(|c| (c.epoch, c.seq) == key)
-                        .map(|c| (c.agent_boot, c.mission_gen))
-                });
+                // Outside the campaign's mission the reconciler works on
+                // nothing (spec/persistence.md, "No work outside the
+                // campaign's mission"): the store knows when that is.
                 rec.step_held(&mut slot.store, &mut tee);
-                owed_load(
-                    rec,
-                    &mut slot.store,
-                    &mut tee,
-                    sent_in,
-                    &mut self.hold_after,
-                );
+                // A load whose play copy waits under `copy_held` is not sent.
+                if self.copy_wait.is_none() {
+                    owed_load(
+                        rec,
+                        &mut slot.store,
+                        &mut tee,
+                        &mut held_copy,
+                        &mut self.applied_at,
+                    );
+                }
+                notes = rec.take_notes();
                 // Route progress made from the samples just read.
                 let stamp = self.link.stamp();
                 for e in slot.store.take_route_events() {
@@ -645,13 +729,11 @@ impl Inner {
             }
             _ => self.backend.sim().read(),
         };
-        if let Some((id, Some(clock), Some(boot))) = before
-            && let Some(slot) = self.campaigns.get_mut(&id)
-            && slot.store.mission_start_ms().is_some()
-            && slot.store.loaded().is_some_and(|l| l.agent_boot != boot)
-        {
-            slot.store.set_mission_start_ms(None);
-            self.write_clock(id, clock);
+        if let (Some(id), Some(copy)) = (self.active, held_copy) {
+            self.hold_copy(id, copy);
+        }
+        if let Some(id) = self.active {
+            self.mission_step(id, notes);
         }
         let now = wall_ms() as f64 / 1000.0;
         let mut reads = Vec::new();
@@ -1034,7 +1116,7 @@ impl Inner {
             .map_err(|e| format!("the store folder {}: {e}", sf.dir.display()))?;
         let mut active = Vec::new();
         if let Some(dir) = self.backend.missions().and_then(|m| m.dir().ok()) {
-            nanoprobe_sidecar::shell::clear_temps(dir);
+            nanoprobe_sidecar::shell::copy::clear_temps(dir);
         }
         for (id, r) in listed {
             // Read copies a stopped sidecar left behind.
@@ -1073,10 +1155,13 @@ impl Inner {
             self.campaigns.insert(
                 id.0,
                 Slot {
-                    meta: pb::Campaign {
-                        templates: nanoprobe_sidecar::store::template_theaters_of(&path)
-                            .unwrap_or_default(),
-                        ..meta_from(id.0, schema, &record, cp.as_ref())
+                    meta: {
+                        let mut meta = meta_from(id.0, schema, &record, cp.as_ref());
+                        meta.last_good = nanoprobe_sidecar::store::last_good_of(&path)
+                            .ok()
+                            .flatten()
+                            .map(|l| mission_source(&l));
+                        meta
                     },
                     store: Store::new(id, cfg.world_changes_keep),
                     events,
@@ -1092,6 +1177,13 @@ impl Inner {
             [id] => {
                 self.open_store(*id).map_err(|e| e.message().to_owned())?;
                 self.active = Some(*id);
+                // A load owed and never sent has lost its build with the
+                // sidecar that held it.
+                self.rebuild_owed = self
+                    .campaigns
+                    .get(id)
+                    .and_then(|s| s.store.owed_load())
+                    .is_some_and(|o| o.cmd.is_none());
                 self.start_timers(cfg, *id);
             }
             many => {
@@ -1233,7 +1325,10 @@ impl Inner {
     /// (spec/persistence.md, "Free space"). `None` with the store off.
     pub fn space(&self, id: Option<u64>) -> Option<(u64, u64)> {
         let files = self.files.as_ref()?;
-        let free = nanoprobe_sidecar::space::free_bytes(files.dir()).ok()?;
+        let free = match self.space_free {
+            Some(free) => free,
+            None => nanoprobe_sidecar::space::free_bytes(files.dir()).ok()?,
+        };
         let held = self.space_extra.saturating_add(id.map_or(0, |id| {
             let store = files.store_path(CampaignId(id));
             let mut wal = store.clone().into_os_string();
@@ -1929,18 +2024,19 @@ impl Inner {
         }
     }
 
-    /// The theater check of a call that activates `campaign` (0 for one
-    /// it creates) on `theater`, before the call captures or creates
-    /// anything. A repeat of a call whose key is answered or running, here
-    /// or in a store from before a restart, is left to the write, which
-    /// gives it the first answer; so is a call without the lease, which the
-    /// write refuses first, and a finished target, which it refuses too.
+    /// The mission check of a call that activates `campaign` (0 for one
+    /// it creates, from `mission_file`), before the call captures or
+    /// creates anything. A repeat of a call whose key is
+    /// answered or running, here or in a store from before a restart, is
+    /// left to the write, which gives it the first answer; so is a call
+    /// without the lease, which the write refuses first, and a finished
+    /// target, which it refuses too.
     pub fn activation_check(
         &mut self,
         key: Option<&pb::Idempotency>,
         lease: Option<&pb::Lease>,
         campaign: u64,
-        theater: &str,
+        mission_file: &str,
     ) -> Result<(), Status> {
         let now = Instant::now();
         if let Some(k) = key.map(|k| k.key.as_str()).filter(|k| !k.is_empty()) {
@@ -1959,58 +2055,96 @@ impl Inner {
             .campaigns
             .get(&campaign)
             .is_some_and(|s| s.meta.state == pb::CampaignState::Finished as i32);
-        if theater.is_empty() || finished {
+        if finished {
             return Ok(());
         }
-        // A campaign the call creates has no settings to render yet.
+        self.load_awaits_check()?;
+        // A campaign the call creates has no settings to build yet.
         if campaign == 0 {
-            return self.mission_check(campaign, theater);
+            return self.create_check(mission_file).map(|_| ());
         }
-        self.render_shell(campaign, theater).map(|_| ())
-    }
-
-    /// Whether campaign `id` (0 for one a call creates) has a template it
-    /// can load on `theater`: its own, or the shared one in `[missions]
-    /// dir` (spec/config.md). A theater with none is refused, before
-    /// anything is created, suspended, opened or sent. A backend that loads
-    /// its missions itself needs none.
-    pub fn mission_check(&self, id: u64, theater: &str) -> Result<(), Status> {
-        let Some(template) = self.template_for(id, theater)? else {
+        if !self.campaigns.contains_key(&campaign) {
             return Ok(());
-        };
-        nanoprobe_sidecar::shell::check(&template, theater)
-            .map_err(|e| precondition(format!("the template for theater {theater:?}: {e}")))
+        }
+        if self.mission_file_of(campaign).is_none() {
+            return Err(play::no_mission_file(campaign));
+        }
+        self.build_play_copy(campaign, &self.next_of(campaign))
+            .map(|_| ())
     }
 
-    /// The template campaign `id` loads on `theater`: its own (plan
-    /// revision 35), else the shared one; `None` for a backend that loads
-    /// its missions itself.
-    fn template_for(&self, id: u64, theater: &str) -> Result<Option<Vec<u8>>, Status> {
+    /// The checks of a `CreateCampaign` on mission file `file`
+    /// (spec/persistence.md, "Campaign operations", Create): a plain `.miz`
+    /// file name, a name no campaign that is not finished names, a file in
+    /// `[missions] dir` that reads and passes the checks of the last good
+    /// copy. Returns the file's theater, its bytes and its date and start
+    /// time. A backend that loads its missions itself has no folder: the
+    /// theater is the file name without `.miz`, and there are no bytes.
+    pub fn create_check(&self, file: &str) -> Result<Created, Status> {
+        use nanoprobe_sidecar::shell::{self, copy};
+        if !copy::is_file_name(file) {
+            return Err(crate::convert::invalid(
+                "mission_file",
+                "a plain file name ending in .miz",
+            ));
+        }
+        let in_use = |id: u64| {
+            status(
+                Code::AlreadyExists,
+                ErrorReason::MissionFileInUse,
+                format!("campaign {id} names the mission file {file:?}"),
+                0,
+                "mission_file",
+            )
+        };
+        if let Some((id, _)) = self.campaigns.iter().find(|(_, s)| {
+            copy::same_name(&s.meta.mission_file, file)
+                && s.meta.state != pb::CampaignState::Finished as i32
+        }) {
+            return Err(in_use(*id));
+        }
+        // A folder that does not read still names its file, as the play copy
+        // record of the file name shows.
+        if let Some(held) = self
+            .server
+            .as_ref()
+            .and_then(|s| s.play_copy(file).ok().flatten())
+            && self.unreadable.iter().any(|(id, _)| *id == held.campaign)
+        {
+            return Err(in_use(held.campaign));
+        }
         let Some(m) = self.backend.missions() else {
-            return Ok(None);
+            // The theater is the part of the file name before its first dot,
+            // so a test can name several files for one theater.
+            return Ok(Created {
+                theater: file
+                    .strip_suffix(".miz")
+                    .and_then(|stem| stem.split('.').next())
+                    .expect("checked")
+                    .to_owned(),
+                bytes: None,
+                start_ms: None,
+            });
         };
-        if let Some(own) = self.own_template(id, theater)? {
-            return Ok(Some(own));
-        }
-        m.template(theater).map(Some).map_err(precondition)
-    }
-
-    /// Campaign `id`'s own template for `theater`, read from its store,
-    /// opened or not.
-    fn own_template(&self, id: u64, theater: &str) -> Result<Option<Vec<u8>>, Status> {
-        let Some(slot) = self.campaigns.get(&id) else {
-            return Ok(None);
-        };
-        if slot.opened {
-            return Ok(slot.store.template(theater).map(<[u8]>::to_vec));
-        }
-        match self.files.as_ref() {
-            Some(f) => {
-                nanoprobe_sidecar::store::template_of(&f.store_path(CampaignId(id)), theater)
-                    .map_err(|e| disk_status(id, &e))
-            }
-            None => Ok(None),
-        }
+        m.dir()
+            .map_err(|msg| crate::convert::invalid("mission_file", msg))?;
+        let bytes = m.file(file).map_err(|e| match e {
+            crate::real::FileError::Missing(msg) => status(
+                Code::NotFound,
+                ErrorReason::MissionFileNotFound,
+                format!("mission file {file:?}: {msg}"),
+                0,
+                "mission_file",
+            ),
+            crate::real::FileError::Other(msg) => rejected(file, &msg),
+        })?;
+        let theater = shell::check_file(&bytes).map_err(|e| rejected(file, &e))?;
+        let start_ms = shell::start_of(&bytes).ok().map(|s| s.unix_ms());
+        Ok(Created {
+            theater,
+            bytes: Some(bytes),
+            start_ms,
+        })
     }
 
     /// Campaign `id`'s next-mission settings, from its store, opened or
@@ -2030,19 +2164,22 @@ impl Inner {
         };
         lv.map(|v| {
             crate::next::Next::from_lv(&v).unwrap_or_else(|e| {
-                eprintln!("campaign {id}: {e}; the next mission keeps the template's settings");
+                eprintln!("campaign {id}: {e}; the play copy keeps the mission file's values");
                 crate::next::Next::default()
             })
         })
         .unwrap_or_default()
     }
 
-    /// Campaign `id`'s clock, ms since the Unix epoch: the start written
-    /// into the running mission's shell plus the model time of the last
-    /// samples, else the clock its record holds (plan 4.6, "Clock").
+    /// Campaign `id`'s clock, ms since the Unix epoch: while the campaign's
+    /// mission runs, the start written into the play copy DCS runs plus the
+    /// model time since the first sample of that generation; otherwise the
+    /// clock its record holds, which does not advance (spec/persistence.md,
+    /// "The campaign clock is DCS's").
     pub fn clock_ms(&self, id: u64) -> Option<i64> {
         let slot = self.campaigns.get(&id)?;
         if slot.opened
+            && slot.store.mission_runs()
             && let Some(start) = slot.store.mission_start_ms()
         {
             let model_ms = (slot.store.model_elapsed() * 1000.0) as i64;
@@ -2070,100 +2207,10 @@ impl Inner {
             nanos: i32::try_from(ms.rem_euclid(1000) * 1_000_000).unwrap_or(0),
         };
         slot.meta.clock = Some(ts);
-        if slot.opened
-            && slot.store.on_disk()
-            && let Some(mut r) = slot.store.record().cloned()
-            && r.clock_ms != Some(ms)
-        {
-            r.clock_ms = Some(ms);
+        if slot.opened && slot.store.on_disk() {
             // Written by the commit of the change it belongs to.
-            slot.store.stage_record(r);
+            slot.store.set_record_clock(ms);
         }
-    }
-
-    /// Write campaign `id`'s shell for `theater` into `[missions] dir` and
-    /// return the load it owes; `None` for a backend that loads its missions
-    /// itself (spec/persistence.md, "Campaign operations"). The shell goes to
-    /// the slot the last owed or applied load did not name, so a file DCS
-    /// may hold open is never rewritten. It changes only that file: a
-    /// refusal leaves every campaign as it was. The caller then calls
-    /// [`Inner::shell_written`].
-    pub fn write_shell(&self, id: u64, theater: &str) -> Result<Option<OwedLoad>, Status> {
-        let Some((bytes, start)) = self.render_shell(id, theater)? else {
-            return Ok(None);
-        };
-        let m = self
-            .backend
-            .missions()
-            .expect("a template comes from [missions]");
-        let dir = m.dir().map_err(precondition)?;
-        let slot = nanoprobe_sidecar::shell::other_slot(self.last_slot(id));
-        nanoprobe_sidecar::shell::save(dir, id, slot, &bytes).map_err(|e| {
-            precondition(format!(
-                "the shell of campaign {id} could not be written: {e}"
-            ))
-        })?;
-        Ok(Some(OwedLoad {
-            path: m.shell_dcs_path(id, slot),
-            cmd: None,
-            start_ms: Some(start),
-        }))
-    }
-
-    /// Campaign `id`'s shell for `theater` and its start, ms since the
-    /// Unix epoch, without saving it; `None` for a backend that loads its
-    /// missions itself. Every refusal of a shell write but the save's.
-    fn render_shell(&self, id: u64, theater: &str) -> Result<Option<(Vec<u8>, i64)>, Status> {
-        let Some(template) = self.template_for(id, theater)? else {
-            return Ok(None);
-        };
-        self.render_with(id, theater, &template, &self.next_of(id))
-            .map(Some)
-    }
-
-    /// Campaign `id`'s shell for `theater` from `template`, written with
-    /// `next`, and its start.
-    fn render_with(
-        &self,
-        id: u64,
-        theater: &str,
-        template: &[u8],
-        next: &crate::next::Next,
-    ) -> Result<(Vec<u8>, i64), Status> {
-        use nanoprobe_sidecar::shell::{self, Runtime, Start};
-        let template = template.to_vec();
-        shell::check(&template, theater)
-            .map_err(|e| precondition(format!("the template for theater {theater:?}: {e}")))?;
-        // Settings made for another theater wait for a load of it.
-        let next = Some(next.clone())
-            .filter(|n| n.theater.is_empty() || n.theater == theater)
-            .unwrap_or_default();
-        let airports = shell::airports(&template).map_err(precondition)?;
-        if let Some(d) = next.dynamic.iter().find(|d| !airports.contains(&d.airbase)) {
-            return Err(crate::convert::invalid(
-                "next.dynamic_spawn",
-                format!(
-                    "airport {} is not in the {theater} template's warehouses",
-                    d.airbase
-                ),
-            ));
-        }
-        let start = match next.start_ms.or_else(|| self.clock_ms(id)) {
-            Some(ms) => Start::from_unix_ms(ms),
-            None => shell::start_of(&template).map_err(precondition)?,
-        };
-        let rt = Runtime {
-            start: Some(start),
-            weather: next.weather.clone(),
-            conditions: next.conditions.clone(),
-            dynamic: next.dynamic.clone(),
-            briefing: next.briefing.clone(),
-            images: next.images.clone(),
-            files: self.mission_files_for(id)?,
-        };
-        let bytes = shell::write(&template, &rt)
-            .map_err(|e| precondition(format!("the shell for theater {theater:?}: {e}")))?;
-        Ok((bytes, start.unix_ms()))
     }
 
     /// The `mapResource` key of `file` in the shell of campaign `id` that DCS
@@ -2185,12 +2232,10 @@ impl Inner {
 
     /// The file of the shell of campaign `id` that DCS last applied.
     fn applied_shell(&self, id: u64) -> Option<std::path::PathBuf> {
-        let slot = self.campaigns.get(&id)?.store.shell_slot()?;
+        let copy = self.held_copy(id)?;
+        let name = self.mission_file_of(id)?;
         let dir = self.backend.missions()?.dir().ok()?.to_path_buf();
-        Some(
-            dir.join(nanoprobe_sidecar::shell::SHELLS)
-                .join(nanoprobe_sidecar::shell::shell_name(id, slot)),
-        )
+        Some(nanoprobe_sidecar::shell::copy::path(&dir, copy, &name))
     }
 
     /// Campaign `id`'s mission files, from its store, opened or not.
@@ -2236,41 +2281,30 @@ impl Inner {
             .collect())
     }
 
-    /// The shell slot campaign `id`'s owed load names, else the slot of the
-    /// last load DCS applied, from its store, opened or not.
-    fn last_slot(&self, id: u64) -> Option<u8> {
-        let slot = self.campaigns.get(&id)?;
-        if let Some(o) = slot.store.owed_load() {
-            return nanoprobe_sidecar::shell::slot_of(id, &o.path);
-        }
-        if slot.opened {
-            return slot.store.shell_slot();
-        }
-        let files = self.files.as_ref()?;
-        nanoprobe_sidecar::store::shell_slot_of(&files.store_path(CampaignId(id)))
-            .ok()
-            .flatten()
+    /// The play copy (`a` or `b`) DCS may hold for campaign `id`'s mission
+    /// file name, when campaign `id` wrote it: the server store's record.
+    fn held_copy(&self, id: u64) -> Option<u8> {
+        let name = self.mission_file_of(id)?;
+        let held = match self.server.as_ref() {
+            Some(server) => server.play_copy(&name).ok().flatten()?,
+            None => *self.held_in_memory.get(&name.to_ascii_lowercase())?,
+        };
+        (held.campaign == id).then_some(held.copy)
     }
 
-    /// After a shell was written for campaign `id` on `theater`: a start
-    /// the next-mission settings set for it is cleared, in the commit that
-    /// owes the load (spec/persistence.md, "Mission shells").
-    fn shell_written(&mut self, id: u64, theater: &str) {
-        let Some(slot) = self.campaigns.get_mut(&id) else {
+    /// Record that DCS may hold play copy `copy` of campaign `id`'s mission
+    /// file name, in the server store.
+    fn hold_copy(&mut self, id: u64, copy: u8) {
+        let Some(name) = self.mission_file_of(id) else {
             return;
         };
-        // The start was used only if the settings were for this theater.
-        // The clock takes it when the load is applied: a refused load
-        // leaves the clock where it was.
-        if let Some(mut next) = slot
-            .store
-            .next_mission()
-            .and_then(|v| crate::next::Next::from_lv(v).ok())
-            && (next.theater.is_empty() || next.theater == theater)
-            && next.start_ms.take().is_some()
-            && let Ok(lv) = next.to_lv()
-        {
-            slot.store.set_next_mission(Some(lv));
+        let held = nanoprobe_sidecar::server::PlayCopy { copy, campaign: id };
+        let Some(server) = self.server.as_ref() else {
+            self.held_in_memory.insert(name.to_ascii_lowercase(), held);
+            return;
+        };
+        if let Err(e) = server.set_play_copy(&name, held) {
+            eprintln!("the server store did not keep the play copy of {name}: {e}");
         }
     }
 
@@ -2287,13 +2321,19 @@ impl Inner {
             .get(&id)
             .map(|s| s.theater.clone())
             .unwrap_or_default();
-        let owed = self.write_shell(id, &theater)?;
+        if self.mission_file_of(id).is_none() && self.backend.missions().is_some() {
+            return Err(play::no_mission_file(id));
+        }
+        let built = self.build_play_copy(id, &self.next_of(id))?;
+        let written = built
+            .as_ref()
+            .map(|b| self.write_play_copy(id, b))
+            .transpose()?;
         if let Some(old) = self.active.take() {
             self.end_run(old);
             self.close_store(old, CampaignState::Suspended, None);
             if let Some(s) = self.campaigns.get_mut(&old) {
                 s.meta.state = pb::CampaignState::Suspended as i32;
-                s.meta.loaded_theater.clear();
             }
         }
         // Opened after the suspend: if the open fails, no campaign is active.
@@ -2311,13 +2351,10 @@ impl Inner {
         }
         // The load is owed in the same commit as the state `active`
         // (spec/persistence.md, "Writes").
-        self.hold_after = None;
-        let loads_itself = owed.is_none();
-        if let Some(owed) = owed {
-            self.shell_written(id, &theater);
-            if let Some(s) = self.campaigns.get_mut(&id) {
-                s.store.set_owed_load(Some(owed));
-            }
+        let loads_itself = written.is_none();
+        self.file_error = None;
+        if let (Some(built), Some(written)) = (built, written) {
+            self.owe_play_copy(id, built, written, self.link.agent_boot);
         }
         self.set_state(id, CampaignState::Active);
         if let Some(s) = self.campaigns.get_mut(&id) {
@@ -2336,31 +2373,54 @@ impl Inner {
         Ok(())
     }
 
-    /// Reload the active campaign's mission (plan 4.4; spec/persistence.md,
-    /// "Campaign operations", Reload): write its shell for the next
-    /// mission's theater, or the loaded one, and owe the load as an
-    /// activation does. The caller captured the live groups first.
-    pub fn reload(&mut self, cfg: &Config, id: u64) -> Result<(), Status> {
-        let theater = self.reload_theater(id)?;
-        // The clock goes into the shell before the running mission ends.
-        self.sync_clock(id);
-        let owed = self.write_shell(id, &theater)?;
-        let slot = self.campaigns.get_mut(&id).expect("resolved");
-        slot.theater = theater.clone();
-        if slot.opened
-            && slot.store.on_disk()
-            && let Some(mut r) = slot.store.record().cloned()
-            && r.theater != theater
-        {
-            r.theater = theater.clone();
-            slot.store.stage_record(r);
+    /// Commit what a play copy build and write give, in the commit that owes
+    /// the load: the last good copy when the operator's file passed, the clock
+    /// reached in the record, the load with its record for agent boot
+    /// `boot`, and the write that waits, if one does. The failed check, when
+    /// the build used the last good copy, is logged and kept for the status
+    /// reason `file_rejected`. `NextMission.start` stays set until a
+    /// generation of the load begins.
+    fn owe_play_copy(&mut self, id: u64, built: Build, written: Written, boot: u64) {
+        if let Some(copy) = built.accepted {
+            self.keep_last_good(id, copy);
         }
-        self.hold_after = None;
-        match owed {
-            Some(o) => {
-                self.shell_written(id, &theater);
-                let slot = self.campaigns.get_mut(&id).expect("resolved");
-                slot.store.set_owed_load(Some(o));
+        if let Some(why) = &built.rejected {
+            eprintln!("campaign {id}: {why}; the play copy is built from the last good copy");
+        }
+        self.file_error = built.rejected;
+        if let Some(ms) = built.reached_ms {
+            self.write_clock(id, ms);
+        }
+        self.load_start = written.owed.start_ms;
+        if let Some(s) = self.campaigns.get_mut(&id) {
+            s.store.add_load(LoadRecord {
+                agent_boot: boot,
+                sent_gen: None,
+                began_gen: None,
+                start_ms: written.owed.start_ms,
+                outcome: None,
+            });
+            s.store.set_owed_load(Some(written.owed));
+        }
+        self.copy_wait = written.wait;
+    }
+
+    /// Reload the active campaign's mission (spec/persistence.md, "Campaign
+    /// operations", Reload): build and write its play copy and owe the load as
+    /// an activation does. The caller captured the live groups first.
+    pub fn reload(&mut self, cfg: &Config, id: u64) -> Result<(), Status> {
+        self.reload_precheck(id)?;
+        let theater = self.campaigns.get(&id).expect("resolved").theater.clone();
+        // The clock goes into the play copy before the running mission ends.
+        self.sync_clock(id);
+        let built = self.build_play_copy(id, &self.next_of(id))?;
+        let written = built
+            .as_ref()
+            .map(|b| self.write_play_copy(id, b))
+            .transpose()?;
+        match (built, written) {
+            (Some(built), Some(written)) => {
+                self.owe_play_copy(id, built, written, self.link.agent_boot);
                 // The checkpoint goes into the commit that owes the load.
                 let achieved = self.achieved(id);
                 let slot = self.campaigns.get_mut(&id).expect("resolved");
@@ -2371,7 +2431,7 @@ impl Inner {
                     panic!("campaign {id} could not be checkpointed, stopping: {e}");
                 }
             }
-            None => {
+            _ => {
                 self.restart(cfg);
                 self.backend.load_mission(&theater);
             }
@@ -2407,6 +2467,7 @@ impl Inner {
                 "must equal the campaign's name",
             ));
         }
+        let mission_file = slot.meta.mission_file.clone();
         if self.active == Some(id) || self.backing_up.contains(&id) {
             return Err(status(
                 Code::FailedPrecondition,
@@ -2450,64 +2511,9 @@ impl Inner {
                 "",
             ));
         }
-        if let Some(dir) = self.backend.missions().and_then(|m| m.dir().ok()) {
-            for slot in *b"ab" {
-                let shell = dir
-                    .join(nanoprobe_sidecar::shell::SHELLS)
-                    .join(nanoprobe_sidecar::shell::shell_name(id, slot));
-                let _ = std::fs::remove_file(shell);
-            }
-        }
-        Ok(())
-    }
-
-    /// Refuse a `theater` that is not one of campaign `id`'s.
-    pub fn template_theater(&self, id: u64, theater: &str) -> Result<(), Status> {
-        let slot = self.campaigns.get(&id).expect("resolved");
-        if !slot.meta.theaters.iter().any(|t| t == theater) {
-            return Err(crate::convert::invalid(
-                "theater",
-                format!("{theater:?} is not one of the campaign's theaters"),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Set or remove campaign `id`'s own template for `theater` (plan
-    /// revision 35). `miz` is the bytes read from the file the call named
-    /// (`template_file::read`), which the store keeps as the campaign's
-    /// copy; `None` removes the template. A refusal changes nothing.
-    pub fn set_template(
-        &mut self,
-        id: u64,
-        theater: &str,
-        miz: Option<Vec<u8>>,
-    ) -> Result<(), Status> {
-        use nanoprobe_sidecar::shell;
-        self.template_theater(id, theater)?;
-        if let Some(miz) = &miz {
-            if miz.len() > shell::TEMPLATE_MAX {
-                return Err(crate::convert::invalid(
-                    "path",
-                    format!("a template is at most {} bytes", shell::TEMPLATE_MAX),
-                ));
-            }
-            self.space_check(id, miz.len() as u64)?;
-            shell::check(miz, theater).map_err(|e| crate::convert::invalid("path", e))?;
-            let names = shell::placed_names(miz).map_err(|e| crate::convert::invalid("path", e))?;
-            if let Some(n) = names
-                .iter()
-                .find(|n| nanoprobe_transport::names::parse(n).is_some())
-            {
-                return Err(crate::convert::invalid(
-                    "path",
-                    format!("the template places {n:?}, which reads as a platform name"),
-                ));
-            }
-        }
-        let slot = self.campaigns.get_mut(&id).expect("resolved");
-        slot.store.set_template(theater, miz);
-        slot.meta.templates = slot.store.template_theaters().map(str::to_owned).collect();
+        // The play copies go unless another campaign that is not finished
+        // names the file name; the copy DCS may hold stays.
+        self.remove_play_copies(id, &mission_file);
         Ok(())
     }
 
@@ -2587,15 +2593,10 @@ impl Inner {
         }
         .folder();
         let member = format!("{folder}{}", key.name);
-        let slot = self.campaigns.get(&id).expect("resolved");
-        let templates: Vec<Vec<(String, Vec<u8>)>> = slot
-            .meta
-            .theaters
-            .iter()
-            .filter_map(|t| match self.template_for(id, t) {
-                Ok(Some(miz)) => nanoprobe_sidecar::shell::members(&miz).ok(),
-                _ => None,
-            })
+        let templates: Vec<Vec<(String, Vec<u8>)>> = self
+            .source_of(id)
+            .and_then(|miz| nanoprobe_sidecar::shell::members(&miz).ok())
+            .into_iter()
             .collect();
         // A type folder or a name that differs from a template's only in case
         // is refused here; the shell write refuses a name again if a template
@@ -2652,12 +2653,11 @@ impl Inner {
         Ok(())
     }
 
-    /// The theater a reload of campaign `id` loads, after the refusals that
-    /// come before anything is captured: an owed load, a theater not the
-    /// campaign's, and no template for it.
-    fn reload_theater(&self, id: u64) -> Result<String, Status> {
+    /// The refusals of a `Reload` that come before anything is captured: a
+    /// load owed already, and a play copy that does not build.
+    fn reload_precheck(&self, id: u64) -> Result<(), Status> {
         let slot = self.campaigns.get(&id).expect("resolved");
-        if slot.store.owed_load().is_some() {
+        if slot.store.load_pending() {
             return Err(status(
                 Code::FailedPrecondition,
                 ErrorReason::Unspecified,
@@ -2666,23 +2666,10 @@ impl Inner {
                 "",
             ));
         }
-        let next = self.next_of(id);
-        let theater = if !next.theater.is_empty() {
-            next.theater.clone()
-        } else if let Some(l) = slot
-            .store
-            .loaded()
-            .filter(|l| !l.theater.is_empty() && slot.meta.theaters.contains(&l.theater))
-        {
-            // A DCS restart can leave a mission on a map the campaign lacks:
-            // the reload then brings the campaign back to its own map.
-            l.theater.clone()
-        } else {
-            slot.theater.clone()
-        };
-        // Every refusal of the shell but its save comes before the capture.
-        self.render_shell(id, &theater)?;
-        Ok(theater)
+        if self.mission_file_of(id).is_none() && self.backend.missions().is_some() {
+            return Err(play::no_mission_file(id));
+        }
+        self.build_play_copy(id, &self.next_of(id)).map(|_| ())
     }
 
     /// The checks of a `Reload` before the call captures anything, as
@@ -2713,36 +2700,23 @@ impl Inner {
             return Ok(());
         }
         let id = self.resolve(campaign, Need::Active)?;
-        self.reload_theater(id).map(|_| ())
+        self.reload_precheck(id)
     }
 
     /// Set campaign `id`'s next-mission settings.
     pub fn set_next(&mut self, id: u64, next: &crate::next::Next) -> Result<(), Status> {
-        let slot = self.campaigns.get_mut(&id).expect("resolved");
-        if !next.theater.is_empty() && !slot.meta.theaters.contains(&next.theater) {
-            return Err(crate::convert::invalid(
-                "next.theater",
-                format!("{:?} is not one of the campaign's theaters", next.theater),
-            ));
-        }
         let lv = next
             .to_lv()
-            .map_err(|e| crate::convert::invalid("next.weather", e))?;
-        let theater = if next.theater.is_empty() {
-            slot.theater.clone()
-        } else {
-            next.theater.clone()
-        };
-        // The content is checked against the template now, so a reload does
-        // not find the fault. Airports keep their check at the load.
-        let content = next.conditions.is_some()
-            || next.briefing != Default::default()
-            || next.images.iter().any(Option::is_some);
-        if content && let Ok(Some(template)) = self.template_for(id, &theater) {
-            let mut check = next.clone();
-            check.dynamic.clear();
-            self.render_with(id, &theater, &template, &check)
-                .map_err(|e| crate::convert::invalid("next", e.message().to_owned()))?;
+            .map_err(|e| crate::convert::invalid("mission.weather", e))?;
+        // The parameters are checked as a build would use them, from the
+        // operator's file when it passes, else from the last good copy, so a
+        // reload does not find the fault. The last good copy is never
+        // replaced here: only a load does that.
+        if self.backend.missions().is_some_and(|m| m.dir().is_ok())
+            && self.mission_file_of(id).is_some()
+        {
+            self.build_play_copy(id, next)
+                .map_err(|e| crate::convert::invalid("mission", e.message().to_owned()))?;
         }
         let slot = self.campaigns.get_mut(&id).expect("resolved");
         slot.store.set_next_mission(Some(lv));
@@ -2755,15 +2729,30 @@ impl Inner {
     /// cleared.
     fn end_run(&mut self, id: u64) {
         self.sync_clock(id);
+        // The owed load ends, and a write that waited for it with it.
+        if self.copy_wait.as_ref().is_some_and(|w| w.campaign == id) {
+            self.copy_wait = None;
+        }
+        // A load already sent may still run: its file is not written over
+        // next.
+        let sent = self.campaigns.get(&id).and_then(|s| {
+            s.store
+                .owed_load()
+                .filter(|o| o.cmd.is_some())
+                .and_then(|o| slot_in(&o.path))
+        });
+        if let Some(copy) = sent {
+            self.hold_copy(id, copy);
+        }
         if let Some(s) = self.campaigns.get_mut(&id) {
-            // A load already sent may still run: its file is not written
-            // over next.
-            if let Some(o) = s.store.owed_load().filter(|o| o.cmd.is_some()).cloned() {
-                s.store.set_shell_slot(slot_in(&o.path));
-            }
             s.store.set_owed_load(None);
             s.store.set_mission_start_ms(None);
+            s.store.set_clock_reached_ms(None);
+            s.store.set_campaign_file(None);
         }
+        self.applied_at = None;
+        self.load_start = None;
+        self.file_error = None;
     }
 
     /// Suspend a campaign, or finish it with `outcome` (the encoded
@@ -2775,7 +2764,6 @@ impl Inner {
     pub fn suspend(&mut self, cfg: &Config, id: u64, outcome: Option<Vec<u8>>) {
         let finished = outcome.is_some();
         if self.active == Some(id) {
-            self.hold_after = None;
             self.send_no_campaign();
         }
         self.end_run(id);
@@ -2794,7 +2782,6 @@ impl Inner {
             } else {
                 pb::CampaignState::Suspended as i32
             };
-            s.meta.loaded_theater.clear();
             if let Some(o) = outcome {
                 s.meta.outcome = prost_types::Struct::decode(o.as_slice()).ok();
             }
@@ -2971,8 +2958,8 @@ fn record_from(meta: &pb::Campaign, theater: &str) -> CampaignRecord {
     CampaignRecord {
         name: meta.name.clone(),
         state: CampaignState::Suspended,
-        theaters: meta.theaters.clone(),
         theater: theater.to_owned(),
+        mission_file: meta.mission_file.clone(),
         clock_ms: meta.clock.as_ref().map(ms_of),
         created_ms: meta
             .created
@@ -2993,8 +2980,11 @@ fn meta_from(id: u64, schema: u32, r: &CampaignRecord, cp: Option<&Checkpoint>) 
             CampaignState::Suspended => pb::CampaignState::Suspended,
             CampaignState::Finished => pb::CampaignState::Finished,
         } as i32,
-        theaters: r.theaters.clone(),
-        loaded_theater: String::new(),
+        theater: r.theater.clone(),
+        // A campaign whose record names none (a schema 4 store's) has none
+        // until the operator names one.
+        mission_file: r.mission_file.clone(),
+        last_good: None,
         clock: r.clock_ms.map(|c| prost_types::Timestamp {
             seconds: c.div_euclid(1000),
             nanos: i32::try_from(c.rem_euclid(1000) * 1_000_000).unwrap_or(0),
@@ -3002,7 +2992,6 @@ fn meta_from(id: u64, schema: u32, r: &CampaignRecord, cp: Option<&Checkpoint>) 
         platform_schema: schema,
         component_schemas: r.component_schemas.clone().into_iter().collect(),
         created: Some(timestamp_ms(r.created_ms)),
-        templates: Vec::new(),
         outcome: r
             .outcome
             .as_ref()
@@ -3072,11 +3061,20 @@ impl Hub {
                 events_left: None,
                 backup_job: None,
                 backing_up: std::collections::BTreeSet::new(),
-                hold_after: None,
+                applied_at: None,
+                load_wait: LOAD_WAIT,
+                load_start: None,
+                file_error: None,
+                other_emitted: None,
+                rebuild_owed: false,
                 hung: false,
                 archive: BTreeMap::new(),
                 space_extra: 0,
+                space_free: None,
                 server: None,
+                held_in_memory: BTreeMap::new(),
+                copy_wait: None,
+                copy_fs: Box::new(nanoprobe_sidecar::shell::copy::Os),
                 lock: None,
                 idem_keep: cfg.idempotency_keep,
                 crash_after_events: false,
@@ -3768,7 +3766,9 @@ mod tests {
         let sim = checkpoint_info(&c).sim.expect("sim");
         assert_eq!((sim.agent_boot, sim.mission_generation), (55, 4));
     }
+    mod mission_run;
     mod payload_preset;
+    mod play;
     mod static_template;
 
     /// The committed Caucasus template.
@@ -3862,7 +3862,11 @@ mod tests {
             Some(&self.1)
         }
         fn health(&self) -> Health {
-            Health::Healthy
+            if self.0.alive() {
+                Health::Healthy
+            } else {
+                Health::Gone
+            }
         }
         fn heartbeat_age(&self) -> Option<Duration> {
             None
@@ -3873,6 +3877,26 @@ mod tests {
         fn as_any(&mut self) -> Option<&mut dyn std::any::Any> {
             Some(&mut self.0)
         }
+    }
+
+    /// Add campaign `meta` that names `<theater>.miz` in the folder backend's
+    /// mission folder, with that file's bytes as its last good copy when the
+    /// folder holds it.
+    fn add_file_campaign(
+        g: &mut Inner,
+        cfg: &Config,
+        mut meta: pb::Campaign,
+        theater: String,
+    ) -> Result<(), Status> {
+        let file = format!("{theater}.miz");
+        let bytes = g.backend.missions().and_then(|m| m.file(&file).ok());
+        meta.mission_file = file;
+        let id = meta.id;
+        g.add_campaign(cfg, meta, theater)?;
+        if let Some(b) = bytes {
+            g.keep_last_good(id, nanoprobe_sidecar::store::LastGood::new(b, 0));
+        }
+        Ok(())
     }
 
     /// A DCS whose verdict the test sets.
@@ -3989,10 +4013,8 @@ mod tests {
         };
         {
             let mut g = hub.lock();
-            g.add_campaign(&cfg, campaign(1), "Caucasus".into())
-                .expect("add");
-            g.add_campaign(&cfg, campaign(2), "Afghanistan".into())
-                .expect("add");
+            add_file_campaign(&mut g, &cfg, campaign(1), "Caucasus".into()).expect("add");
+            add_file_campaign(&mut g, &cfg, campaign(2), "Afghanistan".into()).expect("add");
             g.activate(&cfg, 1).expect("Caucasus has a file");
         }
         for _ in 0..200 {
@@ -4001,17 +4023,13 @@ mod tests {
         let mut g = hub.lock();
         assert_eq!(
             mission_loads(&mut g),
-            ["Z:\\profile\\nanoprobe\\missions\\shells\\1.a.miz"],
+            ["Z:\\profile\\nanoprobe\\missions\\.nanoprobe\\a\\Caucasus.miz"],
             "exactly one MISSION_LOAD, with dcs_dir joined to the file name"
         );
         let revision = g.campaigns[&1].store.revision();
         let e = g.activate(&cfg, 2).expect_err("no Afghanistan.miz");
         assert_eq!(e.code(), Code::FailedPrecondition);
-        assert!(
-            e.message().contains("no template for theater"),
-            "{}",
-            e.message()
-        );
+        assert!(e.message().contains("Afghanistan.miz"), "{}", e.message());
         assert_eq!(g.active, Some(1), "the earlier campaign stays active");
         assert_eq!(g.campaigns[&1].meta.state, pb::CampaignState::Active as i32);
         assert_eq!(
@@ -4037,6 +4055,7 @@ mod tests {
         let m = dir.path().join("missions");
         std::fs::create_dir(&m).expect("missions");
         std::fs::write(m.join("Caucasus.miz"), TEMPLATE).expect("miz");
+        campaign_files(&m);
         let missions = crate::real::Missions {
             dir: Some(m),
             dcs_dir: "Z:\\m".into(),
@@ -4071,7 +4090,7 @@ mod tests {
             name: "c1".into(),
             ..pb::Campaign::default()
         };
-        g.add_campaign(cfg, meta, "Caucasus".into()).expect("add");
+        add_file_campaign(&mut g, cfg, meta, "Caucasus".into()).expect("add");
         g.activate(cfg, 1).expect("activate");
         if settle {
             g.settle(Some(1));
@@ -4118,7 +4137,7 @@ mod tests {
                 name: "c1".into(),
                 ..pb::Campaign::default()
             };
-            g.add_campaign(&cfg, meta, "Caucasus".into()).expect("add");
+            add_file_campaign(&mut g, &cfg, meta, "Caucasus".into()).expect("add");
             let id = g
                 .campaigns
                 .get_mut(&1)
@@ -4204,16 +4223,22 @@ mod tests {
             assert!(owed(&hub.lock()).is_some(), "the owed load was on disk");
             steps(&hub, 300);
             let mut g = hub.lock();
-            assert_eq!(mission_loads(&mut g), ["Z:\\m\\shells\\1.a.miz"]);
+            assert_eq!(
+                mission_loads(&mut g),
+                ["Z:\\m\\.nanoprobe\\a\\Caucasus.miz"]
+            );
             assert!(owed(&g).is_none(), "APPLIED clears it");
             g.close_all().expect("close");
         }
+        // Another DCS process: its first attach owes the start load, and
+        // nothing else is sent.
         let hub = folder_hub(&cfg, &missions, 0x3000);
         hub.start();
-        steps(&hub, 100);
-        assert!(
-            mission_loads(&mut hub.lock()).is_empty(),
-            "nothing is owed on a third start"
+        steps(&hub, 300);
+        assert_eq!(
+            mission_loads(&mut hub.lock()).len(),
+            1,
+            "the new boot's start load, and no other"
         );
     }
 
@@ -4235,20 +4260,43 @@ mod tests {
             assert!(owed(&hub.lock()).is_some_and(|o| o.cmd.is_some()));
         }
         // A new DCS process: the agent boot that took the load is gone, so
-        // its command resolves unknown, and the load is not sent again.
+        // its command resolves unknown, and the load is not sent again. The
+        // new boot's start load replaces it, and the old load's failure does
+        // not stay: `load_failed` is for the newest load.
         let hub = folder_hub(&cfg, &missions, 0x5000);
         hub.start();
         steps(&hub, 300);
         let mut g = hub.lock();
-        assert!(mission_loads(&mut g).is_empty(), "no second MISSION_LOAD");
+        assert_eq!(
+            mission_loads(&mut g),
+            ["Z:\\m\\.nanoprobe\\b\\Caucasus.miz"],
+            "one MISSION_LOAD, the start load of the new boot, in the other copy"
+        );
+        let loads = g.campaigns[&1].store.loads().to_vec();
+        assert_eq!(loads.len(), 2, "{loads:?}");
+        assert_eq!(loads[0].agent_boot, 0x4000);
+        assert!(matches!(loads[0].outcome, Some(LoadOutcome::Failed(_))));
+        assert_eq!(loads[1].agent_boot, 0x5000);
+        assert_eq!(loads[1].outcome, Some(LoadOutcome::Applied));
+        assert!(loads[1].began_gen.is_some());
+        assert_eq!(
+            g.campaign_mission().expect("status").reasons,
+            Vec::<i32>::new()
+        );
         assert!(owed(&g).is_none());
-        // DCS may have taken the file: the next shell goes to the other slot.
-        assert_eq!(g.campaigns[&1].store.shell_slot(), Some(b'a'));
-        let o = g
-            .write_shell(1, "Caucasus")
-            .expect("shell")
+        // The load of the new boot was sent: the next play copy goes to the
+        // other slot again.
+        assert_eq!(g.held_copy(1), Some(b'b'));
+        let built = g
+            .build_play_copy(1, &g.next_of(1))
+            .expect("build")
             .expect("a file");
-        assert!(o.path.ends_with("1.b.miz"), "{}", o.path);
+        let o = g.write_play_copy(1, &built).expect("write").owed;
+        assert!(
+            o.path.ends_with("a\\Caucasus.miz") || o.path.ends_with("a/Caucasus.miz"),
+            "{}",
+            o.path
+        );
     }
 
     /// Journal entries written at two times, `n` of them first and one
@@ -4652,7 +4700,7 @@ mod tests {
             name: "c2".into(),
             ..pb::Campaign::default()
         };
-        g.add_campaign(&cfg, meta, "Caucasus".into()).expect("add");
+        add_file_campaign(&mut g, &cfg, meta, "Caucasus".into()).expect("add");
         g.campaigns.get_mut(&2).expect("slot").meta.state = pb::CampaignState::Finished as i32;
         let now = wall_ms();
         let entry = |i| nanoprobe_sidecar::store::Entry::Spec {
@@ -4763,7 +4811,7 @@ mod tests {
             name: "c1".into(),
             ..pb::Campaign::default()
         };
-        g.add_campaign(&cfg, meta, "Caucasus".into()).expect("add");
+        add_file_campaign(&mut g, &cfg, meta, "Caucasus".into()).expect("add");
         assert_eq!(g.rec_config(&cfg, 1).on_lost, LostPolicy::Respawn);
     }
 
@@ -4805,7 +4853,7 @@ mod tests {
                 name: "c1".into(),
                 ..pb::Campaign::default()
             };
-            g.add_campaign(&cfg, meta, "Caucasus".into()).expect("add");
+            add_file_campaign(&mut g, &cfg, meta, "Caucasus".into()).expect("add");
             let unit = nanoprobe_sidecar::store::NewUnit::new(
                 "M-113",
                 nanoprobe_sidecar::store::UnitState::default(),
@@ -4843,122 +4891,6 @@ mod tests {
                 .all(|(_, generation, ..)| *generation > before),
             "a spawn went into the previous mission: {spawns:?}, generation before {before}"
         );
-    }
-
-    #[test]
-    fn a_reload_switches_theater_and_back_with_the_other_map_s_entities_virtual() {
-        use nanoprobe_sidecar::lifecycle::State;
-        const AFGHANISTAN: &[u8] =
-            include_bytes!("../../../tests/fixtures/templates/afghanistan.miz");
-        let dir = tempfile::tempdir().expect("dir");
-        std::fs::write(dir.path().join("Caucasus.miz"), TEMPLATE).expect("miz");
-        std::fs::write(dir.path().join("Afghanistan.miz"), AFGHANISTAN).expect("miz");
-        let missions = crate::real::Missions {
-            dir: Some(dir.path().to_path_buf()),
-            dcs_dir: "Z:\\m".into(),
-        };
-        let cfg = Config::default();
-        let hub = Hub::new(
-            cfg.clone(),
-            Box::new(Folder(
-                nanoprobe_sim_fake::FakeSim::new(nanoprobe_sim_fake::Config::default()),
-                missions,
-            )),
-        );
-        hub.start();
-        let group = |theater: &str| nanoprobe_sidecar::store::NewGroup {
-            theater: theater.into(),
-            country: 2,
-            category: 2,
-            coalition: 2,
-            units: vec![nanoprobe_sidecar::store::NewUnit::new(
-                "M-113",
-                nanoprobe_sidecar::store::UnitState::default(),
-            )],
-            authority: nanoprobe_sidecar::store::Authority::Sim,
-            label: String::new(),
-            extra: nanoprobe_transport::codec::Lv::Nil,
-        };
-        let (a, b) = {
-            let mut g = hub.lock();
-            let meta = pb::Campaign {
-                id: 1,
-                name: "two maps".into(),
-                theaters: vec!["Caucasus".into(), "Afghanistan".into()],
-                ..pb::Campaign::default()
-            };
-            g.add_campaign(&cfg, meta, "Caucasus".into()).expect("add");
-            let store = &mut g.campaigns.get_mut(&1).expect("slot").store;
-            let a = store.create_group(group("Caucasus")).expect("a");
-            let b = store.create_group(group("Afghanistan")).expect("b");
-            g.activate(&cfg, 1).expect("activate");
-            (a, b)
-        };
-        let state = |hub: &Hub, id| {
-            hub.lock().campaigns[&1]
-                .store
-                .group(id)
-                .expect("group")
-                .state
-        };
-        let switch = |theater: &str| {
-            let mut g = hub.lock();
-            let any = g.backend.as_any().expect("fake");
-            any.downcast_mut::<nanoprobe_sim_fake::FakeSim>()
-                .expect("fake")
-                .set_load_theater(Some(theater.into()));
-            let next = crate::next::Next {
-                theater: theater.into(),
-                ..crate::next::Next::default()
-            };
-            g.set_next(1, &next).expect("next");
-            g.reload(&cfg, 1).expect("reload");
-            assert!(g.reload(&cfg, 1).is_err(), "one owed load at a time");
-        };
-        steps(&hub, 300);
-        assert_eq!(
-            (state(&hub, a), state(&hub, b)),
-            (State::Live, State::Virtual)
-        );
-        switch("Afghanistan");
-        steps(&hub, 300);
-        assert_eq!(
-            hub.lock().campaigns[&1]
-                .store
-                .loaded()
-                .map(|l| l.theater.clone()),
-            Some("Afghanistan".into())
-        );
-        assert_eq!(
-            (state(&hub, a), state(&hub, b)),
-            (State::Virtual, State::Live)
-        );
-        switch("Caucasus");
-        steps(&hub, 300);
-        assert_eq!(
-            (state(&hub, a), state(&hub, b)),
-            (State::Live, State::Virtual)
-        );
-        let mut g = hub.lock();
-        assert_eq!(
-            mission_loads(&mut g),
-            [
-                "Z:\\m\\shells\\1.a.miz",
-                "Z:\\m\\shells\\1.b.miz",
-                "Z:\\m\\shells\\1.a.miz"
-            ],
-            "each shell goes to the slot the last load did not name"
-        );
-        let e = g
-            .set_next(
-                1,
-                &crate::next::Next {
-                    theater: "Syria".into(),
-                    ..crate::next::Next::default()
-                },
-            )
-            .expect_err("not a theater of the campaign");
-        assert_eq!(e.code(), Code::InvalidArgument);
     }
 
     /// The clock across an applied load whose mission starts late, a
@@ -5013,12 +4945,13 @@ mod tests {
         let clock = |hub: &Hub| hub.lock().clock_ms(1).expect("clock");
         {
             let mut g = hub.lock();
-            g.add_campaign(
+            add_file_campaign(
+                &mut g,
                 &cfg,
                 pb::Campaign {
                     id: 1,
                     name: "c".into(),
-                    theaters: vec!["Caucasus".into()],
+                    theater: "Caucasus".into(),
                     clock: Some(prost_types::Timestamp {
                         seconds: at(2030, 1, 1) / 1000,
                         nanos: 0,
@@ -5062,19 +4995,43 @@ mod tests {
         );
 
         // An applied load whose mission starts 40 frames later: the clock is
-        // the new start until the new generation's first sample.
+        // the record's, which does not advance, until the new generation
+        // begins; then it is the new start plus the generation's model time.
         {
             let mut g = hub.lock();
             g.set_next(1, &next(at(2050, 6, 1))).expect("next");
             g.reload(&cfg, 1).expect("reload");
         }
         until_applied(&hub);
-        assert_eq!(clock(&hub), at(2050, 6, 1), "no old model time is added");
+        let waiting = clock(&hub);
+        assert!(
+            waiting >= after_refusal && waiting < at(2031, 1, 1),
+            "the clock waits at the record's: {waiting}"
+        );
+        for _ in 0..5 {
+            hub.step().expect("step");
+        }
+        assert_eq!(clock(&hub), waiting, "and does not advance");
         for _ in 0..200 {
             hub.step().expect("step");
         }
         let before_restart = clock(&hub);
-        assert!(before_restart > at(2050, 6, 1));
+        assert!(
+            before_restart > at(2050, 6, 1) && before_restart < at(2050, 6, 2),
+            "the new start and no old model time: {before_restart}"
+        );
+        assert!(
+            hub.lock().campaigns[&1]
+                .store
+                .next_mission()
+                .is_none_or(|v| {
+                    crate::next::Next::from_lv(v)
+                        .expect("next")
+                        .start_ms
+                        .is_none()
+                }),
+            "the start is used once: the generation cleared it"
+        );
 
         // A DCS restart runs a mission the campaign did not load: the clock
         // does not go back.
@@ -5092,7 +5049,12 @@ mod tests {
             after_restart >= before_restart,
             "the clock went back from {before_restart} to {after_restart}"
         );
-        assert_eq!(hub.lock().campaigns[&1].store.mission_start_ms(), None);
+        // The new boot's start load carries the clock reached.
+        let start = hub.lock().campaigns[&1].store.mission_start_ms();
+        assert!(
+            start.is_some_and(|s| s + 1_000 >= before_restart),
+            "start {start:?}, before the restart {before_restart}"
+        );
     }
 
     /// The shell of a reload: the start and the weather a request set, in
@@ -5127,12 +5089,13 @@ mod tests {
         };
         {
             let mut g = hub.lock();
-            g.add_campaign(
+            add_file_campaign(
+                &mut g,
                 &cfg,
                 pb::Campaign {
                     id: 1,
                     name: "c".into(),
-                    theaters: vec!["Caucasus".into()],
+                    theater: "Caucasus".into(),
                     ..pb::Campaign::default()
                 },
                 "Caucasus".into(),
@@ -5173,7 +5136,6 @@ mod tests {
             },
         );
         let next = crate::services::mission::next_of(Some(&pb::NextMission {
-            theater: String::new(),
             start: Some(prost_types::Timestamp {
                 seconds: start.unix_ms() / 1000,
                 nanos: 0,
@@ -5189,7 +5151,13 @@ mod tests {
             g.reload(&cfg, 1).expect("reload");
         }
         let read = |slot: &str| {
-            std::fs::read(dir.path().join("shells").join(format!("1.{slot}.miz"))).expect("shell")
+            std::fs::read(
+                dir.path()
+                    .join(".nanoprobe")
+                    .join(slot)
+                    .join("Caucasus.miz"),
+            )
+            .expect("shell")
         };
         let b = read("b");
         assert_eq!(shell::start_of(&b), Ok(start));
@@ -5226,7 +5194,8 @@ mod tests {
         let cfg = Config::default();
         let hub = Hub::new(cfg.clone(), Box::new(Silent));
         let mut g = hub.lock();
-        g.add_campaign(
+        add_file_campaign(
+            &mut g,
             &cfg,
             pb::Campaign {
                 id: 1,
@@ -5300,12 +5269,13 @@ mod tests {
         hub.start();
         {
             let mut g = hub.lock();
-            g.add_campaign(
+            add_file_campaign(
+                &mut g,
                 &cfg,
                 pb::Campaign {
                     id: 1,
                     name: "c1".into(),
-                    theaters: vec!["Caucasus".into(), "Afghanistan".into()],
+                    theater: "Caucasus".into(),
                     ..pb::Campaign::default()
                 },
                 "Caucasus".into(),
@@ -5332,40 +5302,43 @@ mod tests {
         assert_eq!(e.code(), Code::FailedPrecondition);
         steps(&hub, 300);
         let mut g = hub.lock();
-        // No template for the next theater, and an airport the template lacks.
-        let next = |theater: &str, dynamic| crate::next::Next {
-            theater: theater.into(),
+        // An airport the mission file lacks is refused by UpdateMission.
+        let next = |dynamic| crate::next::Next {
             dynamic,
             ..crate::next::Next::default()
         };
-        g.set_next(1, &next("Afghanistan", Vec::new()))
-            .expect("next");
         let e = g
-            .reload_check(None, Some(&lease), 0)
-            .expect_err("no template");
-        assert!(
-            e.message().contains("no template for theater"),
-            "{}",
-            e.message()
-        );
-        g.set_next(
-            1,
-            &next(
-                "",
-                vec![nanoprobe_sidecar::shell::DynamicSpawn {
+            .set_next(
+                1,
+                &next(vec![nanoprobe_sidecar::shell::DynamicSpawn {
                     airbase: 99_999,
                     enabled: true,
                     hot_start: false,
-                }],
-            ),
-        )
-        .expect("next");
-        let e = g
-            .reload_check(None, Some(&lease), 0)
+                }]),
+            )
             .expect_err("no airport");
         assert_eq!(e.code(), Code::InvalidArgument);
+        assert!(g.next_of(1).dynamic.is_empty(), "nothing stored");
+        // A play copy that does not build is refused by the reload: the file
+        // is gone and the campaign holds no last good copy.
+        g.campaigns
+            .get_mut(&1)
+            .expect("slot")
+            .store
+            .set_last_good(None);
+        std::fs::remove_file(missions.dir.as_ref().expect("dir").join("Caucasus.miz"))
+            .expect("remove");
+        let e = g
+            .reload_check(None, Some(&lease), 0)
+            .expect_err("no play copy");
+        assert_eq!(e.code(), Code::FailedPrecondition);
+        assert!(e.message().starts_with("the play copy"), "{}", e.message());
         let loads = mission_loads(&mut g).len();
-        g.set_next(1, &next("", Vec::new())).expect("next");
+        std::fs::write(
+            missions.dir.as_ref().expect("dir").join("Caucasus.miz"),
+            TEMPLATE,
+        )
+        .expect("restore");
         g.reload_check(None, Some(&lease), 0).expect("accepted");
         assert_eq!(mission_loads(&mut g).len(), loads, "a check sends nothing");
     }
@@ -5375,8 +5348,8 @@ mod tests {
         use nanoprobe_proto::v1alpha1::campaign_service_client::CampaignServiceClient;
         use nanoprobe_proto::v1alpha1::session_service_client::SessionServiceClient;
         let s = served_folder().await;
-        // `shells` is a file: the shell cannot be saved.
-        std::fs::write(s._dirs.path().join("missions").join("shells"), b"x").expect("file");
+        // `.nanoprobe` is a file: the play copy cannot be written.
+        std::fs::write(s._dirs.path().join("missions").join(".nanoprobe"), b"x").expect("file");
         let mut session = SessionServiceClient::new(s.channel.clone());
         let mut campaigns = CampaignServiceClient::new(s.channel.clone());
         let lease = session
@@ -5392,7 +5365,7 @@ mod tests {
         let e = campaigns
             .create_campaign(create(&lease, "c7", "Caucasus", true))
             .await
-            .expect_err("no shell");
+            .expect_err("no play copy");
         assert_eq!(e.code(), Code::FailedPrecondition, "{e}");
         assert!(e.message().contains("could not be written"), "{e}");
         let listed = campaigns
@@ -5407,17 +5380,18 @@ mod tests {
     }
 
     #[test]
-    fn a_full_file_system_refuses_a_copy_and_a_template() {
+    fn a_full_file_system_refuses_a_copy() {
         let (_dir, missions, cfg) = owed_setup();
         let hub = folder_hub(&cfg, &missions, 0x1000);
         hub.start();
         let mut g = hub.lock();
-        g.add_campaign(
+        add_file_campaign(
+            &mut g,
             &cfg,
             pb::Campaign {
                 id: 1,
                 name: "c1".into(),
-                theaters: vec!["Caucasus".into()],
+                theater: "Caucasus".into(),
                 ..pb::Campaign::default()
             },
             "Caucasus".into(),
@@ -5431,7 +5405,6 @@ mod tests {
             assert_eq!(nanoprobe_proto::errors::reason(&e), ErrorReason::SpaceLow);
         };
         low(g.space_check(1, 0));
-        low(g.set_template(1, "Caucasus", Some(TEMPLATE.to_vec())));
         // A closed store is read through a copy, which needs room too.
         g.suspend(&cfg, 1, None);
         g.settle(Some(1));
@@ -5466,7 +5439,8 @@ mod tests {
         };
         {
             let mut g = hub.lock();
-            g.add_campaign(
+            add_file_campaign(
+                &mut g,
                 &cfg,
                 pb::Campaign {
                     id: 1,
@@ -5477,7 +5451,6 @@ mod tests {
             )
             .expect("add");
             let next = crate::next::Next {
-                theater: String::new(),
                 start_ms: Some(start.unix_ms()),
                 weather: None,
                 dynamic: vec![DynamicSpawn {
@@ -5493,7 +5466,8 @@ mod tests {
             g.activate(&cfg, 1).expect("activate");
             assert_eq!(owed(&g).and_then(|o| o.start_ms), Some(start.unix_ms()));
         }
-        let written = std::fs::read(dir.path().join("shells").join("1.a.miz")).expect("shell");
+        let written = std::fs::read(dir.path().join(".nanoprobe").join("a").join("Caucasus.miz"))
+            .expect("shell");
         assert_eq!(shell::start_of(&written), Ok(start));
         let warehouses = shell::members(&written)
             .expect("members")
@@ -5534,10 +5508,10 @@ mod tests {
         let meta = pb::Campaign {
             id: 1,
             name: "c1".into(),
-            theaters: vec!["Caucasus".into()],
+            theater: "Caucasus".into(),
             ..pb::Campaign::default()
         };
-        g.add_campaign(&cfg, meta, "Caucasus".into()).expect("add");
+        add_file_campaign(&mut g, &cfg, meta, "Caucasus".into()).expect("add");
         let key = |kind: u8, name: &str| MissionFileKey {
             kind,
             aircraft_type: String::new(),
@@ -5580,10 +5554,11 @@ mod tests {
             .expect_err("named");
         assert_eq!(e.code(), Code::FailedPrecondition);
         // The shell carries the file, keyed, and the image list names it.
-        let (bytes, _) = g
-            .render_shell(1, "Caucasus")
+        let bytes = g
+            .build_play_copy(1, &g.next_of(1))
             .expect("render")
-            .expect("shell");
+            .expect("shell")
+            .bytes;
         let m = shell::members(&bytes).expect("members");
         let get = |n: &str| m.iter().find(|(x, _)| x == n).map(|(_, d)| d.clone());
         assert_eq!(get("l10n/DEFAULT/brief.png"), Some(b"png".to_vec()));
@@ -5604,12 +5579,10 @@ mod tests {
         let meta = pb::Campaign {
             id: 1,
             name: "c1".into(),
-            theaters: vec!["Caucasus".into()],
+            theater: "Caucasus".into(),
             ..pb::Campaign::default()
         };
-        hub.lock()
-            .add_campaign(&cfg, meta, "Caucasus".into())
-            .expect("add");
+        add_file_campaign(&mut hub.lock(), &cfg, meta, "Caucasus".into()).expect("add");
         (dir, cfg, hub)
     }
 
@@ -5624,7 +5597,7 @@ mod tests {
     #[test]
     fn a_mission_file_name_differing_in_case_from_a_template_file_is_refused() {
         use nanoprobe_sidecar::shell;
-        let (_dir, _cfg, hub) = mission_file_hub();
+        let (dir, _cfg, hub) = mission_file_hub();
         let mut g = hub.lock();
         let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         let mut members = shell::members(TEMPLATE).expect("members");
@@ -5637,7 +5610,7 @@ mod tests {
             std::io::Write::write_all(&mut w, &d).expect("write");
         }
         let miz = w.finish().expect("zip").into_inner();
-        g.set_template(1, "Caucasus", Some(miz)).expect("template");
+        std::fs::write(dir.path().join("missions").join("Caucasus.miz"), miz).expect("miz");
         let e = g
             .set_mission_file(1, &mission_key(1, "alarm.ogg"), Some(b"ogg".to_vec()))
             .expect_err("case");
@@ -5695,16 +5668,21 @@ mod tests {
         // No shell is applied yet: every name stays as given.
         assert_eq!(g.sound_path(1, "beacon.ogg"), None);
         assert_eq!(g.picture_key(1, "brief.png"), None);
-        let (bytes, _) = g
-            .render_shell(1, "Caucasus")
+        let bytes = g
+            .build_play_copy(1, &g.next_of(1))
             .expect("render")
-            .expect("shell");
-        shell::save(&dir.path().join("missions"), 1, b'a', &bytes).expect("save");
-        g.campaigns
-            .get_mut(&1)
-            .expect("slot")
-            .store
-            .set_shell_slot(Some(b'a'));
+            .expect("shell")
+            .bytes;
+        shell::copy::save(
+            &shell::copy::Os,
+            &dir.path().join("missions"),
+            "Caucasus.miz",
+            None,
+            &bytes,
+        )
+        .expect("save");
+        g.server = Some(ServerStore::open(dir.path(), 0).expect("server store"));
+        g.hold_copy(1, b'a');
         assert_eq!(
             g.sound_path(1, "beacon.ogg").as_deref(),
             Some("l10n/DEFAULT/beacon.ogg")
@@ -5761,127 +5739,55 @@ mod tests {
     }
 
     #[test]
-    fn a_campaign_template_is_checked_kept_and_written_into_its_shell() {
-        use nanoprobe_sidecar::shell;
-        let (_dir, missions, cfg) = owed_setup();
-        let hub = folder_hub(&cfg, &missions, 0x1000);
-        hub.start();
-        let mut g = hub.lock();
-        let meta = pb::Campaign {
-            id: 1,
-            name: "c1".into(),
-            theaters: vec!["Caucasus".into()],
-            ..pb::Campaign::default()
-        };
-        g.add_campaign(&cfg, meta, "Caucasus".into()).expect("add");
-        let code = |r: Result<(), Status>| r.expect_err("refused").code();
-        assert_eq!(
-            code(g.set_template(1, "Syria", Some(TEMPLATE.to_vec()))),
-            Code::InvalidArgument
-        );
-        assert_eq!(
-            code(g.set_template(1, "Caucasus", Some(b"not a zip".to_vec()))),
-            Code::InvalidArgument
-        );
-        // A placed unit whose name reads as a platform name.
-        let platform = nanoprobe_transport::names::name(
-            nanoprobe_transport::names::Kind::Group,
-            nanoprobe_transport::names::tag_of(1),
-            5,
-        );
-        let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-        for (n, d) in shell::members(TEMPLATE).expect("members") {
-            let d = if n == "mission" {
-                String::from_utf8(d)
-                    .expect("utf-8")
-                    .replacen(
-                        "[\"name\"] = \"neutrals\",\n\t\t\t[\"country\"] = {},",
-                        &format!(
-                            "[\"name\"] = \"neutrals\",\n\t\t\t[\"country\"] = {{ [1] = {{ [\"id\"] = 82, [\"name\"] = \"UN Peacekeepers\", [\"vehicle\"] = {{ [\"group\"] = {{ [1] = {{ [\"name\"] = \"placed\", [\"units\"] = {{ [1] = {{ [\"name\"] = {platform:?}, [\"type\"] = \"M-113\" }} }} }} }} }} }} }},"
-                        ),
-                        1,
-                    )
-                    .into_bytes()
-            } else {
-                d
-            };
-            w.start_file(n.as_str(), zip::write::SimpleFileOptions::default())
-                .expect("start");
-            std::io::Write::write_all(&mut w, &d).expect("write");
-        }
-        let named = w.finish().expect("zip").into_inner();
-        let e = g
-            .set_template(1, "Caucasus", Some(named))
-            .expect_err("platform name");
-        assert!(e.message().contains("platform name"), "{}", e.message());
-
-        // The campaign's own template, with weather of its own, wins.
-        let weather = {
-            use nanoprobe_transport::codec::Lv;
-            let k = |s: &str| Lv::String(s.as_bytes().to_vec());
-            Lv::Table(vec![
-                (k("own"), Lv::Bool(true)),
-                (k("clouds"), Lv::Table(Vec::new())),
-                (k("season"), Lv::Table(Vec::new())),
-            ])
-        };
-        let own = shell::write(
-            TEMPLATE,
-            &shell::Runtime {
-                weather: Some(weather.clone()),
-                ..shell::Runtime::default()
-            },
-        )
-        .expect("own");
-        g.set_template(1, "Caucasus", Some(own)).expect("set");
-        assert_eq!(g.campaigns[&1].meta.templates, ["Caucasus"]);
-        g.activate(&cfg, 1).expect("activate");
-        let path = missions
-            .dir
-            .as_ref()
-            .expect("dir")
-            .join("shells")
-            .join("1.a.miz");
-        let written = std::fs::read(path).expect("shell");
-        let mission = shell::members(&written)
-            .expect("members")
-            .into_iter()
-            .find(|(n, _)| n == "mission")
-            .expect("mission")
-            .1;
-        let d = shell::lua::parse(&mission).expect("parse");
-        let w = d.root.get(&shell::lua::Key::s("weather")).expect("weather");
-        assert_eq!(shell::lua::value(&mission, w), Some(weather));
-        g.set_template(1, "Caucasus", None).expect("remove");
-        assert!(g.campaigns[&1].meta.templates.is_empty());
-    }
-
-    #[test]
-    fn a_theater_name_is_a_file_name_and_nothing_else() {
+    fn a_mission_file_is_a_file_name_in_the_folder_and_nothing_else() {
         let dir = tempfile::tempdir().expect("dir");
         std::fs::write(dir.path().join("Caucasus.miz"), TEMPLATE).expect("miz");
         let m = crate::real::Missions {
             dir: Some(dir.path().to_path_buf()),
             dcs_dir: "/profile/missions".into(),
         };
-        assert_eq!(m.template("Caucasus").as_deref(), Ok(TEMPLATE));
+        assert_eq!(m.file("Caucasus.miz").ok().as_deref(), Some(TEMPLATE));
         assert_eq!(
-            m.shell_dcs_path(42, b'b'),
-            "/profile/missions/shells/42.b.miz"
+            m.play_dcs_path(b'b', "Caucasus.miz"),
+            "/profile/missions/.nanoprobe/b/Caucasus.miz"
         );
-        for bad in ["", "caucasus", "../Caucasus", "Cau/casus", "Caucasus.miz"] {
-            assert!(m.template(bad).is_err(), "{bad:?}");
+        for bad in [
+            "",
+            "caucasus.miz",
+            "../Caucasus.miz",
+            "Cau/casus.miz",
+            "Caucasus",
+        ] {
+            assert!(m.file(bad).is_err(), "{bad:?}");
         }
         let unset = crate::real::Missions {
             dir: Some(dir.path().to_path_buf()),
             dcs_dir: String::new(),
         };
-        assert!(unset.template("Caucasus").is_err());
+        assert!(unset.dir().expect_err("dcs_dir").contains("dcs_dir"));
+        let none = crate::real::Missions {
+            dir: None,
+            dcs_dir: "/m".into(),
+        };
+        assert!(none.dir().expect_err("dir").contains("[missions] dir"));
+        assert!(none.file("Caucasus.miz").is_err());
         let long = crate::real::Missions {
             dir: None,
             dcs_dir: "x".repeat(crate::real::PATH_MAX),
         };
         assert!(long.check().is_err());
+    }
+
+    /// A copy of the Caucasus mission for each campaign name the service
+    /// tests create, as `create` names them.
+    fn campaign_files(missions: &std::path::Path) {
+        for name in ["a", "b", "c", "x", "c7"]
+            .into_iter()
+            .map(String::from)
+            .chain((0..64).map(|n| format!("c{n}")))
+        {
+            std::fs::write(missions.join(format!("Caucasus.{name}.miz")), TEMPLATE).expect("miz");
+        }
     }
 
     /// A hub over [`Folder`] with its store on disk, served on a loopback
@@ -5902,6 +5808,7 @@ mod tests {
         std::fs::create_dir_all(&missions).expect("missions");
         std::fs::create_dir_all(&store).expect("store");
         std::fs::write(missions.join("Caucasus.miz"), TEMPLATE).expect("miz");
+        campaign_files(&missions);
         let cfg = Config {
             store: Some(crate::config::StoreFiles::new(store.clone())),
             ..Config::default()
@@ -5964,8 +5871,14 @@ mod tests {
         pb::CreateCampaignRequest {
             lease: Some(lease.clone()),
             name: name.into(),
-            theaters: vec![theater.into()],
-            first_theater: theater.into(),
+            // A campaign that is not finished names its own file: the folder
+            // holds a copy of the Caucasus mission for each campaign name
+            // the tests use (`served_folder`).
+            mission_file: if theater == "Caucasus" {
+                format!("Caucasus.{name}.miz")
+            } else {
+                format!("{theater}.miz")
+            },
             clock: None,
             activate,
             idempotency: Some(pb::Idempotency {
@@ -6029,16 +5942,20 @@ mod tests {
             campaign_id: 0,
         };
         let e = mission
-            .set_next_mission(pb::SetNextMissionRequest {
+            .update_mission(pb::UpdateMissionRequest {
                 write: Some(write("next-bad")),
-                next: Some(pb::NextMission {
-                    theater: "Afghanistan".into(),
-                    ..pb::NextMission::default()
+                mission: Some(pb::NextMission::default()),
+                update_mask: Some(prost_types::FieldMask {
+                    paths: vec!["theater".into()],
                 }),
             })
             .await
-            .expect_err("not a theater of the campaign");
+            .expect_err("theater is not a field of NextMission");
         assert_eq!(e.code(), Code::InvalidArgument);
+        assert_eq!(
+            nanoprobe_proto::errors::detail(&e).expect("detail").field,
+            "update_mask"
+        );
         // The activation's load is applied before a reload is taken.
         for _ in 0..100 {
             if s.hub.lock().campaigns[&a].store.owed_load().is_none() {
@@ -6091,7 +6008,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_refused_theater_changes_nothing_through_the_services() {
+    async fn a_refused_mission_file_changes_nothing_through_the_services() {
         use nanoprobe_proto::errors;
         use nanoprobe_proto::v1alpha1::campaign_service_client::CampaignServiceClient;
         use nanoprobe_proto::v1alpha1::session_service_client::SessionServiceClient;
@@ -6115,10 +6032,10 @@ mod tests {
             .create_campaign(create(&lease, "x", "Afghanistan", true))
             .await
             .expect_err("no Afghanistan.miz");
-        assert_eq!(e.code(), Code::FailedPrecondition, "{e}");
+        assert_eq!(e.code(), Code::NotFound, "{e}");
         let d = errors::detail(&e).expect("detail");
-        assert_eq!(d.reason, pb::ErrorReason::Unspecified as i32);
-        assert_eq!(d.field, "theater");
+        assert_eq!(d.reason, pb::ErrorReason::MissionFileNotFound as i32);
+        assert_eq!(d.field, "mission_file");
         let listed = campaigns
             .list_campaigns(pb::ListCampaignsRequest {})
             .await
@@ -6136,6 +6053,10 @@ mod tests {
             .campaign
             .expect("campaign")
             .id;
+        // The file is there when the campaign is made and gone at its
+        // activation.
+        let afghanistan = s._dirs.path().join("missions").join("Afghanistan.miz");
+        std::fs::write(&afghanistan, TEMPLATE).expect("miz");
         let b = campaigns
             .create_campaign(create(&lease, "b", "Afghanistan", false))
             .await
@@ -6144,6 +6065,18 @@ mod tests {
             .campaign
             .expect("campaign")
             .id;
+        std::fs::remove_file(&afghanistan).expect("remove");
+        // With the file gone the build uses the last good copy: the campaign
+        // holds none here.
+        {
+            let mut g = s.hub.lock();
+            g.open_store(b).expect("open");
+            g.campaigns
+                .get_mut(&b)
+                .expect("slot")
+                .store
+                .set_last_good(None);
+        }
         // Let a's MISSION_LOAD go out before the refused call.
         for _ in 0..200 {
             if owed(&s.hub.lock()).is_none() {
@@ -6206,7 +6139,8 @@ mod tests {
         {
             let mut g = hub.lock();
             for (id, name) in [(1, "a"), (2, "b")] {
-                g.add_campaign(
+                add_file_campaign(
+                    &mut g,
                     &cfg,
                     pb::Campaign {
                         id,
@@ -6341,76 +6275,6 @@ mod tests {
         assert_eq!(listed.campaigns.len(), 2);
         let _ = s.stop.send(());
         s.task.await.expect("join").expect("serve");
-    }
-
-    /// DCS restarts into a mission on a map the campaign lacks; a reload with
-    /// no next theater brings the campaign back to its own map.
-    #[test]
-    fn a_reload_after_a_restart_on_a_foreign_theater_uses_the_campaign_s_own() {
-        let (_dir, missions, cfg) = owed_setup();
-        let hub = folder_hub(&cfg, &missions, 0x1000);
-        hub.start();
-        add_and_activate(&hub, &cfg, true);
-        steps(&hub, 300);
-        {
-            let mut g = hub.lock();
-            let fake = g
-                .backend
-                .as_any()
-                .expect("fake")
-                .downcast_mut::<nanoprobe_sim_fake::FakeSim>()
-                .expect("fake");
-            fake.restart_dcs();
-            fake.load_mission_on("Afghanistan");
-            let boot = g.sidecar_boot;
-            g.backend.attach(boot);
-        }
-        steps(&hub, 300);
-        let g = hub.lock();
-        assert_eq!(
-            g.campaigns[&1].store.loaded().map(|l| l.theater.clone()),
-            Some("Afghanistan".into()),
-            "DCS runs a map the campaign lacks"
-        );
-        assert_eq!(g.reload_theater(1).expect("theater"), "Caucasus");
-    }
-
-    /// A start set for another theater waits for a load of that theater.
-    #[test]
-    fn a_start_for_another_theater_survives_a_shell_write() {
-        let (_dir, missions, cfg) = owed_setup();
-        let hub = folder_hub(&cfg, &missions, 0x1000);
-        hub.start();
-        let mut g = hub.lock();
-        g.add_campaign(
-            &cfg,
-            pb::Campaign {
-                id: 1,
-                name: "c1".into(),
-                theaters: vec!["Caucasus".into(), "Afghanistan".into()],
-                ..pb::Campaign::default()
-            },
-            "Caucasus".into(),
-        )
-        .expect("add");
-        g.set_next(
-            1,
-            &crate::next::Next {
-                theater: "Afghanistan".into(),
-                start_ms: Some(1_900_000_000_000),
-                ..crate::next::Next::default()
-            },
-        )
-        .expect("next");
-        let start = |g: &Inner| {
-            crate::next::Next::from_lv(g.campaigns[&1].store.next_mission().expect("next"))
-                .expect("reads")
-                .start_ms
-        };
-        g.shell_written(1, "Caucasus");
-        assert_eq!(start(&g), Some(1_900_000_000_000), "kept for Afghanistan");
-        g.shell_written(1, "Afghanistan");
-        assert_eq!(start(&g), None, "used by the Afghanistan shell");
     }
 
     /// The status reports the last scheduled backup that succeeded and the
@@ -6805,7 +6669,7 @@ mod tests {
         drop(hub);
 
         // The file is gone, and DCS and the sidecar are new.
-        std::fs::remove_file(dir.path().join("missions").join("Caucasus.miz")).expect("remove");
+        std::fs::remove_file(dir.path().join("missions").join("Caucasus.a.miz")).expect("remove");
         let hub = Hub::open(
             cfg,
             Box::new(Folder(
@@ -6837,348 +6701,6 @@ mod tests {
         task.await.expect("join").expect("serve");
     }
 
-    /// The weather a shell or a template carries, as the shell writer reads it.
-    fn weather_of(miz: &[u8]) -> Option<nanoprobe_transport::codec::Lv> {
-        use nanoprobe_sidecar::shell;
-        let mission = shell::members(miz)
-            .expect("members")
-            .into_iter()
-            .find(|(n, _)| n == "mission")
-            .expect("mission")
-            .1;
-        let d = shell::lua::parse(&mission).expect("parse");
-        let w = d.root.get(&shell::lua::Key::s("weather")).expect("weather");
-        shell::lua::value(&mission, w)
-    }
-
-    /// `SetCampaignTemplate` by path (spec/persistence.md, "Set a template"):
-    /// the file is copied into the store when the call is made, each refusal
-    /// changes nothing, and an activation, a reload, a backup, an export and
-    /// a restarted sidecar use the copy with the file gone. The mission
-    /// folder holds no shared template, so every shell written here comes
-    /// from the copy.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_template_is_copied_from_its_path_and_the_file_is_not_read_again() {
-        use nanoprobe_proto::errors;
-        use nanoprobe_proto::v1alpha1::campaign_service_client::CampaignServiceClient;
-        use nanoprobe_proto::v1alpha1::mission_service_client::MissionServiceClient;
-        use nanoprobe_sidecar::shell;
-        use nanoprobe_sidecar::store::template_of;
-        use sha2::Digest;
-
-        let (dir, missions, mut cfg) = owed_setup();
-        let shared = missions.dir.clone().expect("dir");
-        std::fs::remove_file(shared.join("Caucasus.miz")).expect("no shared template");
-        let listed = dir.path().join("templates");
-        let unlisted = dir.path().join("elsewhere");
-        std::fs::create_dir_all(listed.join("sub")).expect("listed");
-        std::fs::create_dir_all(&unlisted).expect("unlisted");
-        cfg.template_dirs = vec![listed.clone()];
-        let weather = {
-            use nanoprobe_transport::codec::Lv;
-            let k = |s: &str| Lv::String(s.as_bytes().to_vec());
-            Lv::Table(vec![
-                (k("own"), Lv::Bool(true)),
-                (k("clouds"), Lv::Table(Vec::new())),
-                (k("season"), Lv::Table(Vec::new())),
-            ])
-        };
-        let own = shell::write(
-            TEMPLATE,
-            &shell::Runtime {
-                weather: Some(weather.clone()),
-                ..shell::Runtime::default()
-            },
-        )
-        .expect("own");
-        let source = listed.join("own.miz");
-        std::fs::write(&source, &own).expect("source");
-        std::fs::write(unlisted.join("own.miz"), &own).expect("unlisted source");
-        std::fs::write(listed.join("bad.miz"), b"not a zip").expect("bad");
-        std::fs::write(listed.join("empty.miz"), b"").expect("empty");
-        let text = |p: &std::path::Path| p.to_str().expect("utf-8").to_owned();
-
-        let backend = |missions: &crate::real::Missions| {
-            Box::new(Folder(
-                nanoprobe_sim_fake::FakeSim::new(nanoprobe_sim_fake::Config::default()),
-                missions.clone(),
-            ))
-        };
-        let hub = Hub::open(cfg.clone(), backend(&missions)).expect("hub");
-        let (channel, stop, task) = serve_hub(&hub).await;
-        let lease = lease_of(&channel).await;
-        let mut campaigns = CampaignServiceClient::new(channel.clone());
-        let mut mission = MissionServiceClient::new(channel.clone());
-        let a = campaigns
-            .create_campaign(pb::CreateCampaignRequest {
-                theaters: vec!["Caucasus".into(), "Afghanistan".into()],
-                ..create(&lease, "a", "Caucasus", false)
-            })
-            .await
-            .expect("a")
-            .into_inner()
-            .campaign
-            .expect("campaign")
-            .id;
-        let set = |key: &str, theater: &str, path: String| pb::SetCampaignTemplateRequest {
-            write: Some(pb::Write {
-                lease: Some(lease.clone()),
-                idempotency: Some(pb::Idempotency { key: key.into() }),
-                campaign_id: a,
-            }),
-            theater: theater.into(),
-            path,
-        };
-        let store_path = hub.lock().files().expect("files").store_path(CampaignId(a));
-        let kept = || template_of(&store_path, "Caucasus").expect("read");
-
-        // Every refusal names its field and leaves the campaign as it was.
-        let refusals = [
-            (
-                "r-unlisted",
-                "Caucasus",
-                text(&unlisted.join("own.miz")),
-                "path",
-            ),
-            (
-                "r-dots",
-                "Caucasus",
-                text(&listed.join("../elsewhere/own.miz")),
-                "path",
-            ),
-            (
-                "r-missing",
-                "Caucasus",
-                text(&listed.join("none.miz")),
-                "path",
-            ),
-            ("r-folder", "Caucasus", text(&listed.join("sub")), "path"),
-            ("r-relative", "Caucasus", "own.miz".to_owned(), "path"),
-            (
-                "r-not-zip",
-                "Caucasus",
-                text(&listed.join("bad.miz")),
-                "path",
-            ),
-            (
-                "r-empty",
-                "Caucasus",
-                text(&listed.join("empty.miz")),
-                "path",
-            ),
-            // The file is a Caucasus mission.
-            ("r-member", "Afghanistan", text(&source), "path"),
-            ("r-theater", "Syria", text(&source), "theater"),
-        ];
-        for (key, theater, path, field) in &refusals {
-            let e = campaigns
-                .set_campaign_template(set(key, theater, path.clone()))
-                .await
-                .expect_err(key);
-            assert_eq!(e.code(), Code::InvalidArgument, "{key}: {e}");
-            assert_eq!(errors::reason(&e), ErrorReason::InvalidField, "{key}");
-            assert_eq!(errors::detail(&e).expect("detail").field, *field, "{key}");
-            assert!(hub.lock().campaigns[&a].meta.templates.is_empty(), "{key}");
-            assert_eq!(kept(), None, "{key}");
-        }
-
-        // Set: the store holds the file's bytes.
-        let shown = campaigns
-            .set_campaign_template(set("set-1", "Caucasus", text(&source)))
-            .await
-            .expect("set")
-            .into_inner()
-            .campaign
-            .expect("campaign");
-        assert_eq!(shown.templates, ["Caucasus"]);
-        assert_eq!(kept().as_deref(), Some(&own[..]));
-
-        // A refused replacement keeps the copy.
-        for (key, path) in [
-            ("r2-not-zip", text(&listed.join("bad.miz"))),
-            ("r2-unlisted", text(&unlisted.join("own.miz"))),
-        ] {
-            campaigns
-                .set_campaign_template(set(key, "Caucasus", path))
-                .await
-                .expect_err(key);
-            assert_eq!(kept().as_deref(), Some(&own[..]), "{key}");
-        }
-
-        // An edit of the file changes nothing until the template is set
-        // again; then the file goes, with its folder.
-        let edited = shell::write(TEMPLATE, &shell::Runtime::default()).expect("edited");
-        std::fs::write(&source, &edited).expect("edit");
-        assert_eq!(kept().as_deref(), Some(&own[..]));
-        std::fs::remove_dir_all(&listed).expect("remove the listed folder");
-
-        // A repeat under the answered key gets the first answer; a new call
-        // for the missing file is refused and keeps the copy.
-        let again = campaigns
-            .set_campaign_template(set("set-1", "Caucasus", text(&source)))
-            .await
-            .expect("the repeat")
-            .into_inner()
-            .campaign
-            .expect("campaign");
-        assert_eq!(again.templates, ["Caucasus"]);
-        campaigns
-            .set_campaign_template(set("set-2", "Caucasus", text(&source)))
-            .await
-            .expect_err("the file is gone");
-        assert_eq!(kept().as_deref(), Some(&own[..]));
-
-        // An activation and a reload write their shells from the copy.
-        let shell_of = |slot: &str| {
-            std::fs::read(shared.join("shells").join(format!("{a}.{slot}.miz"))).expect("shell")
-        };
-        let applied = |hub: &Arc<Hub>| {
-            let hub = Arc::clone(hub);
-            async move {
-                for _ in 0..500 {
-                    if hub.lock().campaigns[&a].store.owed_load().is_none() {
-                        return;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                panic!("the load stayed owed");
-            }
-        };
-        campaigns
-            .activate_campaign(pb::ActivateCampaignRequest {
-                lease: Some(lease.clone()),
-                campaign_id: a,
-                idempotency: Some(pb::Idempotency {
-                    key: "activate".into(),
-                }),
-            })
-            .await
-            .expect("activate with the campaign's copy only");
-        assert_eq!(weather_of(&shell_of("a")), Some(weather.clone()));
-        applied(&hub).await;
-        let reload = |key: &str| pb::ReloadRequest {
-            write: Some(pb::Write {
-                lease: Some(lease.clone()),
-                idempotency: Some(pb::Idempotency { key: key.into() }),
-                campaign_id: 0,
-            }),
-        };
-        mission.reload(reload("reload-1")).await.expect("reload");
-        assert_eq!(weather_of(&shell_of("b")), Some(weather.clone()));
-        applied(&hub).await;
-
-        // A backup's store copy and the export carry the template.
-        campaigns
-            .backup_campaign(pb::BackupCampaignRequest {
-                lease: Some(lease.clone()),
-                campaign_id: a,
-                idempotency: Some(pb::Idempotency { key: "bk".into() }),
-            })
-            .await
-            .expect("backup");
-        let backup = store_path
-            .parent()
-            .expect("folder")
-            .join("backups/1/store.sqlite");
-        assert_eq!(
-            template_of(&backup, "Caucasus").expect("read").as_deref(),
-            Some(&own[..])
-        );
-        let mut stream = campaigns
-            .export_campaign(pb::ExportCampaignRequest { campaign_id: a })
-            .await
-            .expect("export")
-            .into_inner();
-        let mut lines = Vec::new();
-        while let Some(m) = stream.message().await.expect("message") {
-            lines.extend(m.lines);
-        }
-        let exported: Vec<serde_json::Value> = lines
-            .split(|b| *b == b'\n')
-            .filter(|l| !l.is_empty())
-            .map(|l| serde_json::from_slice(l).expect("json"))
-            .filter(|v: &serde_json::Value| v["kind"] == "template")
-            .collect();
-        let hash: String = sha2::Sha256::digest(&own)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        assert_eq!(
-            exported,
-            [serde_json::json!({
-                "kind": "template", "theater": "Caucasus", "size": own.len(), "sha256": hash,
-            })]
-        );
-
-        // A new sidecar, and a new DCS, with the file still gone.
-        let _ = stop.send(());
-        task.await.expect("join").expect("serve");
-        hub.lock().close_all().expect("close");
-        drop(hub);
-        for slot in ["a", "b"] {
-            std::fs::remove_file(shared.join("shells").join(format!("{a}.{slot}.miz")))
-                .expect("remove the shell");
-        }
-        let hub = Hub::open(cfg, backend(&missions)).expect("hub");
-        let (channel, stop, task) = serve_hub(&hub).await;
-        let lease = lease_of(&channel).await;
-        let mut mission = MissionServiceClient::new(channel.clone());
-        let mut campaigns = CampaignServiceClient::new(channel);
-        let shown = campaigns
-            .get_campaign(pb::GetCampaignRequest { campaign_id: a })
-            .await
-            .expect("get")
-            .into_inner()
-            .campaign
-            .expect("campaign");
-        assert_eq!(shown.templates, ["Caucasus"]);
-        applied(&hub).await;
-        mission
-            .reload(pb::ReloadRequest {
-                write: Some(pb::Write {
-                    lease: Some(lease.clone()),
-                    idempotency: Some(pb::Idempotency {
-                        key: "reload-2".into(),
-                    }),
-                    campaign_id: 0,
-                }),
-            })
-            .await
-            .expect("reload after the restart");
-        let written: Vec<Vec<u8>> = ["a", "b"]
-            .iter()
-            .filter_map(|slot| {
-                std::fs::read(shared.join("shells").join(format!("{a}.{slot}.miz"))).ok()
-            })
-            .collect();
-        assert_eq!(written.len(), 1, "one shell written since the restart");
-        assert_eq!(weather_of(&written[0]), Some(weather));
-
-        // An empty path removes the template and reads no file: the listed
-        // folder is gone.
-        let shown = campaigns
-            .set_campaign_template(pb::SetCampaignTemplateRequest {
-                write: Some(pb::Write {
-                    lease: Some(lease.clone()),
-                    idempotency: Some(pb::Idempotency {
-                        key: "remove".into(),
-                    }),
-                    campaign_id: a,
-                }),
-                theater: "Caucasus".into(),
-                path: String::new(),
-            })
-            .await
-            .expect("remove")
-            .into_inner()
-            .campaign
-            .expect("campaign");
-        assert!(shown.templates.is_empty());
-        assert_eq!(kept(), None);
-        let _ = stop.send(());
-        task.await.expect("join").expect("serve");
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_refused_activation_leaves_a_live_group_alone() {
         use nanoprobe_proto::v1alpha1::campaign_service_client::CampaignServiceClient;
@@ -7203,6 +6725,10 @@ mod tests {
             .campaign
             .expect("campaign")
             .id;
+        // The file is there when the campaign is made and gone at its
+        // activation.
+        let afghanistan = s._dirs.path().join("missions").join("Afghanistan.miz");
+        std::fs::write(&afghanistan, TEMPLATE).expect("miz");
         let b = campaigns
             .create_campaign(create(&lease, "b", "Afghanistan", false))
             .await
@@ -7211,6 +6737,16 @@ mod tests {
             .campaign
             .expect("campaign")
             .id;
+        std::fs::remove_file(&afghanistan).expect("remove");
+        {
+            let mut g = s.hub.lock();
+            g.open_store(b).expect("open");
+            g.campaigns
+                .get_mut(&b)
+                .expect("slot")
+                .store
+                .set_last_good(None);
+        }
         for _ in 0..200 {
             if owed(&s.hub.lock()).is_none() {
                 break;
@@ -7299,20 +6835,27 @@ mod tests {
             .campaign
             .expect("campaign")
             .id;
-        s.hub
-            .lock()
-            .set_next(
-                c,
-                &crate::next::Next {
-                    dynamic: vec![nanoprobe_sidecar::shell::DynamicSpawn {
-                        airbase: 99_999,
-                        enabled: true,
-                        hot_start: false,
-                    }],
-                    ..crate::next::Next::default()
-                },
-            )
-            .expect("next");
+        {
+            // UpdateMission refuses it, so the settings are written to the
+            // store as a file older than the check would leave them.
+            let mut g = s.hub.lock();
+            g.open_store(c).expect("open");
+            let lv = crate::next::Next {
+                dynamic: vec![nanoprobe_sidecar::shell::DynamicSpawn {
+                    airbase: 99_999,
+                    enabled: true,
+                    hot_start: false,
+                }],
+                ..crate::next::Next::default()
+            }
+            .to_lv()
+            .expect("lv");
+            g.campaigns
+                .get_mut(&c)
+                .expect("slot")
+                .store
+                .set_next_mission(Some(lv));
+        }
         let e = campaigns
             .activate_campaign(pb::ActivateCampaignRequest {
                 lease: Some(lease.clone()),
@@ -7323,11 +6866,8 @@ mod tests {
             })
             .await
             .expect_err("no such airport");
-        assert_eq!(e.code(), Code::InvalidArgument, "{e}");
-        assert_eq!(
-            nanoprobe_proto::errors::detail(&e).expect("detail").field,
-            "next.dynamic_spawn"
-        );
+        assert_eq!(e.code(), Code::FailedPrecondition, "{e}");
+        assert!(e.message().contains("airport 99999"), "{e}");
         tokio::time::sleep(Duration::from_millis(150)).await;
         {
             let mut g = s.hub.lock();
@@ -7384,7 +6924,7 @@ mod tests {
                 name: "c1".into(),
                 ..pb::Campaign::default()
             };
-            g.add_campaign(&cfg, meta, "Caucasus".into()).expect("add");
+            add_file_campaign(&mut g, &cfg, meta, "Caucasus".into()).expect("add");
             let unit = nanoprobe_sidecar::store::NewUnit::new(
                 "M-113",
                 nanoprobe_sidecar::store::UnitState::default(),
@@ -7460,7 +7000,8 @@ mod tests {
         hub.start();
         {
             let mut g = hub.lock();
-            g.add_campaign(
+            add_file_campaign(
+                &mut g,
                 &cfg,
                 pb::Campaign {
                     id: 1,
@@ -7488,13 +7029,35 @@ mod tests {
         }
         assert!(written, "the MISSION_LOAD was never written");
         assert!(mission_loads(&mut hub.lock()).is_empty(), "not taken yet");
+        // Between the `NotSent` and the resend the load is owed and not sent:
+        // it awaits no generation, and a generation that begins then is not
+        // its own.
+        let mut seen = false;
+        for _ in 0..200 {
+            hub.step().expect("step");
+            let mut g = hub.lock();
+            if owed(&g).is_some_and(|p| p.cmd.is_none()) {
+                let store = &mut g.campaigns.get_mut(&1).expect("campaign").store;
+                let l = store.loads().last().expect("load").clone();
+                assert_eq!((l.sent_gen, l.began_gen, l.outcome), (None, None, None));
+                assert!(!store.awaiting_generation());
+                let (boot, generation) = {
+                    let l = store.loaded().expect("loaded");
+                    (l.agent_boot, l.mission_gen)
+                };
+                assert!(!store.load_began(boot, generation + 1));
+                seen = true;
+                break;
+            }
+        }
+        assert!(seen, "the load was never owed again");
         for _ in 0..200 {
             hub.step().expect("step");
         }
         let mut g = hub.lock();
         assert_eq!(
             mission_loads(&mut g),
-            ["Z:\\missions\\shells\\1.a.miz"],
+            ["Z:\\missions\\.nanoprobe\\a\\Caucasus.miz"],
             "sent again after NotSent"
         );
         assert!(owed(&g).is_none());

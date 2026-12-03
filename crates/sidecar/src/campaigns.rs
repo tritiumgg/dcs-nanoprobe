@@ -443,10 +443,48 @@ impl Campaigns {
                 backup_id.0
             )));
         }
+        // A backup that is not finished must not share its file name with
+        // another campaign that is not finished.
+        let (_, _, wanted) = record_of(&source)?;
+        if wanted.state != CampaignState::Finished && !wanted.mission_file.is_empty() {
+            let listed = self.list()?;
+            // A folder that does not read still names its file, as the
+            // server store's play copy record of the file name shows.
+            // A server store that cannot be read refuses the restore.
+            let held_by = crate::server::read_play_copy(&self.dir, &wanted.mission_file)
+                .map_err(|e| {
+                    DiskError::Corrupt(format!(
+                        "the server store's play copy record of {:?} cannot be read: {e}",
+                        wanted.mission_file
+                    ))
+                })?
+                .map(|h| CampaignId(h.campaign));
+            let other = listed.into_iter().find(|(other, r)| {
+                *other != id
+                    && match r {
+                        Ok(r) => {
+                            r.state != CampaignState::Finished
+                                && crate::shell::copy::same_name(
+                                    &r.mission_file,
+                                    &wanted.mission_file,
+                                )
+                        }
+                        Err(_) => held_by == Some(*other),
+                    }
+            });
+            if let Some((other, _)) = other {
+                return Err(DiskError::Io(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "campaign {} names the mission file {:?}",
+                        other.0, wanted.mission_file
+                    ),
+                )));
+            }
+        }
         // What the current store handed out, read with its WAL applied.
         let next_entity = next_entity_of(&path)?;
         let revision = revision_of(&path)?;
-        let shell_slot = crate::store::shell_slot_of(&path)?;
         let aside_dir = self.folder(id).join(format!("restore-{at_ms}"));
         fs::create_dir(&aside_dir)?;
         let aside = aside_dir.join(STORE);
@@ -470,7 +508,7 @@ impl Campaigns {
             }
         }
         fs::rename(&tmp, &path)?;
-        let (next_entity, revision) = rebase_world(&path, next_entity, revision, shell_slot)?;
+        let (next_entity, revision) = rebase_world(&path, next_entity, revision)?;
         Ok(Restored {
             backup,
             aside,
@@ -753,8 +791,8 @@ mod tests {
         CampaignRecord {
             name: "c".into(),
             state,
-            theaters: vec!["Caucasus".into()],
             theater: "Caucasus".into(),
+            mission_file: "Caucasus.miz".into(),
             clock_ms: None,
             created_ms: 1,
             component_schemas: BTreeMap::new(),
@@ -828,7 +866,8 @@ mod tests {
         }
         let key = |k: &str| nanoprobe_transport::codec::Lv::String(k.as_bytes().to_vec());
         s.set_owed_load(Some(crate::store::OwedLoad {
-            path: "Z:\\m\\shells\\1.a.miz".into(),
+            path: "Z:\\m\\.nanoprobe\\a\\c.miz".into(),
+            copy: b'a',
             cmd: Some((1, 2)),
             start_ms: Some(5),
         }));
@@ -887,6 +926,95 @@ mod tests {
             "backups untouched"
         );
         assert!(c.restore(id, 1, 7).is_err(), "the aside folder exists");
+    }
+
+    #[test]
+    fn a_restore_refuses_a_file_name_another_unfinished_campaign_names() {
+        let (_d, c) = campaigns();
+        let (one, two) = (CampaignId(1), CampaignId(2));
+        let mut s = c
+            .create(one, record(CampaignState::Suspended))
+            .expect("create");
+        let b = c
+            .backup(one, 5, s.revision(), BackupReason::Manual)
+            .expect("backup");
+        // The first campaign finishes; a second takes its file name.
+        s.set_record(record(CampaignState::Finished))
+            .expect("record");
+        s.commit().expect("commit");
+        s.close().expect("close");
+        drop(s);
+        c.create(two, record(CampaignState::Suspended))
+            .expect("create");
+        let e = c.restore(one, b.number, 7).expect_err("refused");
+        assert!(e.to_string().contains("campaign 2"), "{e}");
+        assert!(!c.folder(one).join("restore-7").exists(), "nothing changed");
+    }
+
+    #[test]
+    fn a_restore_compares_file_names_without_case_and_counts_a_folder_that_does_not_read() {
+        let (_d, c) = campaigns();
+        let (one, two) = (CampaignId(1), CampaignId(2));
+        let mut s = c
+            .create(one, record(CampaignState::Suspended))
+            .expect("create");
+        let b = c
+            .backup(one, 5, s.revision(), BackupReason::Manual)
+            .expect("backup");
+        s.set_record(record(CampaignState::Finished))
+            .expect("record");
+        s.commit().expect("commit");
+        s.close().expect("close");
+        drop(s);
+        // A name that differs only in case is the same file on Windows.
+        let mut other = record(CampaignState::Suspended);
+        other.mission_file = "CAUCASUS.MIZ".into();
+        c.create(two, other).expect("create");
+        let e = c.restore(one, b.number, 7).expect_err("refused by case");
+        assert!(e.to_string().contains("campaign 2"), "{e}");
+        // A campaign whose folder does not read holds the name its play copy
+        // record shows, also in another case.
+        let mut other = record(CampaignState::Suspended);
+        other.mission_file = "Other.miz".into();
+        let (_d, c) = campaigns();
+        let mut s = c
+            .create(one, record(CampaignState::Suspended))
+            .expect("create");
+        let b = c
+            .backup(one, 5, s.revision(), BackupReason::Manual)
+            .expect("backup");
+        s.set_record(record(CampaignState::Finished))
+            .expect("record");
+        s.commit().expect("commit");
+        s.close().expect("close");
+        drop(s);
+        c.create(two, other)
+            .expect("create")
+            .close()
+            .expect("close");
+        std::fs::write(c.store_path(two), b"not a store").expect("spoil");
+        let server = crate::server::ServerStore::open(c.dir(), 1).expect("server store");
+        server
+            .set_play_copy(
+                "caucasus.miz",
+                crate::server::PlayCopy {
+                    copy: b'a',
+                    campaign: 2,
+                },
+            )
+            .expect("play copy");
+        drop(server);
+        let e = c.restore(one, b.number, 7).expect_err("refused");
+        assert!(e.to_string().contains("campaign 2"), "{e}");
+        assert!(!c.folder(one).join("restore-7").exists(), "nothing changed");
+        // A server store that cannot be read refuses the restore, and the
+        // check leaves it as it was.
+        let server_file = c.dir().join(crate::server::FOLDER).join("store.sqlite");
+        std::fs::write(&server_file, b"not a store").expect("spoil");
+        let e = c.restore(one, b.number, 8).expect_err("unreadable");
+        assert!(e.to_string().contains("cannot be read"), "{e}");
+        assert_eq!(std::fs::read(&server_file).expect("read"), b"not a store");
+        assert!(!c.folder(one).join("restore-8").exists(), "nothing changed");
     }
 
     #[test]

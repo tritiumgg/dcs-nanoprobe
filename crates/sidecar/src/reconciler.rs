@@ -39,8 +39,8 @@ mod players;
 mod ruins;
 
 use crate::store::{
-    Authority, CapturedMore, Entry, Flight, Group, Journalled, Kind, LeftAs, Loaded, LostPolicy,
-    Outcome, Point, ReadStamp, Store, Unit, UnitState,
+    AirbaseLast, Authority, CapturedMore, Entry, Flight, Group, Journalled, Kind, LeftAs, Loaded,
+    LostPolicy, Outcome, Point, ReadStamp, Store, Unit, UnitState,
 };
 
 /// `S_EVENT_TAKEOFF` and `S_EVENT_LAND`, which set a unit's flight state at
@@ -170,6 +170,10 @@ pub struct Counters {
     /// FARP's old owner or stock to its new airbase (spec/world.md,
     /// "Revising a static").
     pub carried: u64,
+    /// `AIRBASE_OWNER` and `WAREHOUSE_SET` commands that restored an airbase's
+    /// last known owner or stock after a new generation (spec/world.md,
+    /// "Airbase owner and stock").
+    pub restored: u64,
     /// Ruins DCS spawned: `STATIC_SPAWN`s with `dead = true` answered
     /// `APPLIED` (spec/world.md, "Ruins").
     pub ruins_spawned: u64,
@@ -221,13 +225,18 @@ impl Counters {
     }
 }
 
-/// A revised FARP's old owner and stock, owed to its newest airbase
-/// (spec/world.md, "Revising a static").
+/// The owner and stock an airbase is owed once, by name: a revised FARP's old
+/// airbase's, or the last known values after a new generation (spec/world.md,
+/// "Revising a static", "Airbase owner and stock"). The airbase's samples are
+/// not play until its commands were answered.
 #[derive(Clone, Debug)]
-struct Carry {
-    /// What the samples last said of the airbase before the first revision.
-    seen: BaseSeen,
-    /// Its commands are written for the newest airbase.
+struct Restore {
+    /// The owner and stock to restore: what the samples last said of the old
+    /// airbase, or the store's last known values.
+    target: BaseSeen,
+    /// A revised FARP's carry, counted apart.
+    carried: bool,
+    /// Its commands are written.
     sent: bool,
     /// Those commands not yet answered.
     inflight: u32,
@@ -398,6 +407,9 @@ pub struct Reconciler {
     /// What the latest samples say, by airbase name, in the loaded
     /// generation.
     bases: BTreeMap<String, BaseSeen>,
+    /// The airbases whose samples are play in this generation: the store's
+    /// last known value follows them, and the desired value may follow them.
+    play: HashSet<String>,
     /// The desired-owner revision sent per airbase in this generation.
     owner_sent: HashMap<String, u64>,
     /// The desired-stock revision sent per airbase in this generation.
@@ -414,14 +426,14 @@ pub struct Reconciler {
     /// (`base_gone`), kept until a heliport's spawn of the name resolves or
     /// the generation ends: the old FARP's owner and stock, for the carry.
     gone_seen: HashMap<String, BaseSeen>,
-    /// The owner and stock of a revised FARP's old airbase, owed once to
-    /// its new airbase where no desired value is set (spec/world.md,
+    /// The owner and stock owed once to an airbase where no desired value is
+    /// set: the last known values after a new generation, or a revised
+    /// FARP's old airbase's (spec/world.md, "Airbase owner and stock",
     /// "Revising a static").
-    carry: HashMap<String, Carry>,
-    /// The `AIRBASE_OWNER` and `WAREHOUSE_SET` in flight that carry a
-    /// FARP's old owner or stock: one that does not apply for now goes back
-    /// into `carry`.
-    carry_sent: HashSet<(u64, u64)>,
+    restores: HashMap<String, Restore>,
+    /// The `AIRBASE_OWNER` and `WAREHOUSE_SET` in flight that restore an
+    /// airbase: one that does not apply for now goes back into `restores`.
+    restore_sent: HashSet<(u64, u64)>,
     /// The airbase and delta of each `WAREHOUSE_ADJUST` in flight.
     adjust_sent: HashMap<(u64, u64), (String, Stock)>,
     /// The rates last written since the last `HELLO`.
@@ -440,10 +452,12 @@ pub struct Reconciler {
     debris_batches: Vec<debris::Batch>,
     /// Clears of one volume in flight, by (epoch, seq) (`debris.rs`).
     debris_single: BTreeSet<(u64, u64)>,
-    /// Spawn nothing: an activation's mission load is owed or the mission it
-    /// loads has not been recorded yet (spec/persistence.md, "Campaign
-    /// operations").
-    hold: bool,
+    /// What the reconciler saw of the mission DCS runs, for the driver to
+    /// take with [`Reconciler::take_notes`].
+    notes: Vec<MissionNote>,
+    /// A generation seen before its mission's name: its agent boot and
+    /// number, and the clock the generation before it had reached.
+    unnamed: Option<(u64, u32, Option<i64>)>,
     /// The restore burst is on (spec/persistence.md, "Restore burst").
     burst: bool,
     /// `CAMPAIGN` was written since the last `HELLO`.
@@ -461,6 +475,42 @@ pub struct Reconciler {
     /// Lost groups the respawn policy is holding back now.
     held: BTreeSet<EntityId>,
     counters: Counters,
+}
+
+/// A generation of the mission DCS runs began, and what the sidecar made of
+/// it (spec/persistence.md, "No work outside the campaign's mission").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GenerationNote {
+    /// The agent boot.
+    pub agent_boot: u64,
+    /// The generation.
+    pub generation: u32,
+    /// The mission file name DCS reports, empty when DCS holds none.
+    pub mission: String,
+    /// It is the campaign's mission.
+    pub campaign: bool,
+    /// A load the sidecar sent began it.
+    pub by_load: bool,
+    /// The campaign clock the generation before it had reached, ms since the
+    /// Unix epoch, when that generation was the campaign's mission and no
+    /// load was pending.
+    pub clock_before: Option<i64>,
+}
+
+/// What the reconciler tells the driver of the mission DCS runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MissionNote {
+    /// The agent of `agent_boot` attached: a `HELLO` that is not a resync.
+    Attached {
+        /// The agent boot.
+        agent_boot: u64,
+    },
+    /// A generation of another mission began, or the campaign's mission
+    /// ended: the campaign clock it had reached, ms since the Unix epoch,
+    /// for the campaign record. Comes before the notes of what follows.
+    ClockReached(i64),
+    /// A generation began.
+    Generation(GenerationNote),
 }
 
 fn classify(code: u16, opcode: u16) -> Outcome {
@@ -582,14 +632,15 @@ impl Reconciler {
             option_refused: HashMap::new(),
             opt_sent: HashMap::new(),
             bases: BTreeMap::new(),
+            play: HashSet::new(),
             owner_sent: HashMap::new(),
             stock_sent: HashMap::new(),
             base_sent: HashMap::new(),
             own_owner: HashMap::new(),
             own_stock: HashMap::new(),
             gone_seen: HashMap::new(),
-            carry: HashMap::new(),
-            carry_sent: HashSet::new(),
+            restores: HashMap::new(),
+            restore_sent: HashSet::new(),
             adjust_sent: HashMap::new(),
             rates_sent: None,
             subscribe_want: BTreeSet::new(),
@@ -599,7 +650,8 @@ impl Reconciler {
             effects: BTreeMap::new(),
             debris_batches: Vec::new(),
             debris_single: BTreeSet::new(),
-            hold: false,
+            notes: Vec::new(),
+            unnamed: None,
             campaign_sent: false,
             burst: false,
             enumerated: false,
@@ -688,6 +740,18 @@ impl Reconciler {
             && store
                 .loaded()
                 .is_some_and(|l| l.agent_boot == self.agent_boot && !l.theater.is_empty())
+            && store.mission_runs()
+    }
+
+    /// Take what the reconciler saw of the mission DCS runs since the last
+    /// call.
+    pub fn take_notes(&mut self) -> Vec<MissionNote> {
+        std::mem::take(&mut self.notes)
+    }
+
+    /// The agent boot the reconciler follows.
+    pub fn agent_boot(&self) -> u64 {
+        self.agent_boot
     }
 
     /// Sequenced commands written and not yet answered.
@@ -756,7 +820,20 @@ impl Reconciler {
             Input::Frame(f) => {
                 self.frames_read += 1;
                 self.stamp = (r.agent_boot, f.mission_gen, f.campaign);
-                store.set_sample_time(f.model_time);
+                // A frame of a new generation changes the loaded mission
+                // before its model time becomes the store's sample time: the
+                // clock the old generation reached reads the old time.
+                if f.replay == 0 {
+                    self.seen_mission(store, r.agent_boot, f.mission_gen, None);
+                }
+                // A queued frame of another boot or generation than the
+                // loaded one is not the loaded mission's time.
+                if store
+                    .loaded()
+                    .is_none_or(|l| (l.agent_boot, l.mission_gen) == (r.agent_boot, f.mission_gen))
+                {
+                    store.set_sample_time(f.model_time);
+                }
                 let now_s = store.now_ms() as f64 / 1000.0;
                 if f.replay == 0 && f.real_time.is_finite() {
                     self.wall_offset = Some((r.agent_boot, now_s - f.real_time));
@@ -772,14 +849,11 @@ impl Reconciler {
                     frame: f.frame,
                     agent_boot: r.agent_boot,
                 });
-                if f.replay == 0 {
-                    if r.agent_boot == self.agent_boot || self.agent_boot == 0 {
-                        if self.lifecycle != f.lifecycle {
-                            self.lifecycle_changes += 1;
-                        }
-                        self.lifecycle = f.lifecycle;
+                if f.replay == 0 && (r.agent_boot == self.agent_boot || self.agent_boot == 0) {
+                    if self.lifecycle != f.lifecycle {
+                        self.lifecycle_changes += 1;
                     }
-                    self.seen_mission(store, r.agent_boot, f.mission_gen, None);
+                    self.lifecycle = f.lifecycle;
                 }
             }
             Input::Hello(h) => {
@@ -792,7 +866,12 @@ impl Reconciler {
                 if r.agent_boot == self.agent_boot || self.agent_boot == 0 {
                     self.lifecycle = l.state;
                 }
-                self.seen_mission(store, r.agent_boot, l.mission_gen, Some(&l.theater));
+                self.seen_mission(
+                    store,
+                    r.agent_boot,
+                    l.mission_gen,
+                    Some((&l.theater, &l.mission)),
+                );
             }
             Input::Result(res) => self.result(store, &res),
             Input::Gap(g) => {
@@ -960,48 +1039,101 @@ impl Reconciler {
     /// Whether a record stamped with the last `FRAME` belongs to the loaded
     /// mission. Records of an older generation are ignored (spec/records.md).
     fn current(&self, store: &Store, agent_boot: u64) -> bool {
+        // A sample of a mission that is not the campaign's is not play.
         self.stamp.0 == agent_boot
+            && store.mission_runs()
             && store
                 .loaded()
                 .is_some_and(|l| l.agent_boot == agent_boot && l.mission_gen == self.stamp.1)
     }
 
     /// A `LIFECYCLE`, or a `FRAME` that is not a replay, names the loaded
-    /// mission. A `FRAME` carries no theater; a sidecar that started without
-    /// its store learns it from the `LIFECYCLE` the agent writes right after
-    /// every `HELLO`. For a store that already holds the mission that
-    /// `LIFECYCLE` changes nothing: no journal entry, no new generation.
+    /// mission. A `FRAME` carries no theater and no mission file name; a
+    /// sidecar that started without its store learns them from the
+    /// `LIFECYCLE` the agent writes right after every `HELLO`. For a store
+    /// that already holds the mission that `LIFECYCLE` changes nothing: no
+    /// journal entry, no new generation. A generation is the campaign's
+    /// mission or not once its file name is known (spec/persistence.md, "No
+    /// work outside the campaign's mission").
     fn seen_mission(
         &mut self,
         store: &mut Store,
         agent_boot: u64,
         mission_gen: u32,
-        theater: Option<&str>,
+        names: Option<(&str, &str)>,
     ) {
-        if let Some(l) = store.loaded()
+        let theater = names.map(|n| n.0);
+        let mission = names.map(|n| n.1).unwrap_or("");
+        if let Some(l) = store.loaded().cloned()
             && l.agent_boot == agent_boot
             && l.mission_gen == mission_gen
         {
+            let mut next = l.clone();
             if let Some(t) = theater
                 && !t.is_empty()
                 && t != l.theater
             {
-                store.set_loaded(Loaded {
+                next.theater = t.to_owned();
+            }
+            // The file name came after the generation was first seen.
+            let named = l.mission.is_empty() && !mission.is_empty();
+            if named {
+                let acc = store.account_generation(agent_boot, mission_gen, mission);
+                next.mission = mission.to_owned();
+                next.by_load = acc.by_load;
+                let clock_before = match self.unnamed.take() {
+                    Some((b, g, c)) if (b, g) == (agent_boot, mission_gen) => c,
+                    _ => None,
+                };
+                self.notes.push(MissionNote::Generation(GenerationNote {
                     agent_boot,
-                    mission_gen,
-                    theater: t.to_owned(),
-                });
+                    generation: mission_gen,
+                    mission: mission.to_owned(),
+                    campaign: acc.campaign && store.tracks_mission(),
+                    by_load: acc.by_load,
+                    clock_before,
+                }));
+            }
+            if next != l {
+                store.set_loaded(next);
             }
             return;
+        }
+        // The clock the campaign's mission had reached when it ended.
+        let clock_before = if store.tracks_mission() && store.mission_runs() {
+            store
+                .mission_start_ms()
+                .map(|s| s.saturating_add((store.model_elapsed() * 1000.0) as i64))
+        } else {
+            None
+        };
+        if let Some(ms) = clock_before {
+            self.notes.push(MissionNote::ClockReached(ms));
         }
         // A new mission generation: DCS holds none of the platform's objects
         // and the agent has forgotten every applied revision.
         let theater = theater.unwrap_or("").to_owned();
+        let acc = store.account_generation(agent_boot, mission_gen, mission);
         store.set_loaded(Loaded {
             agent_boot,
             mission_gen,
             theater: theater.clone(),
+            mission: mission.to_owned(),
+            by_load: acc.by_load,
         });
+        if !mission.is_empty() || mission_gen == 0 {
+            self.notes.push(MissionNote::Generation(GenerationNote {
+                agent_boot,
+                generation: mission_gen,
+                mission: mission.to_owned(),
+                campaign: acc.campaign && store.tracks_mission(),
+                by_load: acc.by_load,
+                clock_before,
+            }));
+            self.unnamed = None;
+        } else {
+            self.unnamed = Some((agent_boot, mission_gen, clock_before));
+        }
         // Every adoption of the old mission ends now, before the new
         // generation clears what the store keeps of DCS's objects.
         self.adopt_refresh(store);
@@ -1025,9 +1157,12 @@ impl Reconciler {
         let ids: Vec<EntityId> = store.groups().map(|g| g.id).collect();
         for id in ids {
             let g = store.group(id).expect("group");
-            // Materializing again needs DCS authority as well as the theater.
-            let same_theater =
-                !theater.is_empty() && g.theater == theater && g.authority == Authority::Sim;
+            // Materializing again needs DCS authority, the theater and the
+            // campaign's mission.
+            let same_theater = !theater.is_empty()
+                && g.theater == theater
+                && g.authority == Authority::Sim
+                && acc.campaign;
             if matches!(
                 g.state,
                 State::Live | State::Materializing | State::Lost | State::Dematerializing
@@ -1085,6 +1220,9 @@ impl Reconciler {
         self.attached = true;
         self.campaign_sent = false;
         self.enumerated = false;
+        if !resync {
+            self.notes.push(MissionNote::Attached { agent_boot });
+        }
     }
 
     /// What belongs to one mission generation and one agent: applied
@@ -1095,14 +1233,15 @@ impl Reconciler {
         self.option_refused.clear();
         self.opt_sent.clear();
         self.bases.clear();
+        self.play.clear();
         self.owner_sent.clear();
         self.stock_sent.clear();
         self.base_sent.clear();
         self.own_owner.clear();
         self.own_stock.clear();
         self.gone_seen.clear();
-        self.carry.clear();
-        self.carry_sent.clear();
+        self.restores.clear();
+        self.restore_sent.clear();
         self.adjust_sent.clear();
         self.countries_held = false;
         store.set_countries(None);
@@ -2209,16 +2348,13 @@ impl Reconciler {
         self.bound_pass(store);
         let bound_ids: Vec<EntityId> = bound.keys().copied().collect();
         let ids = self.work_walk(store, &bound_ids);
-        // A hold stops spawning only: the rest of the plan goes on.
-        if !self.hold && !self.restore_burst(store, sim, &loaded, &ids) {
+        if !self.restore_burst(store, sim, &loaded, &ids) {
             return;
         }
         // Outside the burst, unanswered spawns count against the budget:
         // spawns queued behind other commands in the ring would otherwise
         // reach DCS together, more than one frame's share.
-        let mut spawns = if self.hold {
-            0
-        } else if self.burst {
+        let mut spawns = if self.burst {
             usize::MAX
         } else {
             self.cfg
@@ -2672,6 +2808,8 @@ impl Reconciler {
             self.gone_seen.insert(a.airbase.clone(), old);
             self.forget_base(&a.airbase);
         }
+        self.settle(store, &theater, &a.airbase);
+        let play = self.play.contains(&a.airbase);
         let unresolved = self.base_unresolved(true, &a.airbase);
         let seen = self.bases.entry(a.airbase.clone()).or_default();
         seen.object = a.object;
@@ -2680,12 +2818,79 @@ impl Reconciler {
         let desired = store
             .desired_owner(&theater, &a.airbase)
             .map(|d| d.coalition);
-        if !unresolved
+        if play
+            && !unresolved
             && !own.contains(&a.coalition)
             && prev.is_some_and(|p| p != a.coalition)
             && prev == desired
         {
             store.observe_airbase_owner(&theater, &a.airbase, a.coalition);
+        }
+        self.record_last(store, &a.airbase);
+    }
+
+    /// The sample after an airbase's restore was answered, and its desired
+    /// values sent: its samples are play again (spec/world.md, "Airbase
+    /// owner and stock").
+    fn settle(&mut self, store: &Store, theater: &str, name: &str) {
+        let Some(r) = self.restores.get(name) else {
+            return;
+        };
+        let busy = !r.sent
+            || r.inflight > 0
+            || self.base_sent.values().any(|(_, n, ..)| n == name)
+            || self.desired_due(store, theater, name);
+        if !busy {
+            self.restores.remove(name);
+            self.play.insert(name.to_owned());
+        }
+    }
+
+    /// Whether a desired owner or count of the airbase differs from its
+    /// sample and has not been sent at its revision: `bases_plan` sends it.
+    fn desired_due(&self, store: &Store, theater: &str, name: &str) -> bool {
+        let Some(seen) = self.bases.get(name) else {
+            return false;
+        };
+        let owner = store.desired_owner(theater, name).is_some_and(|d| {
+            seen.coalition.is_some_and(|c| c != d.coalition)
+                && self.owner_sent.get(name) != Some(&d.rev)
+        });
+        let stock = store.desired_stock(theater, name).is_some_and(|d| {
+            self.stock_sent.get(name) != Some(&d.rev)
+                && seen
+                    .stock
+                    .as_ref()
+                    .is_some_and(|s| d.stock.items().iter().any(|(i, c)| s.get(i) != Some(*c)))
+        });
+        owner || stock
+    }
+
+    /// Keep an airbase's latest sample as its last known owner and stock in
+    /// the store, once its samples are play.
+    fn record_last(&mut self, store: &mut Store, name: &str) {
+        if removed_farp(store, name) {
+            // A removed FARP's airbase is not restored again: its row goes.
+            if store.airbase_last(name).is_some() {
+                store.set_airbase_last(name, None);
+            }
+            return;
+        }
+        if !self.play.contains(name) {
+            return;
+        }
+        let Some(seen) = self.bases.get(name) else {
+            return;
+        };
+        let prev = store.airbase_last(name).cloned().unwrap_or_default();
+        let last = AirbaseLast {
+            coalition: seen.coalition.or(prev.coalition),
+            stock: seen.stock.clone().or_else(|| prev.stock.clone()),
+            agent_boot: self.agent_boot,
+            mission_gen: store.loaded().map_or(0, |l| l.mission_gen),
+        };
+        if last != prev {
+            store.set_airbase_last(name, Some(last));
         }
     }
 
@@ -2718,6 +2923,7 @@ impl Reconciler {
         self.stock_sent.remove(name);
         self.own_owner.remove(name);
         self.own_stock.remove(name);
+        self.play.remove(name);
     }
 
     /// A heliport's `STATIC_SPAWN` resolved, whatever its outcome: DCS may
@@ -2733,7 +2939,7 @@ impl Reconciler {
     /// samples last said of the old airbase is kept, from what `base_gone`
     /// kept when the old object's `OBJECT_GONE` came first, or else from
     /// its entry. It is carried to the new airbase once its samples come
-    /// (`carry_plan`). A carry not yet confirmed by a sample is kept, and
+    /// (`restore_plan`). A carry not yet confirmed by a sample is kept, and
     /// sent again to the newest airbase: a revision soon after another, or
     /// a spawn sent again after an unknown outcome, carries the first
     /// airbase's state. A spawn DCS did not take builds no carry; it keeps
@@ -2753,19 +2959,25 @@ impl Reconciler {
             if let Some(seed) = seed {
                 self.gone_seen.insert(name.clone(), seed);
             }
+            // The airbase DCS kept stays in play.
+            let play = self.play.contains(&name);
             self.forget_base(&name);
+            if play {
+                self.play.insert(name);
+            }
             return;
         }
         // An entry now may be the new airbase's: only the same object refreshes.
         let gone = refreshed(self.gone_seen.remove(&name), self.bases.get(&name), false);
         if revised && took {
-            if let Some(c) = self.carry.get_mut(&name) {
+            if let Some(c) = self.restores.get_mut(&name) {
                 c.sent = false;
-            } else if let Some(seen) = gone.or_else(|| self.bases.get(&name).cloned()) {
-                self.carry.insert(
+            } else if let Some(target) = gone.or_else(|| self.bases.get(&name).cloned()) {
+                self.restores.insert(
                     name.clone(),
-                    Carry {
-                        seen,
+                    Restore {
+                        target,
+                        carried: true,
                         sent: false,
                         inflight: 0,
                     },
@@ -2775,15 +2987,54 @@ impl Reconciler {
         self.forget_base(&name);
     }
 
-    /// Send a revised FARP's old owner and stock to its new airbase, once,
-    /// after the new airbase's owner and stock are sampled: the owner when
-    /// no desired owner is set, and every item without a desired count
-    /// that the sample does not already show (spec/world.md, "Revising a
-    /// static"). A desired value wins where set: `bases_plan` sends it.
-    /// Returns false when a command could not be written.
-    fn carry_plan(&mut self, store: &mut Store, sim: &mut dyn SimAdapter, theater: &str) -> bool {
+    /// Send an airbase the owner and stock it is owed, once, after its owner
+    /// and stock are sampled: the owner when no desired owner is set, and
+    /// every item without a desired count that the sample does not already
+    /// show and DCS does not keep unlimited. A restore is made from the
+    /// store's last known values for an airbase whose first samples of the
+    /// generation came, and for a revised FARP from its old airbase's samples
+    /// (spec/world.md, "Airbase owner and stock", "Revising a static"). A
+    /// desired value wins where set: `bases_plan` sends it. Returns false
+    /// when a command could not be written.
+    fn restore_plan(&mut self, store: &mut Store, sim: &mut dyn SimAdapter, theater: &str) -> bool {
+        let first: Vec<String> = self
+            .bases
+            .iter()
+            .filter(|(n, b)| {
+                b.coalition.is_some()
+                    && b.stock.is_some()
+                    && !self.play.contains(*n)
+                    && !self.restores.contains_key(*n)
+            })
+            .map(|(n, _)| n.clone())
+            .collect();
+        for name in first {
+            // An airbase the store holds nothing of has nothing to restore; its
+            // next samples are play.
+            let last = store.airbase_last(&name).cloned().unwrap_or_default();
+            // A value of this very generation is play, not a past one to
+            // restore: the sidecar restarted inside the generation.
+            let now = store.loaded().map(|l| (l.agent_boot, l.mission_gen));
+            if now.is_some() && now == Some((last.agent_boot, last.mission_gen)) {
+                self.play.insert(name);
+                continue;
+            }
+            self.restores.insert(
+                name,
+                Restore {
+                    target: BaseSeen {
+                        object: 0,
+                        coalition: last.coalition,
+                        stock: last.stock,
+                    },
+                    carried: false,
+                    sent: false,
+                    inflight: 0,
+                },
+            );
+        }
         let ready: Vec<String> = self
-            .carry
+            .restores
             .iter()
             .filter(|(n, c)| {
                 !c.sent
@@ -2797,11 +3048,17 @@ impl Reconciler {
         for name in ready {
             let now = self.bases.get(&name).expect("ready").clone();
             if removed_farp(store, &name) {
-                self.carry.remove(&name);
+                self.restores.remove(&name);
+                if store.airbase_last(&name).is_some() {
+                    store.set_airbase_last(&name, None);
+                }
                 continue;
             }
-            // A write that fails leaves the carry unsent, for the next plan.
-            let old = self.carry.get(&name).expect("ready").seen.clone();
+            // A write that fails leaves the restore unsent, for the next plan.
+            let (old, carried) = {
+                let r = self.restores.get(&name).expect("ready");
+                (r.target.clone(), r.carried)
+            };
             if let Some(c) = old.coalition
                 && store.desired_owner(theater, &name).is_none()
                 && now.coalition != Some(c)
@@ -2814,18 +3071,19 @@ impl Reconciler {
                 if !self.send(store, sim, EntityId(0), 0, body) {
                     return false;
                 }
-                self.counters.carried += 1;
-                self.carry_sent.insert(key);
-                self.carry.get_mut(&name).expect("ready").inflight += 1;
+                self.counted(carried);
+                self.restore_sent.insert(key);
+                self.restores.get_mut(&name).expect("ready").inflight += 1;
                 self.base_sent
                     .insert(key, (true, name.clone(), c, Stock::default()));
             }
             let desired = store.desired_stock(theater, &name).map(|d| d.stock.clone());
             let seen = now.stock.unwrap_or_default();
+            let farp = ids::parse(&name).is_some_and(|n| n.kind == NameKind::Static);
             let mut diff = Stock::default();
             for (item, count) in old.stock.unwrap_or_default().items() {
                 let set = desired.as_ref().is_some_and(|d| d.get(&item).is_some());
-                if !set && seen.get(&item) != Some(count) {
+                if !set && seen.get(&item) != Some(count) && !unlimited(&seen, &item, farp) {
                     diff.set(item, count);
                 }
             }
@@ -2838,14 +3096,23 @@ impl Reconciler {
                 if !self.send(store, sim, EntityId(0), 0, body) {
                     return false;
                 }
-                self.counters.carried += 1;
-                self.carry_sent.insert(key);
-                self.carry.get_mut(&name).expect("ready").inflight += 1;
+                self.counted(carried);
+                self.restore_sent.insert(key);
+                self.restores.get_mut(&name).expect("ready").inflight += 1;
                 self.base_sent.insert(key, (false, name.clone(), 0, diff));
             }
-            self.carry.get_mut(&name).expect("ready").sent = true;
+            self.restores.get_mut(&name).expect("ready").sent = true;
         }
         true
+    }
+
+    /// Count a restoring command written.
+    fn counted(&mut self, carried: bool) {
+        if carried {
+            self.counters.carried += 1;
+        } else {
+            self.counters.restored += 1;
+        }
     }
 
     /// Whether a position row does not replace a static's place
@@ -2873,19 +3140,15 @@ impl Reconciler {
             .map(|l| l.theater.clone())
             .unwrap_or_default();
         let stock = Stock::from_lv(&w.stock);
-        // A sample after every carried command was answered: the carry
-        // stands in DCS, and a later revision carries this airbase's state.
-        if self
-            .carry
-            .get(&w.airbase)
-            .is_some_and(|c| c.sent && c.inflight == 0)
-        {
-            self.carry.remove(&w.airbase);
-        }
+        // A sample after every restoring command was answered: the restore
+        // stands in DCS, a later revision carries this airbase's state, and
+        // the sample is play.
+        self.settle(store, &theater, &w.airbase);
+        let play = self.play.contains(&w.airbase);
         let seen = self.bases.entry(w.airbase.clone()).or_default();
         let prev = seen.stock.replace(stock.clone());
         let own = self.own_stock.remove(&w.airbase).unwrap_or_default();
-        if let Some(prev) = prev {
+        if let Some(prev) = prev.filter(|_| play) {
             for (item, count) in stock.items() {
                 if self.item_unresolved(&w.airbase, &item) {
                     continue;
@@ -2899,6 +3162,7 @@ impl Reconciler {
                 }
             }
         }
+        self.record_last(store, &w.airbase);
     }
 
     /// Send an owner or a stock the latest sample does not show, once per
@@ -2911,7 +3175,7 @@ impl Reconciler {
             return;
         }
         let theater = store.loaded().expect("ready").theater.clone();
-        if !self.carry_plan(store, sim, &theater) {
+        if !self.restore_plan(store, sim, &theater) {
             return;
         }
         let owners: Vec<(String, u32, u64)> = store
@@ -2984,7 +3248,7 @@ impl Reconciler {
         let Some((owner, name, coalition, stock)) = self.base_sent.remove(&(c.epoch, c.seq)) else {
             return;
         };
-        let carried = self.carry_sent.remove(&(c.epoch, c.seq));
+        let restoring = self.restore_sent.remove(&(c.epoch, c.seq));
         if outcome == Outcome::Applied {
             if owner {
                 self.own_owner
@@ -3004,10 +3268,10 @@ impl Reconciler {
             Outcome::Rejected => code.is_some_and(rejected_for_now),
             _ => false,
         };
-        if carried {
-            // A carried command that does not apply for now is not derived
-            // again from a desired value: its carry is sent again.
-            if let Some(e) = self.carry.get_mut(&name) {
+        if restoring {
+            // A restoring command that does not apply for now is not derived
+            // again from a desired value: its restore is sent again.
+            if let Some(e) = self.restores.get_mut(&name) {
                 e.inflight = e.inflight.saturating_sub(1);
                 if again {
                     e.sent = false;
@@ -3070,13 +3334,6 @@ impl Reconciler {
     /// the campaign announced. No mission needs to run.
     pub(crate) fn server_ready(&self) -> bool {
         self.attached && self.epoch != 0 && self.campaign_sent
-    }
-
-    /// Hold materializing, or let it go on: while an activation's mission
-    /// load is owed, and until its generation runs, no group of the campaign
-    /// materializes.
-    pub fn hold_world(&mut self, on: bool) {
-        self.hold = on;
     }
 
     /// Add to or take from a warehouse's stock: a `WAREHOUSE_ADJUST`, an
@@ -3439,6 +3696,24 @@ fn refreshed(seed: Option<BaseSeen>, now: Option<&BaseSeen>, kept: bool) -> Opti
         }),
         (Some(g), _) => Some(g),
         (None, b) => b.cloned(),
+    }
+}
+
+/// The amount `getInventory` lists for a liquid of unlimited fuel (LIVE,
+/// docs/results/2026-11-17-person-fixes.md).
+const UNLIMITED_LIQUID: f64 = 100_000.0;
+
+/// Whether DCS keeps the category of `item` unlimited in a warehouse, by its
+/// sample: unlimited fuel reads 100,000, and an unlimited airdrome lists no
+/// weapon or aircraft (LIVE, docs/results/2026-11-17-person-fixes.md; the
+/// listing of an unlimited kind is UNVERIFIED beyond those). A spawned FARP's
+/// warehouse is new and empty, so an empty listing says nothing there. An
+/// unlimited warehouse ignores a set (LIVE, E6).
+fn unlimited(seen: &Stock, item: &Item, farp: bool) -> bool {
+    match item {
+        Item::Liquid(_) => seen.get(item) == Some(UNLIMITED_LIQUID),
+        Item::Weapon(_) => !farp && seen.weapon.is_empty(),
+        Item::Aircraft(_) => !farp && seen.aircraft.is_empty(),
     }
 }
 

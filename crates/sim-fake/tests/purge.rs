@@ -123,8 +123,8 @@ fn record() -> CampaignRecord {
     CampaignRecord {
         name: "purge".into(),
         state: CampaignState::Active,
-        theaters: vec![THEATER.into()],
         theater: THEATER.into(),
+        mission_file: "Caucasus.miz".into(),
         clock_ms: Some(START_MS as i64),
         created_ms: 1,
         component_schemas: BTreeMap::new(),
@@ -791,7 +791,6 @@ fn close_store(w: &mut World) {
 fn restore_over(path: &Path, backup: &Path, aside: &Path) {
     let next = nanoprobe_sidecar::store::next_entity_of(path).unwrap();
     let rev = nanoprobe_sidecar::store::revision_of(path).unwrap();
-    let slot = nanoprobe_sidecar::store::shell_slot_of(path).unwrap();
     nanoprobe_sidecar::store::backup_file(path, aside).unwrap();
     for wal in ["-wal", "-shm"] {
         let mut p = path.as_os_str().to_owned();
@@ -799,7 +798,7 @@ fn restore_over(path: &Path, backup: &Path, aside: &Path) {
         let _ = std::fs::remove_file(p);
     }
     std::fs::copy(backup, path).unwrap();
-    nanoprobe_sidecar::store::rebase_world(path, next, rev, slot).unwrap();
+    nanoprobe_sidecar::store::rebase_world(path, next, rev).unwrap();
 }
 
 /// Objects of a name the restored store does not hold are destroyed as

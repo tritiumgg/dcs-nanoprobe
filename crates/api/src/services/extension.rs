@@ -76,6 +76,7 @@ fn remove_lua(g: &mut Inner, c: u64, r: &RemoveLuaRequest) -> Result<RemoveLuaRe
 }
 
 fn invoke_start(g: &mut Inner, c: u64, r: &InvokeLuaRequest) -> Result<(u64, u64), Status> {
+    g.mission_loaded_check(c)?;
     let slot = g.campaigns.get(&c).expect("resolved campaign");
     if slot.store.extension(&r.name).is_none() {
         return Err(no_extension(&r.name));
@@ -96,6 +97,7 @@ fn invoke_start(g: &mut Inner, c: u64, r: &InvokeLuaRequest) -> Result<(u64, u64
 }
 
 fn eval_start(g: &mut Inner, c: u64, r: &EvalLuaRequest) -> Result<(u64, u64), Status> {
+    g.mission_loaded_check(c)?;
     if r.source.is_empty() {
         return Err(invalid("source", "source is required"));
     }

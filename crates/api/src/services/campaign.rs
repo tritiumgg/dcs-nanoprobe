@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use nanoprobe_sidecar::campaigns::{Backup, BackupReason};
 use nanoprobe_sidecar::ids::CampaignId;
+use nanoprobe_sidecar::store::LastGood;
 use prost::Message;
 
 use nanoprobe_proto::errors::status;
@@ -17,8 +18,7 @@ use nanoprobe_proto::v1alpha1::{
     ExportCampaignRequest, ExportCampaignResponse, FinishCampaignRequest, FinishCampaignResponse,
     GetCampaignRequest, GetCampaignResponse, ListCampaignBackupsRequest,
     ListCampaignBackupsResponse, ListCampaignsRequest, ListCampaignsResponse,
-    SetCampaignTemplateRequest, SetCampaignTemplateResponse, SuspendCampaignRequest,
-    SuspendCampaignResponse,
+    SuspendCampaignRequest, SuspendCampaignResponse,
 };
 use tonic::{Code, Request, Response, Status};
 
@@ -72,11 +72,6 @@ fn shown(g: &Inner, id: u64) -> PbCampaign {
             nanos: i32::try_from(ms.rem_euclid(1000) * 1_000_000).unwrap_or(0),
         });
     }
-    // The loaded theater once the agent's frames carry this campaign; until
-    // then the mission loading for it has not reported.
-    if g.active == Some(id) && g.link.frame_campaign == id {
-        c.loaded_theater = g.link.theater.clone();
-    }
     c
 }
 
@@ -104,14 +99,12 @@ impl CampaignService for Campaigns {
         if r.activate {
             // No mission file: refused before anything is captured or
             // created (spec/persistence.md, "Campaign operations").
-            let first = if r.first_theater.is_empty() {
-                r.theaters.first().cloned().unwrap_or_default()
-            } else {
-                r.first_theater.clone()
-            };
-            self.0
-                .lock()
-                .activation_check(r.idempotency.as_ref(), r.lease.as_ref(), 0, &first)?;
+            self.0.lock().activation_check(
+                r.idempotency.as_ref(),
+                r.lease.as_ref(),
+                0,
+                &r.mission_file,
+            )?;
             self.0
                 .capture_live(r.idempotency.as_ref(), r.lease.as_ref(), 0)
                 .await;
@@ -131,15 +124,6 @@ impl CampaignService for Campaigns {
                     if r.name.is_empty() {
                         return Err(invalid("name", "a campaign needs a name"));
                     }
-                    if r.theaters.is_empty() || r.theaters.iter().any(String::is_empty) {
-                        return Err(invalid("theaters", "a campaign names the maps it uses"));
-                    }
-                    if !r.first_theater.is_empty() && !r.theaters.contains(&r.first_theater) {
-                        return Err(invalid(
-                            "first_theater",
-                            "the first theater is one of the theaters",
-                        ));
-                    }
                     if g.campaigns.values().any(|s| s.meta.name == r.name) {
                         return Err(status(
                             Code::AlreadyExists,
@@ -152,15 +136,22 @@ impl CampaignService for Campaigns {
                     if let Some(c) = &r.clock {
                         crate::convert::mission_date(c, "clock")?;
                     }
-                    let first = if r.first_theater.is_empty() {
-                        r.theaters[0].clone()
-                    } else {
-                        r.first_theater.clone()
-                    };
-                    // An activation with no mission file creates nothing.
-                    if r.activate {
-                        g.mission_check(0, &first)?;
-                    }
+                    // The campaign's theater is its mission file's, for its
+                    // whole life. A file that fails a check creates nothing.
+                    let created = g.create_check(&r.mission_file)?;
+                    g.space_check(0, created.bytes.as_ref().map_or(0, |b| b.len() as u64))?;
+                    let theater = created.theater.clone();
+                    // With no clock given, the clock is the file's date and
+                    // start time.
+                    let clock = r.clock.or_else(|| {
+                        created.start_ms.map(|ms| prost_types::Timestamp {
+                            seconds: ms.div_euclid(1000),
+                            nanos: i32::try_from(ms.rem_euclid(1000) * 1_000_000).unwrap_or(0),
+                        })
+                    });
+                    let last_good = created
+                        .bytes
+                        .map(|b| LastGood::new(b, crate::hub::wall_ms() as i64));
                     let id = g.new_campaign_id();
                     g.add_campaign(
                         &cfg,
@@ -168,18 +159,22 @@ impl CampaignService for Campaigns {
                             id,
                             name: r.name.clone(),
                             state: CampaignState::Suspended as i32,
-                            theaters: r.theaters.clone(),
-                            loaded_theater: String::new(),
-                            clock: r.clock,
+                            theater: theater.clone(),
+                            mission_file: r.mission_file.clone(),
+                            last_good: last_good.as_ref().map(crate::hub::mission_source),
+                            clock,
                             platform_schema: 1,
                             component_schemas: Default::default(),
                             created: Some(timestamp_now()),
                             outcome: None,
                             last_checkpoint: None,
-                            templates: Vec::new(),
                         },
-                        first,
+                        theater,
                     )?;
+                    // The file's bytes are the campaign's first last good copy.
+                    if let Some(copy) = last_good {
+                        g.keep_last_good(id, copy);
+                    }
                     // An activation refused after the folder was made (its
                     // shell could not be written) leaves no campaign.
                     if r.activate
@@ -240,15 +235,9 @@ impl CampaignService for Campaigns {
         let switch = {
             let mut g = self.0.lock();
             let switch = g.active.is_some_and(|a| a != r.campaign_id);
-            if switch
-                && let Some(theater) = g.campaigns.get(&r.campaign_id).map(|s| s.theater.clone())
-            {
-                g.activation_check(
-                    r.idempotency.as_ref(),
-                    r.lease.as_ref(),
-                    r.campaign_id,
-                    &theater,
-                )?;
+            if switch {
+                // The campaign's own mission file is read from its record.
+                g.activation_check(r.idempotency.as_ref(), r.lease.as_ref(), r.campaign_id, "")?;
             }
             switch
         };
@@ -432,60 +421,6 @@ impl CampaignService for Campaigns {
                 |g: &mut Inner, _| {
                     g.delete_campaign(&cfg, r.campaign_id, &r.confirm_name)?;
                     Ok((DeleteCampaignResponse {}, 0))
-                },
-            )
-            .await?;
-        Ok(Response::new(resp))
-    }
-
-    async fn set_campaign_template(
-        &self,
-        req: Request<SetCampaignTemplateRequest>,
-    ) -> Result<Response<SetCampaignTemplateResponse>, Status> {
-        require(&req, Access::Controller)?;
-        let r = req.into_inner();
-        let w = r.write.clone().unwrap_or_default();
-        let mut hashed = r.clone();
-        if let Some(h) = hashed.write.as_mut() {
-            h.lease = None;
-        }
-        // The file is read here, on a worker thread and without the lock:
-        // a slow disk does not hold the driver. A refusal of the path is
-        // given inside the call, after the lease and the campaign are
-        // checked, so a repeat under an answered key gets its first answer
-        // whatever has become of the file.
-        let file = if r.path.is_empty() {
-            None
-        } else {
-            let dirs = self.0.cfg.template_dirs.clone();
-            let path = r.path.clone();
-            Some(
-                tokio::task::spawn_blocking(move || crate::template_file::read(&dirs, &path))
-                    .await
-                    .unwrap_or_else(|_| Err(format!("{:?} could not be read", r.path)))
-                    .map_err(|e| crate::convert::invalid("path", e)),
-            )
-        };
-        let resp = self
-            .0
-            .write(
-                Call {
-                    method: "SetCampaignTemplate",
-                    key: w.idempotency.as_ref(),
-                    lease: w.lease.as_ref(),
-                    campaign: w.campaign_id,
-                    need: Need::Campaign,
-                },
-                &hashed,
-                |g: &mut Inner, id| {
-                    g.template_theater(id, &r.theater)?;
-                    g.set_template(id, &r.theater, file.transpose()?)?;
-                    Ok((
-                        SetCampaignTemplateResponse {
-                            campaign: Some(shown(g, id)),
-                        },
-                        id,
-                    ))
                 },
             )
             .await?;

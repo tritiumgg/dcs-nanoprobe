@@ -144,8 +144,8 @@ fn record() -> CampaignRecord {
     CampaignRecord {
         name: "churn".into(),
         state: CampaignState::Active,
-        theaters: vec![THEATER.into()],
         theater: THEATER.into(),
+        mission_file: "Caucasus.miz".into(),
         clock_ms: Some(1_700_000_000_000),
         created_ms: 1,
         component_schemas: BTreeMap::new(),

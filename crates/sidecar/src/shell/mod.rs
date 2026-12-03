@@ -1,23 +1,33 @@
-//! The mission shell writer (plan 4.4): a copy of a template `.miz` with
-//! only the runtime fields changed: the date and start time, the weather,
-//! and the dynamic-spawn flags of airports in the `warehouses` member. Every
-//! other member, and every other byte of the two members it edits, is the
-//! template's.
+//! The play copy build (spec/persistence.md, "The campaign's mission"): a
+//! copy of the source `.miz`, the operator's file or the campaign's last
+//! good copy, with only the values the campaign sets changed: the date and
+//! start time, the weather, the briefing, `forcedOptions`, the side of
+//! countries, the campaign's files, and the dynamic-spawn flags of airports
+//! in the `warehouses` member. Every other member, and every other byte of
+//! the two members it edits, is the source's.
 //!
 //! A `.miz` is a zip of Lua source files (ED-CODE: `me_mission.lua`). The
 //! keys it edits are the ones the Mission Editor saves (ED-CODE: the
 //! committed templates): `mission.date` (`Day`, `Month`, `Year`),
-//! `mission.start_time` (seconds after midnight), `mission.weather`, and
+//! `mission.start_time` (seconds after midnight), `mission.weather`,
+//! `mission.forcedOptions`, `mission.coalitions` and
+//! `mission.coalition.<side>.country` (`options`), and
 //! `warehouses.airports[<id>]` `dynamicSpawn` and `allowHotStart`, and
 //! `unlimitedAircrafts` false for an airport whose dynamic spawn is on.
+//!
+//! `copy` writes a play copy to disk, and `check_file` and `build` run the
+//! checks of the last good copy.
 
 pub mod content;
+pub mod copy;
 pub mod lua;
 pub mod media;
+pub mod options;
 pub mod weather;
 
+pub use options::Side;
+
 use std::io::{Cursor, Read, Write};
-use std::path::{Path, PathBuf};
 
 use nanoprobe_transport::codec::Lv;
 use zip::write::SimpleFileOptions;
@@ -129,6 +139,12 @@ pub struct Runtime {
     pub images: content::Images,
     /// The campaign's files.
     pub files: Vec<content::File>,
+    /// `forcedOptions`: each key replaces the source's value, the others
+    /// stay. A value is a boolean, a number or a string.
+    pub forced: Vec<(String, Lv)>,
+    /// The side of countries, by DCS country number; a country not named
+    /// keeps the source's.
+    pub coalitions: Vec<(u32, Side)>,
 }
 
 /// The members of a `.miz`, in file order, with their bytes.
@@ -187,23 +203,62 @@ fn theatre_of(m: &[(String, Vec<u8>)]) -> Result<String, String> {
     Ok(t.trim().to_owned())
 }
 
-/// Check that `bytes` is a template the writer can use for `theater`: the
-/// required members, a `theatre` that names `theater`, and `mission` and
-/// `warehouses` that parse with the fields the writer edits.
-pub fn check(bytes: &[u8], theater: &str) -> Result<(), String> {
-    let m = members(bytes)?;
-    for name in REQUIRED {
-        member(&m, name)?;
-    }
-    let t = theatre_of(&m)?;
-    if t != theater {
+/// The checks of the last good copy that need the file alone
+/// (spec/persistence.md, "The last good copy"): at most 16 MiB, a `.miz`
+/// whose `mission` and `warehouses` parse with the members the build changes,
+/// a `theatre`, and no group, unit or static named as a platform name.
+/// Returns the file's theater. The error is the failed check, such as
+/// `has no theatre`, to follow the file's name in a message.
+pub fn check_file(bytes: &[u8]) -> Result<String, String> {
+    if bytes.len() > TEMPLATE_MAX {
         return Err(format!(
-            "the template is for theater {t:?}, not {theater:?}"
+            "must be at most 16 MiB (it is {} bytes)",
+            bytes.len()
         ));
     }
-    edit_mission(member(&m, "mission")?, &Runtime::default(), Vec::new())?;
-    edit_warehouses(member(&m, "warehouses")?, &[])?;
+    let parse = |e: String| format!("does not parse: {e}");
+    let m = members(bytes).map_err(parse)?;
+    let theatre = match member(&m, "theatre") {
+        Ok(t) => std::str::from_utf8(t)
+            .map(|t| t.trim().to_owned())
+            .map_err(|_| "has no theatre: `theatre` is not UTF-8".to_owned())?,
+        Err(_) => return Err("has no theatre".into()),
+    };
+    if theatre.is_empty() {
+        return Err("has no theatre".into());
+    }
+    let mission = member(&m, "mission").map_err(parse)?;
+    let warehouses = member(&m, "warehouses").map_err(parse)?;
+    let doc = parse_named(mission, "mission").map_err(parse)?;
+    edit_mission(mission, &Runtime::default(), Vec::new()).map_err(parse)?;
+    edit_warehouses(warehouses, &[]).map_err(parse)?;
+    let mut names = Vec::new();
+    if let Some(c) = doc.root.get(&Key::s("coalition")) {
+        collect_names(mission, c, &mut names);
+    }
+    if let Some(n) = names.iter().find(|n| crate::ids::parse(n).is_some()) {
+        return Err(format!("places the platform name {n:?}"));
+    }
+    Ok(theatre)
+}
+
+/// Check that `bytes` is a source the build can use for `theater`: the
+/// file checks and a `theatre` that names `theater`.
+pub fn check(bytes: &[u8], theater: &str) -> Result<(), String> {
+    let t = check_file(bytes)?;
+    if t != theater {
+        return Err(format!("is for theater {t:?}, not {theater:?}"));
+    }
     Ok(())
+}
+
+/// Build a play copy from `source` for the campaign's `theater`: the checks
+/// of the last good copy, then the source with `rt` applied. The error is
+/// the failed check, which names a parameter that no longer applies
+/// (an airport, a briefing image, a country) as it names a file fault.
+pub fn build(source: &[u8], theater: &str, rt: &Runtime) -> Result<Vec<u8>, String> {
+    check(source, theater)?;
+    write(source, rt)
 }
 
 /// The date and start time a `.miz` holds.
@@ -294,6 +349,8 @@ fn edit_mission(src: &[u8], rt: &Runtime, content: Vec<Edit>) -> Result<Vec<u8>,
         _ => return Err("`mission` has no weather table".into()),
     };
     let mut edits = content;
+    edits.extend(options::forced_edits(src, &d, &rt.forced)?);
+    edits.extend(options::coalition_edits(src, &d, &rt.coalitions)?);
     if let Some(s) = rt.start {
         if s.seconds >= 86_400 || !(1..=12).contains(&s.month) || !(1..=31).contains(&s.day) {
             return Err(format!("not a mission start: {s:?}"));
@@ -415,9 +472,6 @@ fn show(path: &[Key]) -> String {
         .join(".")
 }
 
-/// The folder under `[missions] dir` that holds the shells.
-pub const SHELLS: &str = "shells";
-
 /// The longest theater name a template file may carry, bytes.
 pub const THEATER_MAX: usize = 64;
 
@@ -430,61 +484,6 @@ pub fn is_theater_name(theater: &str) -> bool {
         && theater
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-}
-
-/// A campaign's shell file name in slot `slot` (`a` or `b`).
-pub fn shell_name(campaign: u64, slot: u8) -> String {
-    format!("{campaign}.{}.miz", char::from(slot))
-}
-
-/// The slot a shell file name names, if it is one of `campaign`'s.
-pub fn slot_of(campaign: u64, path: &str) -> Option<u8> {
-    b"ab".iter().copied().find(|&s| {
-        let name = shell_name(campaign, s);
-        path.strip_suffix(&name)
-            .is_some_and(|rest| rest.ends_with(['/', '\\']))
-    })
-}
-
-/// The other slot.
-pub fn other_slot(slot: Option<u8>) -> u8 {
-    if slot == Some(b'a') { b'b' } else { b'a' }
-}
-
-/// Write `bytes` as campaign `campaign`'s shell in `slot` under `dir`: to
-/// a temporary file in `<dir>/shells`, flushed, then renamed over the
-/// shell. Writes nothing outside `dir`. Returns the shell's path.
-pub fn save(dir: &Path, campaign: u64, slot: u8, bytes: &[u8]) -> std::io::Result<PathBuf> {
-    let shells = dir.join(SHELLS);
-    std::fs::create_dir_all(&shells)?;
-    let name = shell_name(campaign, slot);
-    let path = shells.join(&name);
-    let tmp = shells.join(format!(".{name}{TMP}"));
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        #[expect(clippy::disallowed_methods, reason = "created, so open for writing")]
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, &path)?;
-    Ok(path)
-}
-
-/// The suffix of a shell being written.
-const TMP: &str = ".tmp";
-
-/// Remove the temporary files a stopped sidecar left in `<dir>/shells`.
-pub fn clear_temps(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir.join(SHELLS)) else {
-        return;
-    };
-    for e in entries.flatten() {
-        let name = e.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with('.') && name.ends_with(TMP) {
-            let _ = std::fs::remove_file(e.path());
-        }
-    }
 }
 
 /// Every `name` in the `coalition` table of a template's `mission`: the
@@ -532,3 +531,5 @@ pub fn airports(bytes: &[u8]) -> Result<Vec<u64>, String> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_play;

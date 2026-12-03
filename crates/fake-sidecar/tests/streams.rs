@@ -76,7 +76,7 @@ async fn campaign(ch: &Channel, l: &Lease, name: &str) -> u64 {
         .create_campaign(CreateCampaignRequest {
             lease: Some(l.clone()),
             name: name.into(),
-            theaters: vec!["Caucasus".into()],
+            mission_file: "Caucasus.miz".into(),
             activate: true,
             idempotency: key(&format!("create/{name}")),
             ..CreateCampaignRequest::default()
@@ -622,60 +622,6 @@ async fn lost_policies_take_effect() {
         group_of(&hub, c, b.group_id).map(|(s, _)| s),
         Some(EntityState::Dead)
     );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn materialize_refuses_a_theater_that_is_not_loaded() {
-    let (hub, ch) = in_process(cfg(), fake_config()).await.expect("server");
-    let l = lease(&ch).await;
-    let c = CampaignServiceClient::new(ch.clone())
-        .create_campaign(CreateCampaignRequest {
-            lease: Some(l.clone()),
-            name: "two-maps".into(),
-            theaters: vec!["Caucasus".into(), "Syria".into()],
-            first_theater: "Caucasus".into(),
-            activate: true,
-            idempotency: key("create/two-maps"),
-            ..CreateCampaignRequest::default()
-        })
-        .await
-        .expect("create")
-        .into_inner()
-        .campaign
-        .expect("campaign")
-        .id;
-    let mut req = group(&l, "syria", c, 0.0);
-    let spec = req.spec.as_mut().expect("spec");
-    spec.r#virtual = true;
-    spec.units[0].position.as_mut().expect("pos").theater = "Syria".into();
-    let g = CommandsServiceClient::new(ch.clone())
-        .put_group(req)
-        .await
-        .expect("put")
-        .into_inner();
-    // Wait for the agent to run the campaign's mission.
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            {
-                let h = hub.lock();
-                if h.link.frame_campaign == c && h.link.theater == "Caucasus" {
-                    return;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("loaded");
-    let e = CommandsServiceClient::new(ch.clone())
-        .materialize(pb::MaterializeRequest {
-            write: write(&l, "mat", c),
-            entity_ids: vec![g.group_id],
-        })
-        .await
-        .expect_err("Syria is not loaded");
-    assert_eq!(e.code(), Code::FailedPrecondition);
-    assert_eq!(reason(&e), ErrorReason::TheaterNotLoaded);
 }
 
 /// Watch a virtual group (DCS does not move it) in an area, and move it.

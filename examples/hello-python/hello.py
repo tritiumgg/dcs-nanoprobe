@@ -41,8 +41,10 @@ from nanoprobe.v1alpha1 import (  # noqa: E402
     world_pb2_grpc,
 )
 
-# Where the hello campaign runs: the theater, a start and an end.
+# Where the hello campaign runs: the theater, the operator's mission file in
+# the sidecar's `[missions] dir`, a start and an end.
 THEATER = "Caucasus"
+MISSION_FILE = "Caucasus.miz"
 START = (-290_000.0, 680_000.0)
 END = (-289_000.0, 680_000.0)
 # How close the lead must come to the end.
@@ -160,8 +162,7 @@ async def _run(channel: grpc.aio.Channel, token: str | None) -> Summary:
             campaign_pb2.CreateCampaignRequest(
                 lease=lease,
                 name=name,
-                theaters=[THEATER],
-                first_theater=THEATER,
+                mission_file=MISSION_FILE,
                 activate=True,
                 idempotency=key(name, "create"),
             ),
@@ -313,6 +314,21 @@ async def _run(channel: grpc.aio.Channel, token: str | None) -> Summary:
         await asyncio.gather(*tasks, return_exceptions=True)
         for c in (stream, watch):
             c.cancel()
+
+    # A finished campaign releases its mission file, so a second run can name
+    # it again.
+    await call(
+        "FinishCampaign",
+        campaigns.FinishCampaign(
+            campaign_pb2.FinishCampaignRequest(
+                lease=lease,
+                campaign_id=campaign.id,
+                idempotency=key(name, "finish"),
+            ),
+            metadata=md,
+        ),
+    )
+    print(f"campaign {campaign.id} finished")
 
     await call(
         "ReleaseLease",

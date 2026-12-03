@@ -160,7 +160,7 @@ pub(crate) fn place(p: Option<&pb::Position>, slot: &Slot, field: &str) -> Resul
             "every position names its theater",
         ));
     }
-    if !slot.meta.theaters.contains(&p.theater) {
+    if slot.theater != p.theater {
         return Err(invalid(
             &format!("{field}.theater"),
             format!("the campaign does not use the theater `{}`", p.theater),
@@ -663,7 +663,7 @@ fn put_from_static_template(
     let l = file?;
     let specs = static_template::specs(&l, r.anchor.as_ref(), r.heading, r.country, &r.label)
         .map_err(|e| invalid(e.field, e.text))?;
-    if !slot.meta.theaters.contains(&specs.theater) {
+    if slot.theater != specs.theater {
         return Err(invalid(
             "path",
             format!("the campaign does not use the theater `{}`", specs.theater),
@@ -1271,7 +1271,7 @@ fn base_theater(slot: &Slot, theater: &str, airbase: &str) -> Result<(), Status>
     if airbase.is_empty() {
         return Err(invalid("airbase", "an airbase name is required"));
     }
-    if !slot.meta.theaters.iter().any(|t| t == theater) {
+    if slot.theater != theater {
         return Err(invalid(
             "theater",
             format!("the campaign does not use the theater `{theater}`"),
@@ -1510,18 +1510,6 @@ fn adjust_start(
         limit,
         "delta",
     )?;
-    if let Some(l) = slot.store.loaded()
-        && !l.theater.is_empty()
-        && l.theater != r.theater
-    {
-        return Err(status(
-            Code::FailedPrecondition,
-            ErrorReason::TheaterNotLoaded,
-            format!("`{}` is loaded, not `{}`", l.theater, r.theater),
-            0,
-            "theater",
-        ));
-    }
     g.with_rec(c, |rec, store, sim| {
         rec.adjust_warehouse(store, sim, &r.airbase, &delta)
     })
@@ -1531,6 +1519,7 @@ fn adjust_start(
 
 /// What the effect sends, for the effects `DoEffect` builds.
 fn effect_start(g: &mut Inner, c: u64, e: &pb::effect::Effect) -> Result<(u64, u64), Status> {
+    g.mission_loaded_check(c)?;
     match e {
         pb::effect::Effect::Damage(d) => damage_start(g, c, d),
         pb::effect::Effect::Sound(s) => sound_start(g, c, s),
@@ -1562,19 +1551,6 @@ fn debris_removed(result: Option<&EffectResult>) -> Option<u64> {
 /// A clear-debris point: on the campaign's loaded theater, within reach.
 fn debris_point(slot: &Slot, p: Option<&pb::Position>, field: &str) -> Result<[f64; 3], Status> {
     let at = place(p, slot, field)?;
-    let theater = &p.expect("placed").theater;
-    if let Some(l) = slot.store.loaded()
-        && !l.theater.is_empty()
-        && &l.theater != theater
-    {
-        return Err(status(
-            Code::FailedPrecondition,
-            ErrorReason::TheaterNotLoaded,
-            format!("`{}` is loaded, not `{theater}`", l.theater),
-            0,
-            &format!("{field}.theater"),
-        ));
-    }
     for (v, axis) in [(at.x, "north"), (at.y, "alt"), (at.z, "east")] {
         if v.abs() > DEBRIS_REACH_M {
             return Err(invalid(&format!("{field}.{axis}"), "within 10,000 km of 0"));
@@ -1885,6 +1861,7 @@ fn damage_start(g: &mut Inner, c: u64, d: &pb::Damage) -> Result<(u64, u64), Sta
 }
 
 fn capture_start(g: &mut Inner, c: u64, r: &CaptureRequest) -> Result<(u64, u64), Status> {
+    g.mission_loaded_check(c)?;
     let id = EntityId(r.entity_id);
     let slot = g.campaigns.get(&c).expect("resolved campaign");
     if slot.store.group(id).filter(|g| !g.removed).is_none() {
@@ -1911,26 +1888,11 @@ fn authority(g: &mut Inner, c: u64, ids: &[u64], a: Authority) -> Result<u64, St
     if ids.is_empty() {
         return Err(invalid("entity_ids", "name at least one group or static"));
     }
-    // The loaded theater, once the agent's frames carry this campaign.
-    let loaded =
-        (g.link.frame_campaign == c && !g.link.theater.is_empty()).then(|| g.link.theater.clone());
     let slot = g.campaigns.get_mut(&c).expect("resolved campaign");
     for i in ids {
-        let Some(grp) = slot.store.group(EntityId(*i)).filter(|g| !g.removed) else {
+        let Some(_) = slot.store.group(EntityId(*i)).filter(|g| !g.removed) else {
             return Err(not_found(*i));
         };
-        if a == Authority::Sim
-            && let Some(t) = &loaded
-            && grp.theater != *t
-        {
-            return Err(status(
-                Code::FailedPrecondition,
-                ErrorReason::TheaterNotLoaded,
-                format!("entity {i} is on `{}`; `{t}` is loaded", grp.theater),
-                *i,
-                "entity_ids",
-            ));
-        }
     }
     for i in ids {
         slot.store
@@ -2172,6 +2134,7 @@ impl CommandsService for Commands {
             "Materialize",
             Need::Active,
             |g: &mut Inner, c, r: &MaterializeRequest| {
+                g.mission_loaded_check(c)?;
                 managed_only(g, c, &r.entity_ids, |g| {
                     authority(g, c, &r.entity_ids, Authority::Sim)
                 })

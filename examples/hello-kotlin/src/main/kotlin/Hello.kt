@@ -41,6 +41,7 @@ import nanoprobe.v1alpha1.WorldServiceGrpcKt.WorldServiceCoroutineStub
 import nanoprobe.v1alpha1.acquireLeaseRequest
 import nanoprobe.v1alpha1.createCampaignRequest
 import nanoprobe.v1alpha1.eventFilter
+import nanoprobe.v1alpha1.finishCampaignRequest
 import nanoprobe.v1alpha1.groupSpec
 import nanoprobe.v1alpha1.helloRequest
 import nanoprobe.v1alpha1.idempotency
@@ -58,8 +59,10 @@ import nanoprobe.v1alpha1.waypoint
 import nanoprobe.v1alpha1.worldFilter
 import nanoprobe.v1alpha1.write
 
-// Where the hello campaign runs: the theater, a start and an end.
+// Where the hello campaign runs: the theater, the operator's mission file in
+// the sidecar's [missions] dir, a start and an end.
 const val THEATER = "Caucasus"
+const val MISSION_FILE = "Caucasus.miz"
 val START = Pair(-290_000.0, 680_000.0)
 val END = Pair(-289_000.0, 680_000.0)
 // How close the lead must come to the end, meters.
@@ -146,8 +149,7 @@ suspend fun run(channel: ManagedChannel): Summary {
         campaigns.createCampaign(createCampaignRequest {
             this.lease = lease
             this.name = name
-            theaters += THEATER
-            firstTheater = THEATER
+            missionFile = MISSION_FILE
             activate = true
             idempotency = key("create")
         })
@@ -259,6 +261,17 @@ suspend fun run(channel: ManagedChannel): Summary {
         renew.cancel()
         follow.cancel()
     }
+
+    // A finished campaign releases its mission file, so a second run can name
+    // it again.
+    call("FinishCampaign") {
+        campaigns.finishCampaign(finishCampaignRequest {
+            this.lease = lease
+            campaignId = campaign.id
+            idempotency = key("finish")
+        })
+    }
+    println("campaign ${campaign.id} finished")
 
     call("ReleaseLease") { session.releaseLease(releaseLeaseRequest { this.lease = lease }) }
     println("done: lease released")

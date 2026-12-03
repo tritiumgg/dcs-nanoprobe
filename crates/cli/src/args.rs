@@ -9,7 +9,7 @@ Usage:
   nanoprobe top <map-file> [--interval-ms MS] [--once]
   nanoprobe watch world|events [--addr URL] [--campaign ID] [--since N]
   nanoprobe doctor [--profile DIR | --wine-prefix DIR] [--missions DIR]
-                   [--theater NAME]... [--sidecar-config FILE]
+                   [--mission NAME]... [--sidecar-config FILE]
                    [--template-dir DIR]...
   nanoprobe install [--profile DIR | --wine-prefix DIR] [--payload DIR]
   nanoprobe uninstall [--profile DIR | --wine-prefix DIR]
@@ -35,10 +35,10 @@ doctor     Check an install from outside DCS: the files, the token and
            Config/autoexec.cfg. Writes nothing. Without --profile it checks
            every DCS Saved Games profile that holds nanoprobe: under
            USERPROFILE on Windows, and in the Wine prefix (--wine-prefix,
-           WINEPREFIX, or ~/.wine). It also checks the per-map templates
-           in the mission folder: --missions DIR names the sidecar's
-           [missions] dir (default: nanoprobe/missions in the profile), and
-           each --theater NAME must have a NAME.miz there.
+           WINEPREFIX, or ~/.wine). It also checks the mission files in
+           the mission folder: --missions DIR names the sidecar's
+           [missions] dir (default: Missions/nanoprobe in the profile), and
+           each --mission NAME (a .miz file name) must be there.
            --sidecar-config FILE names the sidecar's sidecar.toml, where
            this machine sees the paths in it as the sidecar does: doctor
            checks that the sidecar accepts the file and that its token is

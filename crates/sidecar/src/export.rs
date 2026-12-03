@@ -167,33 +167,31 @@ fn export_paged(
             return Ok(());
         }
     }
-    // A template is a whole .miz: its size and hash stand for it.
-    let has_templates = s
+    // The last good copy is a whole .miz: its size and hash stand for it.
+    let has_source = s
         .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'template'",
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'mission_source'",
             [],
             |_| Ok(()),
         )
         .is_ok();
-    if has_templates {
-        let mut t = s.prepare("SELECT theater, body FROM template ORDER BY theater")?;
-        let rows = t.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
-        })?;
+    if has_source {
+        let mut t = s.prepare("SELECT at_ms, body FROM mission_source WHERE id = 1")?;
+        let rows = t.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
         for row in rows {
-            let (theater, b) = row?;
+            let (at_ms, b) = row?;
             let hash: String = sha2::Sha256::digest(&b)
                 .iter()
                 .map(|x| format!("{x:02x}"))
                 .collect();
             if !emit(json!({
-                "kind": "template", "theater": theater, "size": b.len(), "sha256": hash,
+                "kind": "mission_source", "size": b.len(), "sha256": hash, "at_ms": at_ms,
             })) {
                 return Ok(());
             }
         }
     }
-    // A mission file stands as its key, size and hash, as a template does.
+    // A mission file stands as its key, size and hash, as the last good copy does.
     let has_files = s
         .query_row(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'mission_file'",
@@ -228,6 +226,25 @@ fn export_paged(
                 "kind": "mission_file", "file_kind": kind_name, "aircraft_type": aircraft_type,
                 "name": name, "size": b.len(), "sha256": hash,
             })) {
+                return Ok(());
+            }
+        }
+    }
+    let has_airbase = s
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'airbase'",
+            [],
+            |_| Ok(()),
+        )
+        .is_ok();
+    if has_airbase {
+        let mut q = s.prepare("SELECT name, body FROM airbase ORDER BY name")?;
+        let rows = q.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?;
+        for row in rows {
+            let (name, b) = row?;
+            if !emit(json!({"kind": "airbase", "name": name, "body": body(&b)})) {
                 return Ok(());
             }
         }
@@ -367,8 +384,8 @@ mod tests {
         let record = CampaignRecord {
             name: "c".into(),
             state: CampaignState::Suspended,
-            theaters: vec!["Caucasus".into()],
             theater: "Caucasus".into(),
+            mission_file: "Caucasus.miz".into(),
             clock_ms: None,
             created_ms: 1,
             component_schemas: Default::default(),
@@ -391,7 +408,18 @@ mod tests {
             })
             .expect("group");
         }
-        s.set_template("Caucasus", Some(b"miz".to_vec()));
+        s.set_last_good(Some(crate::store::LastGood::new(b"miz".to_vec(), 77)));
+        for (name, coalition) in [("Batumi", 2), ("Anapa", 1)] {
+            s.set_airbase_last(
+                name,
+                Some(crate::store::AirbaseLast {
+                    coalition: Some(coalition),
+                    stock: None,
+                    agent_boot: 4,
+                    mission_gen: 2,
+                }),
+            );
+        }
         s.set_mission_file(
             &crate::store::MissionFileKey {
                 kind: 1,
@@ -400,7 +428,7 @@ mod tests {
             },
             Some(b"ogg".to_vec()),
         );
-        s.commit().expect("commit");
+        s.checkpoint(5, Vec::new()).expect("checkpoint");
         let mut ev = EventFile::open(&c.events_path(id), 3).expect("events");
         for source in ["1:1", "1:2"] {
             ev.push(EventRow {
@@ -457,8 +485,9 @@ mod tests {
             ("layer", "layer"),
             ("journal", "journal"),
             ("inflight", "inflight"),
-            ("template", "template"),
+            ("mission_source", "mission_source"),
             ("mission_file", "mission_file"),
+            ("airbase", "airbase"),
             ("checkpoint", "checkpoint"),
         ] {
             assert_eq!(count(kind), rows(table), "{kind}");
@@ -475,8 +504,9 @@ mod tests {
             "layer",
             "journal",
             "inflight",
-            "template",
+            "mission_source",
             "mission_file",
+            "airbase",
             "checkpoint",
             "event",
         ];
@@ -487,12 +517,23 @@ mod tests {
         );
         let t = parsed
             .iter()
-            .find(|v| v["kind"] == "template")
-            .expect("template");
+            .find(|v| v["kind"] == "mission_source")
+            .expect("mission_source");
         assert_eq!(
-            (t["theater"].as_str(), t["size"].as_u64()),
-            (Some("Caucasus"), Some(3))
+            (t["size"].as_u64(), t["at_ms"].as_i64()),
+            (Some(3), Some(77))
         );
+        let bases: Vec<(&str, &str)> = parsed
+            .iter()
+            .filter(|v| v["kind"] == "airbase")
+            .map(|v| {
+                (
+                    v["name"].as_str().expect("name"),
+                    v["body"]["coalition"].as_str().expect("coalition"),
+                )
+            })
+            .collect();
+        assert_eq!(bases, [("Anapa", "1"), ("Batumi", "2")]);
         let want: String = sha2::Sha256::digest(b"miz")
             .iter()
             .map(|x| format!("{x:02x}"))
@@ -520,8 +561,8 @@ mod tests {
         let record = CampaignRecord {
             name: "c".into(),
             state: CampaignState::Suspended,
-            theaters: vec!["Caucasus".into()],
             theater: "Caucasus".into(),
+            mission_file: "Caucasus.miz".into(),
             clock_ms: None,
             created_ms: 1,
             component_schemas: Default::default(),

@@ -3,7 +3,8 @@
 The hello campaign in Python. It does what `examples/hello-rust` does: take the
 controller lease, create and activate a campaign, put one ground group in it
 with a route, watch the world until the group is live and its lead reaches the
-route's end, then release the lease.
+route's end, finish the campaign (a finished campaign releases its mission file, so a
+second run can name it), then release the lease.
 
 The gRPC code is generated from `proto/` with `grpcio-tools` into `gen/`, which
 git ignores. Python, `uv` and the pinned dependencies (`pyproject.toml`,

@@ -24,8 +24,8 @@ fn record() -> CampaignRecord {
     CampaignRecord {
         name: "scale".into(),
         state: CampaignState::Active,
-        theaters: vec!["Caucasus".into()],
         theater: "Caucasus".into(),
+        mission_file: "Caucasus.miz".into(),
         clock_ms: None,
         created_ms: 0,
         component_schemas: BTreeMap::new(),

@@ -15,9 +15,10 @@ use nanoprobe_proto::v1alpha1::session_service_client::SessionServiceClient;
 use nanoprobe_proto::v1alpha1::world_service_client::WorldServiceClient;
 use nanoprobe_proto::v1alpha1::{
     self as pb, AcquireLeaseRequest, CreateCampaignRequest, EntityState, EventFilter,
-    GroupCategory, GroupSpec, HelloRequest, Idempotency, ListWorldRequest, Order, PutGroupRequest,
-    ReleaseLeaseRequest, RenewLeaseRequest, RouteOrder, SubscribeEventsRequest, UnitSpec,
-    WatchWorldRequest, Waypoint, WorldFilter, Write, entity, event, order, world_change,
+    FinishCampaignRequest, GroupCategory, GroupSpec, HelloRequest, Idempotency, ListWorldRequest,
+    Order, PutGroupRequest, ReleaseLeaseRequest, RenewLeaseRequest, RouteOrder,
+    SubscribeEventsRequest, UnitSpec, WatchWorldRequest, Waypoint, WorldFilter, Write, entity,
+    event, order, world_change,
 };
 use tonic::metadata::MetadataValue;
 use tonic::service::Interceptor;
@@ -41,8 +42,10 @@ pub struct Summary {
     pub events: usize,
 }
 
-/// Where the hello campaign runs: the theater, a start and an end.
+/// Where the hello campaign runs: the theater, the operator's mission file
+/// in the sidecar's `[missions] dir`, a start and an end.
 const THEATER: &str = "Caucasus";
+const MISSION_FILE: &str = "Caucasus.miz";
 const START: (f64, f64) = (-290_000.0, 680_000.0);
 const END: (f64, f64) = (-289_000.0, 680_000.0);
 /// How close the lead must come to the end.
@@ -165,8 +168,7 @@ async fn run_inner(channel: Channel, token: Option<&str>) -> Result<Summary, Str
         .create_campaign(CreateCampaignRequest {
             lease: lease.clone(),
             name: name.clone(),
-            theaters: vec![THEATER.into()],
-            first_theater: THEATER.into(),
+            mission_file: MISSION_FILE.into(),
             clock: None,
             activate: true,
             idempotency: key(&name, "create"),
@@ -336,6 +338,19 @@ async fn run_inner(channel: Channel, token: Option<&str>) -> Result<Summary, Str
             }
         }
     }
+
+    // A finished campaign releases its mission file, so a second run can
+    // name it again.
+    campaigns
+        .finish_campaign(FinishCampaignRequest {
+            lease: lease.clone(),
+            campaign_id: campaign.id,
+            outcome: None,
+            idempotency: key(&name, "finish"),
+        })
+        .await
+        .map_err(fail("FinishCampaign"))?;
+    println!("campaign {} finished", campaign.id);
 
     session
         .release_lease(ReleaseLeaseRequest { lease })

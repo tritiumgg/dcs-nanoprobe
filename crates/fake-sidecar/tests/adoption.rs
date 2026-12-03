@@ -55,7 +55,7 @@ async fn campaign(ch: &Channel, l: &Lease) -> u64 {
         .create_campaign(CreateCampaignRequest {
             lease: Some(l.clone()),
             name: "adoption".into(),
-            theaters: vec!["Caucasus".into()],
+            mission_file: "Caucasus.miz".into(),
             activate: true,
             idempotency: Some(Idempotency {
                 key: "create".into(),
@@ -631,7 +631,7 @@ async fn campaign_keyed(ch: &Channel, l: &Lease, key: &str) -> u64 {
         .create_campaign(CreateCampaignRequest {
             lease: Some(l.clone()),
             name: key.into(),
-            theaters: vec!["Caucasus".into()],
+            mission_file: format!("Caucasus.{key}.miz"),
             activate: true,
             idempotency: Some(Idempotency { key: key.into() }),
             ..CreateCampaignRequest::default()

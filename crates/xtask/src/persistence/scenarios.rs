@@ -33,6 +33,10 @@ pub struct DcsGroup {
 /// What the scenarios do to DCS and the sidecar.
 pub trait Target {
     fn theater(&self) -> String;
+    /// The operator's mission file for campaign `name`: no two unfinished
+    /// campaigns name one file, so each campaign gets a copy of the
+    /// theater's mission. Its file name, for `CreateCampaign`.
+    fn mission_file(&mut self, name: &str) -> Result<String, String>;
     /// The API's address now: it may change when the sidecar restarts.
     fn endpoint(&self) -> String;
     fn token(&self) -> Option<String>;
@@ -432,7 +436,8 @@ fn land_grid(
 pub(super) fn campaign(t: &mut dyn Target, api: &mut Api, name: &str) -> Result<u64, String> {
     // Activation loads the campaign's mission.
     t.no_players()?;
-    let c = api.create(name, &t.theater())?;
+    let file = t.mission_file(name)?;
+    let c = api.create(name, &file)?;
     let theater = t.theater();
     wait(
         t,
@@ -441,7 +446,10 @@ pub(super) fn campaign(t: &mut dyn Target, api: &mut Api, name: &str) -> Result<
         600.0,
         5.0,
         true,
-        |api, _| Ok((api.campaign(c.id)?.loaded_theater == theater).then_some(())),
+        |api, _| {
+            let s = api.server_status()?;
+            Ok((s.campaign_id == c.id && s.theater == theater).then_some(()))
+        },
     )?;
     Ok(c.id)
 }
@@ -721,7 +729,8 @@ pub fn switch(t: &mut dyn Target, api: &mut Api, tag: &str) -> Result<Value, Str
     t.no_players()?;
     api.activate(a)?;
     wait(t, api, "A's mission", 600.0, 5.0, true, |api, _| {
-        Ok((api.campaign(a)?.loaded_theater == theater_c).then_some(()))
+        let s = api.server_status()?;
+        Ok((s.campaign_id == a && s.theater == theater_c).then_some(()))
     })?;
     all_live(t, api, a, &a_ids, 300.0, true)?;
     let a_once = one_per_entity(t, api, a)?;
@@ -1092,7 +1101,9 @@ pub fn owed_load(t: &mut dyn Target, api: &mut Api, tag: &str) -> Result<Value, 
         )?
         .group_id;
     all_live(t, api, old, &[g_old], 300.0, true)?;
-    let fresh = api.create_inactive(&format!("s18-owed-{tag}"), &theater)?;
+    let fresh_name = format!("s18-owed-{tag}");
+    let file = t.mission_file(&fresh_name)?;
+    let fresh = api.create_inactive(&fresh_name, &file)?;
     let g_new = api
         .put_group(
             fresh,
@@ -1146,7 +1157,10 @@ pub fn owed_load(t: &mut dyn Target, api: &mut Api, tag: &str) -> Result<Value, 
         600.0,
         5.0,
         true,
-        |api, _| Ok((api.campaign(fresh)?.loaded_theater == theater).then_some(())),
+        |api, _| {
+            let s = api.server_status()?;
+            Ok((s.campaign_id == fresh && s.theater == theater).then_some(()))
+        },
     )?;
     all_live(t, api, fresh, &[g_new], 300.0, true)?;
     // Some model time for a second load to show, if one were sent.

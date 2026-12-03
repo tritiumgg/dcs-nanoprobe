@@ -3,16 +3,17 @@
 //! running DCS (spec/persistence.md, "Weather", "Briefing text", "Briefing
 //! images", "Mission files"; spec/commands.md, "Layout: BROADCAST").
 //!
-//! The run makes a campaign on Caucasus, then:
+//! The run saves a mission file in the mission folder, the committed
+//! Caucasus mission with the `--sound-picture` resources packed
+//! (`np-tone.wav` and `np-picture.png`), and makes a campaign that names it,
+//! then:
 //!
-//! 1. `setup`: an own template, the shared Caucasus template with the
-//!    `--sound-picture` resources packed (`np-tone.wav` and `np-picture.png`),
-//!    is placed in the template folder and set; six files are set with
-//!    `SetMissionFile` (a 880 Hz `np-tone.wav` that replaces the template's,
+//! 1. `setup`: six files are set with
+//!    `SetMissionFile` (a 880 Hz `np-tone.wav` that replaces the mission's,
 //!    a new 660 Hz `np-new.wav`, a blue and a red PNG, a kneeboard page for
 //!    every aircraft and one for the UH-1H). Each answer is recorded and
 //!    `ListMissionFiles` lists the six.
-//! 2. `next`: a `SetNextMission` with the typed weather, the briefing text
+//! 2. `next`: an `UpdateMission` with the typed weather, the briefing text
 //!    and the briefing images. The same request with rain at -5 degrees is
 //!    refused first as `INVALID_FIELD`.
 //! 3. `reload`: `Reload`, and the wait for the new mission and the campaign.
@@ -26,8 +27,8 @@
 //! 6. `broadcast-cases`: a second broadcast under the same name, a stop, and
 //!    a stop of a name never started. The outcomes are recorded.
 //! 7. `cleanup`: the broadcast stopped, the briefing images and the files
-//!    removed, the template removed, a reload to the shared template, the
-//!    pause state put back, and every file the run placed removed. Cleanup
+//!    removed, a reload, the pause state put back, and every file the run
+//!    placed, the mission file included, removed. Cleanup
 //!    runs also when a step failed.
 //!
 //! Each eval request holds one unknown DCS call; a request may hold several
@@ -40,8 +41,8 @@ use super::static_replace::{PAUSED_LUA, restore_pause};
 use super::*;
 
 const THEATER: &str = "Caucasus";
-/// The own template's name in the template folder.
-const TEMPLATE_FILE: &str = "np-content-template.miz";
+/// The campaign's mission file in the mission folder.
+const MISSION_FILE: &str = "np-content.miz";
 /// The prefix of the media files in the template folder, which the run
 /// removes.
 const FILE_PREFIX: &str = "np-content-";
@@ -116,7 +117,8 @@ fn on_profile(file: &str) -> String {
     format!("{}/own/{file}", crate::sidecar::MISSIONS_DIR)
 }
 
-/// The own template: the shared Caucasus template with the test resources.
+/// The campaign's mission: the committed Caucasus mission with the test
+/// resources.
 fn template_bytes() -> Result<Vec<u8>, String> {
     let miz = crate::miz::generate(
         CAUCASUS,
@@ -312,7 +314,7 @@ fn images() -> pb::BriefingImages {
     }
 }
 
-/// The `SetNextMission` of step 2.
+/// The `UpdateMission` of step 2.
 /// The start of the content mission: 2016-01-15 12:00 in the mission's own
 /// calendar. A winter date, so the editor's temperature range for the date
 /// holds -5 degrees: run 1 set -5 on the template's June date and the sim
@@ -332,7 +334,7 @@ fn next_mission(precipitation: Precip) -> pb::NextMission {
     }
 }
 
-/// The `SetNextMission` of cleanup: every coalition's images removed.
+/// The `UpdateMission` of cleanup: every coalition's images removed.
 fn next_without_images() -> pb::NextMission {
     pb::NextMission {
         briefing_images: Some(pb::BriefingImages {
@@ -569,7 +571,6 @@ fn dict_matches(dict: &Value) -> Option<bool> {
 #[derive(Default)]
 struct Ctx {
     files_set: Vec<usize>,
-    template_set: bool,
     next_set: bool,
     reloaded: bool,
     /// The broadcast `np-bc` may be playing.
@@ -601,12 +602,15 @@ pub fn drive(
     let generation = api.status()?.now.map_or(0, |n| n.mission_generation);
     let found_paused = run.eval("hook", "mission-content-paused", PAUSED_LUA, 60)?;
     println!("== mission-content: a campaign on {THEATER}");
-    let c = api.create("mission-content-live", &[THEATER], true)?;
+    let file = mission_file(run, MISSION_FILE, &template_bytes()?)?;
+    let c = api.create("mission-content-live", &file, true)?;
     loaded(run, &mut api, THEATER, generation)?;
     api.renew()?;
 
     let mut v = json!({ "steps": {} });
     let mut ctx = Ctx::default();
+    ctx.placed
+        .push(format!("{}/{file}", crate::sidecar::MISSIONS_DIR));
     let ran = steps(run, &mut api, c, &mut ctx, &mut v);
     println!("== mission-content: cleanup");
     let cleanup = recorded(cleanup(run, &mut api, c, &mut ctx));
@@ -643,7 +647,7 @@ fn steps(
     ctx: &mut Ctx,
     rec: &mut Value,
 ) -> Result<(), String> {
-    println!("== mission-content: own template and six files");
+    println!("== mission-content: six files");
     step(rec, "setup", setup(run, api, c, ctx))?;
     println!("== mission-content: next mission with weather, briefing and images");
     step(rec, "next", next(api, c, ctx))?;
@@ -679,18 +683,6 @@ fn set_file(
         .file)
 }
 
-fn set_template(api: &mut Api, c: u64, path: &str) -> Result<(), String> {
-    let req = pb::SetCampaignTemplateRequest {
-        write: api.write("template", c),
-        theater: THEATER.into(),
-        path: path.into(),
-    };
-    api.rt
-        .block_on(api.campaigns.set_campaign_template(req))
-        .map_err(status_text("SetCampaignTemplate"))?;
-    Ok(())
-}
-
 fn list_files(api: &mut Api, c: u64) -> Result<Vec<pb::MissionFile>, String> {
     Ok(api
         .rt
@@ -704,10 +696,6 @@ fn list_files(api: &mut Api, c: u64) -> Result<Vec<pb::MissionFile>, String> {
 }
 
 fn setup(run: &dyn Live, api: &mut Api, c: u64, ctx: &mut Ctx) -> Result<Value, String> {
-    let template = template_bytes()?;
-    let path = ctx.place(run, TEMPLATE_FILE, &template)?;
-    set_template(api, c, &path)?;
-    ctx.template_set = true;
     let all = media();
     let mut answers = Vec::new();
     for (i, m) in all.iter().enumerate() {
@@ -732,7 +720,6 @@ fn setup(run: &dyn Live, api: &mut Api, c: u64, ctx: &mut Ctx) -> Result<Value, 
     wanted.sort_unstable();
     Ok(json!({
         "pass": answers.iter().all(|a| a["matches"] == json!(true)) && names == wanted,
-        "template_bytes": template.len(),
         "files": answers,
         "listed": listed.iter().map(file_json).collect::<Vec<_>>(),
         "listed_count": listed.len(),
@@ -740,11 +727,12 @@ fn setup(run: &dyn Live, api: &mut Api, c: u64, ctx: &mut Ctx) -> Result<Value, 
 }
 
 fn next(api: &mut Api, c: u64, ctx: &mut Ctx) -> Result<Value, String> {
-    let req = pb::SetNextMissionRequest {
+    let req = pb::UpdateMissionRequest {
         write: api.write("next-refused", c),
-        next: Some(next_mission(Precip::Rain)),
+        mission: Some(next_mission(Precip::Rain)),
+        update_mask: None,
     };
-    let refused = api.rt.block_on(api.mission.set_next_mission(req));
+    let refused = api.rt.block_on(api.mission.update_mission(req));
     let refusal = match &refused {
         Err(s) => {
             let d = nanoprobe_proto::errors::detail(s);
@@ -1010,16 +998,12 @@ fn cleanup(run: &dyn Live, api: &mut Api, c: u64, ctx: &mut Ctx) -> Result<Value
             "files": removed,
         });
     }
-    if ctx.template_set {
-        out["template_removed"] =
-            recorded(set_template(api, c, "").map(|()| json!({ "pass": true })));
-    }
-    if !ctx.files_set.is_empty() || ctx.template_set {
+    if !ctx.files_set.is_empty() {
         out["files_left"] =
             recorded(list_files(api, c).map(|f| json!({ "pass": f.is_empty(), "count": f.len() })));
     }
-    // A reload to the shared template puts the mission DCS runs back to one
-    // with none of the run's content.
+    // A reload puts the mission DCS runs back to one with none of the run's
+    // content.
     if ctx.reloaded {
         out["reload_clean"] = recorded(reload_clean(run, api, c));
     }

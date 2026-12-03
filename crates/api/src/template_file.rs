@@ -1,13 +1,11 @@
-//! The file a `SetCampaignTemplate`, a `PutGroupFromTemplate` or a
-//! `PutFromStaticTemplate` names
+//! The file a `PutGroupFromTemplate`, a `PutFromStaticTemplate` or a
+//! `SetMissionFile` names
 //! (spec/config.md, `[missions] template_dirs`): resolved, held to the
 //! listed folders, and read once. What the call keeps is made from the
 //! bytes read; nothing reads the path again.
 
 use std::io::Read;
 use std::path::{Component, Path, PathBuf, Prefix};
-
-use nanoprobe_sidecar::shell::TEMPLATE_MAX;
 
 /// The answer for every path that is not a file inside a listed folder. A
 /// missing file, a folder, a path outside the folders and an empty list all
@@ -35,9 +33,11 @@ fn elsewhere(dirs: &[PathBuf], named: &Path) -> bool {
     }
 }
 
-/// Read the template at `path`, a path as the sidecar opens it, when it
-/// resolves to a file inside one of `dirs`. The error is the refusal's
-/// text.
+/// Read the file at `path`, a path as the sidecar opens it, when it
+/// resolves to a file inside one of `dirs`, of at most `max` bytes. The
+/// error is the refusal's text. The sidecar's log names the cause of a
+/// refusal with the call `call`. `what` names the file in the refusal of a
+/// larger one.
 ///
 /// Symbolic links and `..` are resolved before the comparison, in the path
 /// and in each listed folder, so a link inside a listed folder that points
@@ -45,19 +45,6 @@ fn elsewhere(dirs: &[PathBuf], named: &Path) -> bool {
 /// is replaced by a link between the check and the open is not caught:
 /// the listed folders are the administrator's, and the API gives no way to
 /// write into them.
-pub fn read(dirs: &[PathBuf], path: &str) -> Result<Vec<u8>, String> {
-    read_for(
-        "SetCampaignTemplate",
-        "a template",
-        TEMPLATE_MAX,
-        dirs,
-        path,
-    )
-}
-
-/// `read` for the call `call`, which the sidecar's log names with the cause
-/// of a refusal, of a file of at most `max` bytes. `what` names the file in
-/// the refusal of a larger one.
 pub fn read_for(
     call: &str,
     what: &str,
@@ -113,7 +100,13 @@ pub fn read_for(
 
 #[cfg(test)]
 mod tests {
+    use nanoprobe_sidecar::shell::TEMPLATE_MAX;
+
     use super::*;
+
+    fn read(dirs: &[PathBuf], path: &str) -> Result<Vec<u8>, String> {
+        read_for("a test", "a file", TEMPLATE_MAX, dirs, path)
+    }
 
     fn refused(dirs: &[PathBuf], path: &Path) -> String {
         read(dirs, path.to_str().expect("utf-8")).expect_err("refused")

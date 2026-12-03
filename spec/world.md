@@ -88,7 +88,11 @@ value and no last known value. A command that does not apply for now (unknown, n
 or `NOT_READY`) is sent again, as a desired one is. From the first sample after its
 commands were answered, samples are play again. An airbase the play copy does not hold
 is skipped, and keeps its last known value. An item of a warehouse category DCS keeps
-unlimited is skipped: an unlimited warehouse ignores a set (LIVE, E6). A spawned FARP's
+unlimited is skipped: an unlimited warehouse ignores a set (LIVE, E6). The reconciler
+tells it by the first sample: a liquid at 100,000 is unlimited fuel (LIVE,
+docs/results/2026-11-17-person-fixes.md), and a weapon or aircraft is of an unlimited kind
+when the sample of an airbase that is not a spawned FARP lists none of that category
+(UNVERIFIED beyond the airdromes of that result; a FARP's new warehouse is empty). A limited airdrome whose play copy lists no aircraft (an airport `dynamic_spawn` enabled, spec/persistence.md "The campaign's mission") reads as unlimited for aircraft too, so its last known aircraft are not restored: the reconciler reads only the samples, not the play copy's flags. A spawned FARP's
 airbase is restored the same way once its static is spawned again and sampled. The carry
 of a revised heliport ("Revising a static") applies the same rule within one generation.
 

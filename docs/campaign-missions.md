@@ -51,7 +51,9 @@ The values the campaign can set are the parameters of `UpdateMission`:
 - the side of each country (`coalitions`), with the country's placed units.
 
 An airport with dynamic spawn turned on gets a limited aircraft stock, which the
-controller sets with `SetWarehouseStock`.
+controller sets with `SetWarehouseStock`. The sidecar does not restore that stock after a
+load: its first sample lists no aircraft, which reads as unlimited, so the controller sets
+it again.
 
 Play runs on two play copies, `.nanoprobe/a/<name>` and `.nanoprobe/b/<name>` in the
 mission folder. DCS holds the `.miz` it runs open for the whole mission and refuses every

@@ -66,7 +66,8 @@ async fn hello_campaign_over_a_socket() {
         .await
         .expect("hello campaign");
     assert!(s.states.contains(&pb::EntityState::Live));
-    // A second run on the same server makes its own campaign.
+    // The hello finishes its campaign, which releases the mission file: a
+    // second run on the same server makes its own campaign.
     let t = nanoprobe_hello::run(&server.endpoint(), None, LIMIT)
         .await
         .expect("second run");
@@ -92,7 +93,7 @@ async fn campaign(channel: &Channel, l: &Lease, name: &str) -> u64 {
         .create_campaign(CreateCampaignRequest {
             lease: Some(l.clone()),
             name: name.into(),
-            theaters: vec!["Caucasus".into()],
+            mission_file: format!("Caucasus.{name}.miz"),
             activate: true,
             idempotency: key(&format!("create/{name}")),
             ..CreateCampaignRequest::default()

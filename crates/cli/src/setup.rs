@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use nanoprobe_install::autoexec::{AUTOEXEC, Merged};
 use nanoprobe_install::{Local, Payload, install, undeploy};
 
-use crate::doctor::{Missions, is_theater_name};
+use crate::doctor::{Missions, is_mission_name};
 use crate::profiles::{self, Env, Where};
 
 /// Options of `doctor`, `install` and `uninstall`.
@@ -39,13 +39,13 @@ pub fn parse(sub: &str, args: &[String]) -> Result<Options, String> {
                 .map(PathBuf::from)
                 .ok_or_else(|| format!("{name} needs a value"))
         };
-        if flag == "--theater" && sub == "doctor" {
-            let theater = value(flag)?.to_string_lossy().into_owned();
-            if !is_theater_name(&theater) {
-                return Err(format!("--theater {theater:?} is not a theater name"));
+        if flag == "--mission" && sub == "doctor" {
+            let name = value(flag)?.to_string_lossy().into_owned();
+            if !is_mission_name(&name) {
+                return Err(format!("--mission {name:?} is not a mission file name"));
             }
-            if !options.missions.theaters.contains(&theater) {
-                options.missions.theaters.push(theater);
+            if !options.missions.names.contains(&name) {
+                options.missions.names.push(name);
             }
             continue;
         }
@@ -222,11 +222,11 @@ mod tests {
         assert_eq!(o.place.wine_prefix, Some("w".into()));
         let o = p(
             "doctor",
-            &["--missions=m", "--theater", "Caucasus", "--theater=Syria"],
+            &["--missions=m", "--mission", "a.miz", "--mission=b c.miz"],
         )
         .unwrap();
         assert_eq!(o.missions.dir, Some("m".into()));
-        assert_eq!(o.missions.theaters, ["Caucasus", "Syria"]);
+        assert_eq!(o.missions.names, ["a.miz", "b c.miz"]);
         let o = p(
             "doctor",
             &[
@@ -254,8 +254,9 @@ mod tests {
             ("doctor", &["--payload", "b"][..]),
             ("install", &["--missions", "m"]),
             ("doctor", &["--missions", "m", "--missions", "n"]),
-            ("doctor", &["--theater", "../x"]),
-            ("doctor", &["--theater"]),
+            ("doctor", &["--mission", "../x.miz"]),
+            ("doctor", &["--mission", "a"]),
+            ("doctor", &["--mission"]),
             ("doctor", &["--profile"]),
             ("doctor", &["--profile", "a", "--profile", "b"]),
             ("uninstall", &["--profile", "a", "--wine-prefix", "b"]),

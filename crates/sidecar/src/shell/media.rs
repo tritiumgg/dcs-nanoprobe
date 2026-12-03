@@ -1,4 +1,4 @@
-//! The image and sound files a campaign carries into its shells
+//! The image and sound files a campaign carries into its play copies
 //! (spec/persistence.md, "Mission files"). Each file is read past its magic
 //! bytes before it is stored: a PNG's `IHDR`, a JPEG's start of frame, an Ogg
 //! stream's Vorbis identification header, a WAV file's `fmt ` chunk. The

@@ -1,14 +1,15 @@
-//! `MissionService`: the server status, the next mission's settings and
-//! the reload that writes a campaign's shell and loads it (plan 4.4).
+//! `MissionService`: the server status, the mission's parameters and the
+//! reload that builds a campaign's play copy and loads it (plan 4.4).
 
 use std::sync::Arc;
 
 use nanoprobe_proto::v1alpha1::mission_service_server::MissionService;
 use nanoprobe_proto::v1alpha1::{
-    CommandResult, GetServerStatusRequest, GetServerStatusResponse, ListMissionFilesRequest,
-    ListMissionFilesResponse, MissionFile, MissionFileKind, NextMission, Outcome, ReloadRequest,
-    ReloadResponse, ServerStatus, SetMissionFileRequest, SetMissionFileResponse,
-    SetNextMissionRequest, SetNextMissionResponse, SimState,
+    CommandResult, GetMissionRequest, GetMissionResponse, GetServerStatusRequest,
+    GetServerStatusResponse, ListMissionFilesRequest, ListMissionFilesResponse, MissionFile,
+    MissionFileKind, NextMission, Outcome, ReloadRequest, ReloadResponse, ServerStatus,
+    SetMissionFileRequest, SetMissionFileResponse, SimState, UpdateMissionRequest,
+    UpdateMissionResponse,
 };
 use tonic::{Request, Response, Status};
 
@@ -78,19 +79,31 @@ impl MissionService for Mission {
                     .unwrap_or_default(),
                 dcs_ids_left: ids_left,
                 dcs_ids_low: ids_left < DCS_IDS_LOW,
+                campaign_mission: g.campaign_mission(),
                 ..ServerStatus::default()
             }),
         }))
     }
 
-    async fn set_next_mission(
+    async fn update_mission(
         &self,
-        req: Request<SetNextMissionRequest>,
-    ) -> Result<Response<SetNextMissionResponse>, Status> {
+        req: Request<UpdateMissionRequest>,
+    ) -> Result<Response<UpdateMissionResponse>, Status> {
         require(&req, Access::Controller)?;
         let r = req.into_inner();
         let w = r.write.clone().unwrap_or_default();
-        let next = next_of(r.next.as_ref())?;
+        let paths: Vec<String> = r
+            .update_mask
+            .as_ref()
+            .map(|m| m.paths.clone())
+            .unwrap_or_default();
+        if let Some(bad) = paths.iter().find(|p| !MASK_PATHS.contains(&p.as_str())) {
+            return Err(invalid(
+                "update_mask",
+                format!("{bad:?} is not a field of NextMission"),
+            ));
+        }
+        let given = next_of(Some(&r.mission.clone().unwrap_or_default()))?;
         let mut hashed = r.clone();
         if let Some(h) = hashed.write.as_mut() {
             h.lease = None;
@@ -99,7 +112,7 @@ impl MissionService for Mission {
             .0
             .write(
                 Call {
-                    method: "SetNextMission",
+                    method: "UpdateMission",
                     key: w.idempotency.as_ref(),
                     lease: w.lease.as_ref(),
                     campaign: w.campaign_id,
@@ -107,12 +120,38 @@ impl MissionService for Mission {
                 },
                 &hashed,
                 |g: &mut Inner, id| {
-                    g.set_next(id, &next)?;
-                    Ok((SetNextMissionResponse {}, id))
+                    let merged = merge_mission(g.next_of(id), given, &paths);
+                    #[allow(deprecated)]
+                    if merged.weather.is_some() && merged.conditions.is_some() {
+                        return Err(invalid(
+                            "mission.conditions",
+                            "the whole weather table and typed weather cannot both be set",
+                        ));
+                    }
+                    g.set_next(id, &merged)?;
+                    Ok((
+                        UpdateMissionResponse {
+                            mission: Some(shown_next(&merged)),
+                        },
+                        id,
+                    ))
                 },
             )
             .await?;
         Ok(Response::new(resp))
+    }
+
+    async fn get_mission(
+        &self,
+        req: Request<GetMissionRequest>,
+    ) -> Result<Response<GetMissionResponse>, Status> {
+        require(&req, Access::Observer)?;
+        let id = req.into_inner().campaign_id;
+        let mut g = self.0.lock();
+        let id = g.resolve_read(id)?;
+        Ok(Response::new(GetMissionResponse {
+            mission: Some(shown_next(&g.next_of(id))),
+        }))
     }
 
     async fn reload(
@@ -269,35 +308,75 @@ impl MissionService for Mission {
     }
 }
 
-/// The next mission a request names. A weather table must be a table.
+/// The paths of an `UpdateMission` field mask: the field names of
+/// `NextMission` (spec/persistence.md, "The mission's parameters").
+const MASK_PATHS: [&str; 8] = [
+    "start",
+    "weather",
+    "conditions",
+    "briefing",
+    "briefing_images",
+    "dynamic_spawn",
+    "forced_options",
+    "coalitions",
+];
+
+/// `stored` with the fields `paths` names taken from `given`: a path whose
+/// field is absent in `given` clears it. No path replaces the whole.
+fn merge_mission(stored: Next, given: Next, paths: &[String]) -> Next {
+    if paths.is_empty() {
+        return given;
+    }
+    let mut out = stored;
+    for p in paths {
+        match p.as_str() {
+            "start" => out.start_ms = given.start_ms,
+            "weather" => out.weather = given.weather.clone(),
+            "conditions" => out.conditions = given.conditions.clone(),
+            "briefing" => out.briefing = given.briefing.clone(),
+            "briefing_images" => out.images = given.images.clone(),
+            "dynamic_spawn" => out.dynamic = given.dynamic.clone(),
+            "forced_options" => out.forced = given.forced.clone(),
+            "coalitions" => out.coalitions = given.coalitions.clone(),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The mission's parameters a request names. A weather table must be a
+/// table.
 pub(crate) fn next_of(n: Option<&NextMission>) -> Result<Next, Status> {
     let Some(n) = n else {
-        return Err(invalid("next", "the next mission is required"));
+        return Err(invalid("mission", "the mission is required"));
     };
     #[allow(deprecated)]
     let weather = n.weather.as_ref().map(crate::lua::struct_to_lua);
     if let Some(w) = &weather {
-        nanoprobe_sidecar::store::check_lv(w).map_err(|e| invalid("next.weather", e))?;
-        nanoprobe_sidecar::shell::lua::write(w, 0).map_err(|e| invalid("next.weather", e))?;
+        nanoprobe_sidecar::store::check_lv(w).map_err(|e| invalid("mission.weather", e))?;
+        nanoprobe_sidecar::shell::lua::write(w, 0).map_err(|e| invalid("mission.weather", e))?;
     }
     if let Some(w) = &weather {
         nanoprobe_sidecar::shell::weather::check_whole(w)
-            .map_err(|e| invalid("next.weather", e))?;
+            .map_err(|e| invalid("mission.weather", e))?;
         if n.conditions.is_some() {
             return Err(invalid(
-                "next.conditions",
+                "mission.conditions",
                 "the whole weather table and typed weather cannot both be set",
             ));
         }
     }
     if let Some(t) = &n.start {
-        crate::convert::mission_date(t, "next.start")?;
+        crate::convert::mission_date(t, "mission.start")?;
     }
     let conditions = n.conditions.as_ref().map(conditions_of).transpose()?;
     let briefing = briefing_of(n.briefing.as_ref())?;
     let images = images_of(n.briefing_images.as_ref())?;
+    let forced = forced_of(&n.forced_options)?;
+    let coalitions = coalitions_of(&n.coalitions)?;
     Ok(Next {
-        theater: n.theater.clone(),
+        forced,
+        coalitions,
         start_ms: n.start.as_ref().map(ms_of_timestamp),
         conditions,
         briefing,
@@ -315,6 +394,249 @@ pub(crate) fn next_of(n: Option<&NextMission>) -> Result<Next, Status> {
     })
 }
 
+/// The forced options a request names: 1 to 64 characters of `A`-`Z`,
+/// `a`-`z`, `0`-`9` and `_` for a key, at most 64 keys, a boolean, number or
+/// string for a value (spec/persistence.md, "Forced options and
+/// coalitions").
+fn forced_of(
+    m: &std::collections::BTreeMap<String, prost_types::Value>,
+) -> Result<std::collections::BTreeMap<String, nanoprobe_transport::codec::Lv>, Status> {
+    use nanoprobe_transport::codec::Lv;
+    use prost_types::value::Kind;
+    if m.len() > 64 {
+        return Err(invalid("mission.forced_options", "at most 64 keys"));
+    }
+    let mut out = std::collections::BTreeMap::new();
+    for (k, v) in m {
+        let field = format!("mission.forced_options.{k}");
+        if k.is_empty()
+            || k.len() > 64
+            || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(invalid(
+                "mission.forced_options",
+                format!("{k:?} is not 1 to 64 characters of letters, digits and `_`"),
+            ));
+        }
+        let lv = match &v.kind {
+            Some(Kind::BoolValue(b)) => Lv::Bool(*b),
+            Some(Kind::NumberValue(n)) if n.is_finite() => Lv::Number(*n),
+            Some(Kind::StringValue(t)) if !t.contains('\0') => Lv::String(t.as_bytes().to_vec()),
+            _ => {
+                return Err(invalid(
+                    &field,
+                    "a value is a boolean, a number or a string with no NUL",
+                ));
+            }
+        };
+        out.insert(k.clone(), lv);
+    }
+    Ok(out)
+}
+
+/// The coalitions a request names: a country twice, or an unspecified
+/// coalition, is refused. That a number is a DCS country is checked against
+/// the mission file at the build (phase 3: no country table is held here).
+fn coalitions_of(
+    list: &[nanoprobe_proto::v1alpha1::CountryCoalition],
+) -> Result<Vec<(u32, crate::next::Side)>, Status> {
+    use crate::next::Side;
+    use nanoprobe_proto::v1alpha1::Coalition;
+    let mut out: Vec<(u32, Side)> = Vec::new();
+    for c in list {
+        let side = match Coalition::try_from(c.coalition) {
+            Ok(Coalition::Red) => Side::Red,
+            Ok(Coalition::Blue) => Side::Blue,
+            Ok(Coalition::Neutral) => Side::Neutral,
+            _ => {
+                return Err(invalid(
+                    "mission.coalitions",
+                    format!("country {} names no coalition", c.country),
+                ));
+            }
+        };
+        if out.iter().any(|(n, _)| *n == c.country) {
+            return Err(invalid(
+                "mission.coalitions",
+                format!("country {} is named twice", c.country),
+            ));
+        }
+        out.push((c.country, side));
+    }
+    Ok(out)
+}
+
+/// The stored parameters as the API shows them.
+pub(crate) fn shown_next(n: &Next) -> NextMission {
+    use nanoprobe_proto::v1alpha1 as pb;
+    use nanoprobe_transport::codec::Lv;
+    use prost_types::value::Kind;
+    let text = |t: &Option<Vec<u8>>| t.as_ref().map(|b| String::from_utf8_lossy(b).into_owned());
+    let list = |l: &Option<Vec<String>>| l.as_ref().map(|l| pb::ImageList { files: l.clone() });
+    let briefing = (n.briefing != Default::default()).then(|| pb::Briefing {
+        sortie: text(&n.briefing.sortie),
+        description: text(&n.briefing.description),
+        blue_task: text(&n.briefing.blue_task),
+        red_task: text(&n.briefing.red_task),
+        neutral_task: text(&n.briefing.neutral_task),
+    });
+    let images = n
+        .images
+        .iter()
+        .any(Option::is_some)
+        .then(|| pb::BriefingImages {
+            blue: list(&n.images[0]),
+            red: list(&n.images[1]),
+            neutral: list(&n.images[2]),
+            coalition_selection: list(&n.images[3]),
+        });
+    #[allow(deprecated)]
+    NextMission {
+        start: n.start_ms.map(|ms| prost_types::Timestamp {
+            seconds: ms.div_euclid(1000),
+            nanos: i32::try_from(ms.rem_euclid(1000) * 1_000_000).unwrap_or(0),
+        }),
+        weather: n.weather.as_ref().and_then(crate::lua::lua_to_struct),
+        dynamic_spawn: n
+            .dynamic
+            .iter()
+            .map(|d| pb::DynamicSpawn {
+                airbase_id: d.airbase,
+                enabled: d.enabled,
+                hot_start: d.hot_start,
+            })
+            .collect(),
+        conditions: n.conditions.as_ref().map(shown_conditions),
+        briefing,
+        briefing_images: images,
+        forced_options: n
+            .forced
+            .iter()
+            .filter_map(|(k, v)| {
+                let kind = match v {
+                    Lv::Bool(b) => Kind::BoolValue(*b),
+                    Lv::Number(x) => Kind::NumberValue(*x),
+                    Lv::String(t) => Kind::StringValue(String::from_utf8_lossy(t).into_owned()),
+                    _ => return None,
+                };
+                Some((k.clone(), prost_types::Value { kind: Some(kind) }))
+            })
+            .collect(),
+        coalitions: n
+            .coalitions
+            .iter()
+            .map(|(country, side)| pb::CountryCoalition {
+                country: *country,
+                coalition: match side {
+                    crate::next::Side::Red => pb::Coalition::Red,
+                    crate::next::Side::Blue => pb::Coalition::Blue,
+                    crate::next::Side::Neutral => pb::Coalition::Neutral,
+                } as i32,
+            })
+            .collect(),
+    }
+}
+
+/// Typed weather as the API shows it: the inverse of [`conditions_of`].
+fn shown_conditions(
+    w: &nanoprobe_sidecar::shell::weather::WeatherSet,
+) -> nanoprobe_proto::v1alpha1::Weather {
+    use nanoprobe_proto::v1alpha1 as pb;
+    use nanoprobe_sidecar::shell::weather::Fog;
+    let wind = |v: &Option<nanoprobe_sidecar::shell::weather::Wind>| {
+        v.as_ref().map(|v| pb::Wind {
+            speed_mps: v.speed_mps,
+            toward_deg: v.toward_deg,
+        })
+    };
+    let preset = w.cloud_preset.as_ref().map(|p| match p.as_deref() {
+        None => pb::CloudPreset::None as i32,
+        Some(id) => cloud_preset_value(id),
+    });
+    let clouds = (preset.is_some()
+        || w.cloud_base_m.is_some()
+        || w.cloud_thickness_m.is_some()
+        || w.cloud_density.is_some()
+        || w.precipitation.is_some())
+    .then(|| pb::Clouds {
+        preset: preset.unwrap_or(0),
+        base_m: w.cloud_base_m,
+        thickness_m: w.cloud_thickness_m,
+        density: w.cloud_density,
+        precipitation: w.precipitation.map_or(0, |p| p as i32 + 1),
+    });
+    let fog = w.fog.as_ref().map(|f| match f {
+        Fog::Off => pb::Fog {
+            mode: pb::FogMode::Off as i32,
+            manual: Vec::new(),
+        },
+        Fog::Auto => pb::Fog {
+            mode: pb::FogMode::Auto as i32,
+            manual: Vec::new(),
+        },
+        Fog::Manual(keys) => pb::Fog {
+            mode: pb::FogMode::Manual as i32,
+            manual: keys
+                .iter()
+                .map(|&(t, vis, thick)| pb::FogKey {
+                    time_of_day: Some(prost_types::Duration {
+                        seconds: i64::from(t),
+                        nanos: 0,
+                    }),
+                    visibility_m: vis,
+                    thickness_m: thick,
+                })
+                .collect(),
+        },
+    });
+    let halo = (w.halo.is_some() || w.halo_crystals.is_some()).then(|| pb::Halo {
+        preset: w
+            .halo
+            .as_deref()
+            .and_then(|h| HALO_PRESETS.iter().position(|p| *p == h))
+            .map_or(0, |i| i as i32 + 1),
+        crystals: w
+            .halo_crystals
+            .as_deref()
+            .and_then(|h| HALO_CRYSTALS.iter().position(|p| *p == h))
+            .map_or(0, |i| i as i32 + 1),
+    });
+    pb::Weather {
+        temperature_c: w.temperature_c,
+        qnh_mmhg: w.qnh_mmhg,
+        visibility_m: w.visibility_m,
+        wind_ground: wind(&w.wind[0]),
+        wind_2000m: wind(&w.wind[1]),
+        wind_8000m: wind(&w.wind[2]),
+        ground_turbulence_mps: w.ground_turbulence_mps,
+        clouds,
+        fog,
+        dust: w.dust.map(|(enabled, visibility_m)| pb::Dust {
+            enabled,
+            visibility_m,
+        }),
+        halo,
+    }
+}
+
+/// The value of a cloud preset from its DCS id: the inverse of
+/// [`cloud_preset_id`].
+fn cloud_preset_value(id: &str) -> i32 {
+    if let Some(n) = id
+        .strip_prefix("RainyPreset")
+        .and_then(|n| n.parse::<i32>().ok())
+    {
+        28 + n
+    } else if let Some(n) = id
+        .strip_prefix("Preset")
+        .and_then(|n| n.parse::<i32>().ok())
+    {
+        n + 1
+    } else {
+        35
+    }
+}
+
 /// Typed weather from the API, each field checked alone; the checks across
 /// fields run on the merged table when the shell is written.
 fn conditions_of(
@@ -322,7 +644,7 @@ fn conditions_of(
 ) -> Result<nanoprobe_sidecar::shell::weather::WeatherSet, Status> {
     use nanoprobe_proto::v1alpha1 as pb;
     use nanoprobe_sidecar::shell::weather::{Fog, WeatherSet, Wind};
-    let f = |name: &str| format!("next.conditions.{name}");
+    let f = |name: &str| format!("mission.conditions.{name}");
     let wind = |v: Option<&pb::Wind>| {
         v.map(|v| Wind {
             speed_mps: v.speed_mps,
@@ -426,7 +748,7 @@ fn conditions_of(
             }
         };
     }
-    set.check().map_err(|e| invalid("next.conditions", e))?;
+    set.check().map_err(|e| invalid("mission.conditions", e))?;
     Ok(set)
 }
 
@@ -451,11 +773,11 @@ fn briefing_of(
     let text = |name: &str, v: &Option<String>| -> Result<Option<Vec<u8>>, Status> {
         match v {
             Some(t) if t.len() > TEXT_MAX => Err(invalid(
-                &format!("next.briefing.{name}"),
+                &format!("mission.briefing.{name}"),
                 format!("at most {TEXT_MAX} bytes"),
             )),
             Some(t) if t.contains('\0') => Err(invalid(
-                &format!("next.briefing.{name}"),
+                &format!("mission.briefing.{name}"),
                 "the text holds NUL",
             )),
             other => Ok(other.as_ref().map(|t| t.as_bytes().to_vec())),
@@ -482,7 +804,7 @@ fn images_of(
         let Some(l) = l else {
             return Ok(None);
         };
-        let field = format!("next.briefing_images.{name}");
+        let field = format!("mission.briefing_images.{name}");
         if l.files.len() > IMAGES_MAX {
             return Err(invalid(&field, format!("at most {IMAGES_MAX} images")));
         }
@@ -564,7 +886,7 @@ mod tests {
         }
         assert!(pb::CloudPreset::try_from(36).is_err());
         let e = conditions_of(&clouds(36)).expect_err("unknown");
-        assert_eq!(field_of(&e), "next.conditions.clouds.preset");
+        assert_eq!(field_of(&e), "mission.conditions.clouds.preset");
         let set = conditions_of(&clouds(pb::CloudPreset::None as i32)).expect("none");
         assert_eq!(set.cloud_preset, Some(None));
         let set = conditions_of(&clouds(0)).expect("unspecified");
@@ -626,7 +948,123 @@ mod tests {
             ..pb::Weather::default()
         };
         let e = conditions_of(&w).expect_err("unknown");
-        assert_eq!(field_of(&e), "next.conditions.halo.preset");
+        assert_eq!(field_of(&e), "mission.conditions.halo.preset");
+    }
+
+    #[test]
+    fn forced_options_and_coalitions_are_checked() {
+        let value = |kind| prost_types::Value { kind: Some(kind) };
+        use prost_types::value::Kind;
+        let opts = |k: &str, v: prost_types::Value| pb::NextMission {
+            forced_options: [(k.to_owned(), v)].into(),
+            ..pb::NextMission::default()
+        };
+        let refused = |n: pb::NextMission| field_of(&next_of(Some(&n)).expect_err("refused"));
+        let ok = |n: pb::NextMission| next_of(Some(&n)).expect("accepted");
+        ok(opts("labels", value(Kind::BoolValue(true))));
+        ok(opts("a_1", value(Kind::NumberValue(2.0))));
+        ok(opts("A", value(Kind::StringValue("x".into()))));
+        assert_eq!(
+            refused(opts("bad key", value(Kind::BoolValue(true)))),
+            "mission.forced_options"
+        );
+        assert_eq!(
+            refused(opts("", value(Kind::BoolValue(true)))),
+            "mission.forced_options"
+        );
+        assert_eq!(
+            refused(opts(&"k".repeat(65), value(Kind::BoolValue(true)))),
+            "mission.forced_options"
+        );
+        assert_eq!(
+            refused(opts("k", value(Kind::NullValue(0)))),
+            "mission.forced_options.k"
+        );
+        let many = pb::NextMission {
+            forced_options: (0..65)
+                .map(|i| (format!("k{i}"), value(Kind::BoolValue(true))))
+                .collect(),
+            ..pb::NextMission::default()
+        };
+        assert_eq!(refused(many), "mission.forced_options");
+        let sides = |l: &[(u32, pb::Coalition)]| pb::NextMission {
+            coalitions: l
+                .iter()
+                .map(|(country, c)| pb::CountryCoalition {
+                    country: *country,
+                    coalition: *c as i32,
+                })
+                .collect(),
+            ..pb::NextMission::default()
+        };
+        ok(sides(&[(2, pb::Coalition::Blue), (0, pb::Coalition::Red)]));
+        assert_eq!(
+            refused(sides(&[(2, pb::Coalition::Blue), (2, pb::Coalition::Red)])),
+            "mission.coalitions"
+        );
+        assert_eq!(
+            refused(sides(&[(2, pb::Coalition::Unspecified)])),
+            "mission.coalitions"
+        );
+    }
+
+    #[test]
+    fn a_mask_sets_the_named_fields_whole_and_an_absent_one_clears() {
+        let stored = Next {
+            start_ms: Some(5),
+            coalitions: vec![(2, crate::next::Side::Blue)],
+            ..Next::default()
+        };
+        let given = Next {
+            forced: [(
+                "labels".to_owned(),
+                nanoprobe_transport::codec::Lv::Bool(true),
+            )]
+            .into(),
+            ..Next::default()
+        };
+        let named = |p: &[&str]| p.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
+        let m = merge_mission(stored.clone(), given.clone(), &named(&["forced_options"]));
+        assert_eq!(m.start_ms, Some(5), "a field not named is kept");
+        assert_eq!(m.forced, given.forced);
+        let m = merge_mission(stored.clone(), given.clone(), &named(&["coalitions"]));
+        assert!(m.coalitions.is_empty(), "named and absent clears it");
+        assert_eq!(merge_mission(stored, given.clone(), &[]), given);
+    }
+
+    #[test]
+    fn the_stored_parameters_show_as_they_were_given() {
+        let n = pb::NextMission {
+            start: Some(prost_types::Timestamp {
+                seconds: 1_700_000_000,
+                nanos: 0,
+            }),
+            conditions: Some(pb::Weather {
+                temperature_c: Some(12.0),
+                clouds: Some(pb::Clouds {
+                    preset: pb::CloudPreset::Rainy3 as i32,
+                    ..pb::Clouds::default()
+                }),
+                halo: Some(pb::Halo {
+                    preset: pb::HaloPreset::Auto as i32,
+                    crystals: 0,
+                }),
+                ..pb::Weather::default()
+            }),
+            forced_options: [(
+                "labels".to_owned(),
+                prost_types::Value {
+                    kind: Some(prost_types::value::Kind::BoolValue(true)),
+                },
+            )]
+            .into(),
+            coalitions: vec![pb::CountryCoalition {
+                country: 2,
+                coalition: pb::Coalition::Red as i32,
+            }],
+            ..pb::NextMission::default()
+        };
+        assert_eq!(shown_next(&next_of(Some(&n)).expect("next")), n);
     }
 
     #[test]
@@ -667,19 +1105,22 @@ mod tests {
             conditions: Some(pb::Weather::default()),
             ..pb::NextMission::default()
         };
-        assert_eq!(refused(both), "next.conditions");
+        assert_eq!(refused(both), "mission.conditions");
 
-        assert_eq!(refused(text("a\0b")), "next.briefing.sortie");
-        assert_eq!(refused(text(&"x".repeat(65_537))), "next.briefing.sortie");
+        assert_eq!(refused(text("a\0b")), "mission.briefing.sortie");
+        assert_eq!(
+            refused(text(&"x".repeat(65_537))),
+            "mission.briefing.sortie"
+        );
         let names: Vec<String> = (0..17).map(|i| format!("p{i}.png")).collect();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         assert_eq!(
             refused(images(&names)),
-            "next.briefing_images.coalition_selection"
+            "mission.briefing_images.coalition_selection"
         );
         assert_eq!(
             refused(images(&["sound.ogg"])),
-            "next.briefing_images.coalition_selection"
+            "mission.briefing_images.coalition_selection"
         );
         // 16 images are within the bound.
         assert!(next_of(Some(&images(&names[..16]))).is_ok());
@@ -691,7 +1132,7 @@ mod tests {
                 }),
                 ..pb::Weather::default()
             })),
-            "next.conditions.fog.manual.time_of_day"
+            "mission.conditions.fog.manual.time_of_day"
         );
         // A time is whole seconds.
         assert_eq!(
@@ -708,7 +1149,7 @@ mod tests {
                 }),
                 ..pb::Weather::default()
             })),
-            "next.conditions.fog.manual.time_of_day"
+            "mission.conditions.fog.manual.time_of_day"
         );
         assert_eq!(
             refused(next_with(pb::Weather {
@@ -718,7 +1159,7 @@ mod tests {
                 }),
                 ..pb::Weather::default()
             })),
-            "next.conditions.fog.manual"
+            "mission.conditions.fog.manual"
         );
     }
 }

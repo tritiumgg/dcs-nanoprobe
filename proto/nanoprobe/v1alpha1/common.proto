@@ -163,6 +163,8 @@ enum ErrorReason {
   ERROR_REASON_NOT_CONTROLLER = 11;
   ERROR_REASON_LEASE_HELD = 12;
   ERROR_REASON_RAW_LUA_OFF = 13;
+  // Not given: a campaign has one theater, and MISSION_NOT_LOADED covers a
+  // mission that is not the campaign's (spec/errors.md).
   ERROR_REASON_THEATER_NOT_LOADED = 14;
   ERROR_REASON_UNMANAGED_ENTITY = 15;
   ERROR_REASON_CONFIRMATION_REQUIRED = 16;
@@ -185,6 +187,17 @@ enum ErrorReason {
   // A campaign holds as many mission files, or as many bytes of them, as it
   // may.
   ERROR_REASON_FILES_FULL = 30;
+  // The campaign's mission does not run: a load is owed or not yet begun, or
+  // another mission runs (spec/persistence.md, "No work outside the
+  // campaign's mission").
+  ERROR_REASON_MISSION_NOT_LOADED = 31;
+  // A CreateCampaign names a file that is not in [missions] dir.
+  ERROR_REASON_MISSION_FILE_NOT_FOUND = 32;
+  // A mission file cannot be read or fails a check (spec/persistence.md,
+  // "The last good copy").
+  ERROR_REASON_MISSION_FILE_REJECTED = 33;
+  // A campaign that is not finished already names the file.
+  ERROR_REASON_MISSION_FILE_IN_USE = 34;
 }
 
 // Carried in the details of every failed call's gRPC status.

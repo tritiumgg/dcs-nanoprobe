@@ -265,24 +265,7 @@ fn start_converts_both_ways() {
 }
 
 #[test]
-fn save_writes_only_the_shell_inside_the_folder() {
-    let dir = tempfile::tempdir().unwrap();
-    let p = save(dir.path(), 42, b'a', b"x").unwrap();
-    assert_eq!(p, dir.path().join("shells").join("42.a.miz"));
-    assert_eq!(std::fs::read(&p).unwrap(), b"x");
-    save(dir.path(), 42, b'a', b"yz").unwrap();
-    assert_eq!(std::fs::read(&p).unwrap(), b"yz");
-    std::fs::write(dir.path().join("shells").join(".42.b.miz.tmp"), b"cut").unwrap();
-    clear_temps(dir.path());
-    let names: Vec<_> = std::fs::read_dir(dir.path().join("shells"))
-        .unwrap()
-        .map(|e| e.unwrap().file_name())
-        .collect();
-    assert_eq!(names, vec![std::ffi::OsString::from("42.a.miz")]);
-    assert_eq!(slot_of(42, "Z:\\m\\shells\\42.b.miz"), Some(b'b'));
-    assert_eq!(slot_of(42, "Z:\\m\\shells\\142.b.miz"), None);
-    assert_eq!(other_slot(Some(b'a')), b'b');
-    assert_eq!(other_slot(None), b'a');
+fn airports_are_listed_from_the_warehouses() {
     assert!(airports(CAUCASUS).unwrap().contains(&12));
 }
 

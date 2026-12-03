@@ -34,9 +34,9 @@ S.mkdir(version .. 'lua')
 S.mkdir(profile .. 'nanoprobe/logs')
 S.mkdir(profile .. 'sidecar')
 S.mkdir(profile .. 'nanoprobe/missions')
--- `[missions]`: the shared template of each theater is `<theater>.miz` in
--- this folder; activation writes the campaign's shell under `shells/` and
--- loads it.
+-- `[missions]`: the operator's mission file, `Caucasus.miz`, which the hello
+-- campaigns name; activation writes the campaign's play copy under
+-- `.nanoprobe/a/` or `.nanoprobe/b/` and loads it.
 S.write(profile .. 'nanoprobe/missions/Caucasus.miz',
   assert(S.read(root .. 'tests/fixtures/templates/caucasus.miz'), 'tests/fixtures/templates/caucasus.miz'))
 S.copy(root .. 'lua/hook/nanoprobe-hook.lua', profile .. 'Scripts/Hooks/nanoprobe-hook.lua')
@@ -150,7 +150,7 @@ local ok, err = pcall(function()
   else
     print('skip  the Python hello: no uv, or no examples/hello-python/.venv (mise run hello-python-gen)')
   end
-  local shells = profile .. 'nanoprobe/missions/shells/'
+  local copies = profile .. 'nanoprobe/missions/.nanoprobe/'
   for _, h in ipairs(hellos) do
     local name = 'hello-' .. h[1]
     local loads = #host.loads
@@ -176,11 +176,11 @@ local ok, err = pcall(function()
     local out = S.read(profile .. name .. '.out') or ''
     assert(code == '0', name .. ' failed with ' .. tostring(code) .. ':\n' .. out:sub(-3000)
       .. '\nsidecar:\n' .. (S.read(profile .. 'sidecar.out') or ''):sub(-3000))
-    -- The activation loaded the campaign's shell from `[missions]`, once.
+    -- The activation loaded the campaign's play copy from `[missions]`, once.
     local loaded = host.loads[#host.loads] or ''
-    assert(#host.loads == loads + 1 and loaded:sub(1, #shells) == shells
-        and loaded:sub(#shells + 1):match('^%d+%.[ab]%.miz$'),
-      name .. ': the activation did not load a shell under ' .. shells .. ' once: '
+    assert(#host.loads == loads + 1 and (loaded == copies .. 'a/Caucasus.miz'
+        or loaded == copies .. 'b/Caucasus.miz'),
+      name .. ': the activation did not load a play copy under ' .. copies .. ' once: '
         .. table.concat(host.loads, ', ', loads + 1))
     S.ok(name .. ' ran against nanoprobe-sidecar, its activation loading ' .. loaded .. ': '
       .. (out:match('hello campaign done:[^\n]*') or out:sub(-200)))

@@ -542,31 +542,31 @@ fn a_newest_start_without_the_hook_leaves_the_old_logs_alone() {
     assert!(report.has(Mark::Note, "ran no hook"), "{report}");
 }
 
-/// The administrator's per-map template, here the repository's test fixture.
+/// An operator's mission file, here the repository's test fixture.
 const CAUCASUS: &[u8] = include_bytes!("../../../tests/fixtures/templates/caucasus.miz");
 
-fn templates(root: &Path, missions: &Missions) -> Report {
+fn mission_files(root: &Path, missions: &Missions) -> Report {
     let mut report = Report::default();
-    doctor::templates(root, missions, &mut report);
+    doctor::mission_files(root, missions, &mut report);
     report
 }
 
 #[test]
-fn the_per_map_templates_are_checked() {
-    let scratch = Scratch::new("templates");
+fn the_mission_files_are_checked() {
+    let scratch = Scratch::new("mission-files");
     let root = scratch.0.join("DCS");
     let profile = Missions::default();
 
     // No mission folder in the profile: the sidecar keeps it elsewhere.
-    let report = templates(&root, &profile);
+    let report = mission_files(&root, &profile);
     assert_clean(&report);
     assert!(report.has(Mark::Note, "--missions"), "{report}");
-    // Unless a theater is named: then the folder must be there.
+    // Unless a file is named: then the folder must be there.
     let named = Missions {
-        theaters: vec!["Caucasus".into()],
+        names: vec!["Caucasus.miz".into()],
         ..Missions::default()
     };
-    let report = templates(&root, &named);
+    let report = mission_files(&root, &named);
     assert!(
         report.has(Mark::Fail, "cannot read the mission folder"),
         "{report}"
@@ -574,56 +574,48 @@ fn the_per_map_templates_are_checked() {
     assert!(!report.has(Mark::Note, "--missions"), "{report}");
 
     // A file where the mission folder should be fails without any flag.
-    std::fs::create_dir_all(root.join("nanoprobe")).unwrap();
-    std::fs::write(root.join("nanoprobe/missions"), b"").unwrap();
-    let report = templates(&root, &profile);
+    std::fs::create_dir_all(root.join("Missions")).unwrap();
+    std::fs::write(root.join("Missions/nanoprobe"), b"").unwrap();
+    let report = mission_files(&root, &profile);
     assert!(
         report.has(Mark::Fail, "cannot read the mission folder"),
         "{report}"
     );
-    std::fs::remove_file(root.join("nanoprobe/missions")).unwrap();
+    std::fs::remove_file(root.join("Missions/nanoprobe")).unwrap();
 
-    // A mission folder without a template.
-    let dir = root.join("nanoprobe/missions");
-    std::fs::create_dir_all(dir.join("shells")).unwrap();
-    std::fs::write(dir.join("shells/1.a.miz"), CAUCASUS).unwrap();
-    let report = templates(&root, &profile);
-    assert!(report.has(Mark::Fail, "no per-map template in"), "{report}");
-
-    // One template; a theater named on the command line that has none.
-    std::fs::write(dir.join("Caucasus.miz"), CAUCASUS).unwrap();
-    let report = templates(&root, &profile);
+    // A mission folder without a mission file: a note.
+    let dir = root.join("Missions/nanoprobe");
+    std::fs::create_dir_all(dir.join(".nanoprobe")).unwrap();
+    let report = mission_files(&root, &profile);
     assert_clean(&report);
-    assert!(report.has(Mark::Ok, "per-map templates in"), "{report}");
-    assert!(report.has(Mark::Ok, ": Caucasus"), "{report}");
-    let syria = Missions {
-        theaters: vec!["Caucasus".into(), "Syria".into()],
+    assert!(report.has(Mark::Note, "no .miz file in"), "{report}");
+
+    // One mission file; a name on the command line that is not there.
+    std::fs::write(dir.join("Caucasus.miz"), CAUCASUS).unwrap();
+    let report = mission_files(&root, &profile);
+    assert_clean(&report);
+    assert!(report.has(Mark::Ok, "mission files in"), "{report}");
+    assert!(report.has(Mark::Ok, "Caucasus.miz (Caucasus)"), "{report}");
+    let two = Missions {
+        names: vec!["Caucasus.miz".into(), "Syria.miz".into()],
         ..Missions::default()
     };
-    let report = templates(&root, &syria);
+    let report = mission_files(&root, &two);
     assert!(
-        report.has(Mark::Fail, "no per-map template for Syria"),
+        report.has(Mark::Fail, "no mission file Syria.miz"),
         "{report}"
     );
-    assert!(!report.has(Mark::Fail, "for Caucasus"), "{report}");
+    assert!(!report.has(Mark::Fail, "Caucasus.miz in"), "{report}");
 
-    // A file named for another theater than its `theatre` member, one
-    // that is not a mission, and one whose name is no theater's.
-    std::fs::write(dir.join("Syria.miz"), CAUCASUS).unwrap();
+    // A file that is no mission, a file whose name no campaign can name.
     std::fs::write(dir.join("Nevada.miz"), b"not a zip").unwrap();
     std::fs::write(dir.join("my mission.miz"), CAUCASUS).unwrap();
-    let report = templates(&root, &syria);
-    assert!(
-        report.has(
-            Mark::Fail,
-            "is a mission of \"Caucasus\": name it Caucasus.miz"
-        ),
-        "{report}"
-    );
+    std::fs::write(dir.join("\u{e9}t\u{e9}.miz"), CAUCASUS).unwrap();
+    let report = mission_files(&root, &two);
     assert!(report.has(Mark::Fail, "Nevada.miz"), "{report}");
-    assert!(report.has(Mark::Note, "my mission.miz"), "{report}");
+    assert!(report.has(Mark::Note, "t\u{e9}.miz"), "{report}");
     assert!(
-        !report.has(Mark::Fail, "no per-map template for Syria"),
+        report.has(Mark::Ok, "my mission.miz (Caucasus)"),
         "{report}"
     );
 
@@ -632,14 +624,14 @@ fn the_per_map_templates_are_checked() {
         dir: Some(scratch.0.join("elsewhere")),
         ..Missions::default()
     };
-    let report = templates(&root, &elsewhere);
+    let report = mission_files(&root, &elsewhere);
     assert!(
         report.has(Mark::Fail, "cannot read the mission folder"),
         "{report}"
     );
     std::fs::create_dir_all(scratch.0.join("elsewhere")).unwrap();
     std::fs::write(scratch.0.join("elsewhere/Caucasus.miz"), CAUCASUS).unwrap();
-    assert_clean(&templates(&root, &elsewhere));
+    assert_clean(&mission_files(&root, &elsewhere));
 }
 
 /// `doctor --profile <root>` with `missions`: the exit code and what it
@@ -691,7 +683,7 @@ fn the_sidecar_config_is_checked() {
     let (code, out) = run(&root, &with_file);
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("is a file the sidecar accepts"), "{out}");
-    assert!(out.contains("per-map templates in"), "{out}");
+    assert!(out.contains("mission files in"), "{out}");
     assert!(out.contains(": Caucasus"), "{out}");
     assert!(out.contains("templates is a folder"), "{out}");
     let token = std::fs::read_to_string(root.join("nanoprobe/token")).unwrap();
@@ -754,7 +746,7 @@ fn the_sidecar_config_is_checked() {
 
     // A file the sidecar refuses: its own message. The mission folder is
     // then the profile's, and a --template-dir is still checked.
-    let profile_missions = root.join("nanoprobe/missions");
+    let profile_missions = root.join("Missions/nanoprobe");
     std::fs::create_dir_all(&profile_missions).unwrap();
     std::fs::write(profile_missions.join("Caucasus.miz"), CAUCASUS).unwrap();
     let refused = Missions {
@@ -788,10 +780,7 @@ fn the_sidecar_config_is_checked() {
             "{text}\n{out}"
         );
         assert!(
-            out.contains(&format!(
-                "per-map templates in {}",
-                profile_missions.display()
-            )),
+            out.contains(&format!("mission files in {}", profile_missions.display())),
             "{text}\n{out}"
         );
         assert!(out.contains("templates is a folder"), "{text}\n{out}");
@@ -913,7 +902,7 @@ fn the_release_s_example_sidecar_configs_are_accepted() {
     assert_eq!(t.api.listen, "127.0.0.1:47311".parse().unwrap());
     assert_eq!(
         t.missions.dcs_dir,
-        r"C:\Users\me\Saved Games\DCS\nanoprobe\missions"
+        r"C:\Users\me\Saved Games\DCS\Missions\nanoprobe"
     );
     assert!(t.api.template_dirs.is_empty());
     // With Windows line ends, as the archive carries it.

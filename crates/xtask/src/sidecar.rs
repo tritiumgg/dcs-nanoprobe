@@ -138,6 +138,7 @@ pub fn command(repository: &Path, args: &[&str]) -> Result<ExitCode, String> {
                 "mission-content",
                 "payload-preset",
                 "players-in-world",
+                "campaign-mission",
                 "shell",
             ]
             .contains(p) =>
@@ -207,6 +208,8 @@ pub fn command(repository: &Path, args: &[&str]) -> Result<ExitCode, String> {
         &["payload_preset"]
     } else if part == "players-in-world" {
         &["players_in_world"]
+    } else if part == "campaign-mission" {
+        &["campaign_mission"]
     } else if part == "shell" {
         &[
             "reload",
@@ -221,7 +224,7 @@ pub fn command(repository: &Path, args: &[&str]) -> Result<ExitCode, String> {
             "conformance",
             "hello_rust",
             "hello_python",
-            "hello_shells_written",
+            "hello_play_copy_written",
         ]
     };
     let ok = result.is_ok()
@@ -238,6 +241,7 @@ pub fn command(repository: &Path, args: &[&str]) -> Result<ExitCode, String> {
                     || part == "template-heliport"
                     || part == "payload-preset"
                     || part == "players-in-world"
+                    || part == "campaign-mission"
                     || k.starts_with(part)
             })
             // A skipped item is reported, not failed.
@@ -506,16 +510,28 @@ fn with_map(
 ) -> Result<(), String> {
     println!("== restart, the mapped file in {MAP_DIR}");
     crate::restart(name)?;
-    println!("== load a fresh shell mission");
-    crate::live::load(&run.remote, "np-shell.miz", shell)?;
-    // `[missions]`: the templates, the folder named as DCS opens it
-    // (spec/config.md). The shell part writes shells from the committed
-    // templates; the other parts use the S17 shell mission as the Caucasus
-    // template. Every activation writes its shell under `shells/`.
+    // The campaign-mission part keeps the boot mission DCS starts with.
+    if part != "campaign-mission" {
+        println!("== load a fresh shell mission");
+        crate::live::load(&run.remote, "np-shell.miz", shell)?;
+    }
+    // `[missions]`: the mission files, the folder named as DCS opens it
+    // (spec/config.md). The shell part saves the committed Caucasus mission
+    // as `Caucasus.miz`; the other parts use the S17 shell mission as
+    // `Caucasus.miz`. Every activation writes its play copy under
+    // `.nanoprobe/`.
     if part == "shell" {
         for (file, bytes) in crate::shell_live::templates() {
             run.remote.write(&format!("{MISSIONS_DIR}/{file}"), bytes)?;
         }
+    } else if part == "campaign-mission" {
+        run.remote.write(
+            &format!(
+                "{MISSIONS_DIR}/{}",
+                crate::shell_live::campaign_mission::OPERATOR_FILE
+            ),
+            crate::shell_live::campaign_mission::operator_file(),
+        )?;
     } else {
         run.remote
             .write(&format!("{MISSIONS_DIR}/Caucasus.miz"), shell)?;
@@ -526,25 +542,27 @@ fn with_map(
     );
     let shell_path = format!("{dcs_missions}\\Caucasus.miz");
     results["mission_template_path"] = json!(shell_path);
-    // The points must be on land, or a ground group does not drive.
-    let surface = run.eval(
-        "server",
-        "s17-surface",
-        &format!(
-            "local out = {{}}\nfor i, p in ipairs({{{}}}) do out[i] = land.getSurfaceType({{ x = p[1], y = p[2] }}) end\nreturn out\n",
-            HELLO_POINTS.iter().map(|(x, z)| format!("{{{x}, {z}}}")).collect::<Vec<_>>().join(", ")
-        ),
-        60,
-    )?;
-    results["surface"] = surface.clone();
-    // land.SurfaceType: LAND 1, SHALLOW_WATER 2, WATER 3, ROAD 4, RUNWAY 5.
-    if surface
-        .as_array()
-        .is_none_or(|a| a.iter().any(|v| !matches!(v.as_u64(), Some(1 | 4 | 5))))
-    {
-        return Err(format!(
-            "a hello point is not on land: surface types {surface}"
-        ));
+    if part != "campaign-mission" {
+        // The points must be on land, or a ground group does not drive.
+        let surface = run.eval(
+            "server",
+            "s17-surface",
+            &format!(
+                "local out = {{}}\nfor i, p in ipairs({{{}}}) do out[i] = land.getSurfaceType({{ x = p[1], y = p[2] }}) end\nreturn out\n",
+                HELLO_POINTS.iter().map(|(x, z)| format!("{{{x}, {z}}}")).collect::<Vec<_>>().join(", ")
+            ),
+            60,
+        )?;
+        results["surface"] = surface.clone();
+        // land.SurfaceType: LAND 1, SHALLOW_WATER 2, WATER 3, ROAD 4, RUNWAY 5.
+        if surface
+            .as_array()
+            .is_none_or(|a| a.iter().any(|v| !matches!(v.as_u64(), Some(1 | 4 | 5))))
+        {
+            return Err(format!(
+                "a hello point is not on land: surface types {surface}"
+            ));
+        }
     }
 
     let uid = run.sh("id -u; id -g", &[])?;
@@ -563,7 +581,7 @@ fn with_map(
     let host_missions = host.host_path(&format!("{profile}/{MISSIONS_DIR}"))?;
     // The shell part restarts the sidecar with DCS, and players-in-world
     // restarts its container: its store must outlive the container's tmpfs.
-    let keeps_store = part == "shell" || part == "players-in-world";
+    let keeps_store = part == "shell" || part == "players-in-world" || part == "campaign-mission";
     let host_store = if keeps_store {
         let store_dir = format!("{profile}/{STORE_DIR}");
         run.sh("mkdir -p \"$1\" && chmod 700 \"$1\"", &[&store_dir])?;
@@ -676,7 +694,12 @@ fn with_map(
         }
     }
 
-    if part == "all" || part == "hello" || part == "shell" || ONE_API_PART.contains(&part) {
+    if part == "all"
+        || part == "hello"
+        || part == "shell"
+        || part == "campaign-mission"
+        || ONE_API_PART.contains(&part)
+    {
         let token: String = (0..4)
             .map(|_| format!("{:016x}", nanoprobe_transport::random_nonzero()))
             .collect();
@@ -713,7 +736,11 @@ fn with_map(
                 // shell part also keeps the sidecar across the DCS restarts
                 // it makes.
                 mode = "rw",
-                restart = if part == "shell" { "--restart on-failure" } else { "" },
+                restart = if part == "shell" || part == "campaign-mission" {
+                    "--restart on-failure"
+                } else {
+                    ""
+                },
             ),
             &[args[0], args[1], args[2], args[3], args[4], &host_missions, &host_store],
             b"",
@@ -800,6 +827,25 @@ fn with_map(
             host.sh("docker stop -t 20 \"$1\" >/dev/null", &[SIDECAR_C], b"")?;
             results["sidecar"] = json!({
                 "exit_code_after_stop": host.text("docker inspect -f '{{.State.ExitCode}}' \"$1\"", &[SIDECAR_C])?,
+            });
+            return r;
+        }
+        if part == "campaign-mission" {
+            let r = crate::shell_live::campaign_mission::drive(
+                run,
+                &endpoint,
+                &token,
+                || crate::restart(name).map(|_| ()),
+                || run.remote.players(),
+                results,
+            );
+            results["sidecar_logs"] =
+                json!(host.text("docker logs --tail 400 \"$1\" 2>&1 || true", &[SIDECAR_C])?);
+            forward.stop();
+            host.sh("docker stop -t 20 \"$1\" >/dev/null", &[SIDECAR_C], b"")?;
+            results["sidecar"] = json!({
+                "exit_code_after_stop": host.text("docker inspect -f '{{.State.ExitCode}}' \"$1\"", &[SIDECAR_C])?,
+                "restarts": host.text("docker inspect -f '{{.RestartCount}}' \"$1\"", &[SIDECAR_C])?,
             });
             return r;
         }
@@ -907,11 +953,15 @@ fn with_map(
                 "done": text.lines().find(|l| l.contains("hello campaign done")),
             });
         }
-        // At least one activation wrote a shell under `shells/`. This does not
-        // show that every hello did, or that DCS loaded it.
-        let shells = host.text("ls \"$1/shells\" 2>&1 || true", &[&host_missions])?;
-        let shell_written = shells.lines().any(is_shell_file_name);
-        results["hello_shells_written"] = json!({ "pass": shell_written, "listing": shells });
+        // At least one activation wrote a play copy of `Caucasus.miz` under
+        // `.nanoprobe/a/` or `.nanoprobe/b/`. This does not show that every
+        // hello did, or that DCS loaded it.
+        let copies = host.text(
+            "ls \"$1/.nanoprobe/a\" \"$1/.nanoprobe/b\" 2>&1 || true",
+            &[&host_missions],
+        )?;
+        let copy_written = copies.lines().any(is_play_copy_name);
+        results["hello_play_copy_written"] = json!({ "pass": copy_written, "listing": copies });
         forward.stop();
         let health = host.text(
             "docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' \"$1\"",
@@ -929,15 +979,10 @@ fn with_map(
     Ok(())
 }
 
-/// Whether `name` is `<campaign ID>.<slot>.miz`, as a shell is named.
-fn is_shell_file_name(name: &str) -> bool {
-    let Some(stem) = name.trim().strip_suffix(".miz") else {
-        return false;
-    };
-    let Some((id, slot)) = stem.split_once('.') else {
-        return false;
-    };
-    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && (slot == "a" || slot == "b")
+/// Whether `name` is the hello campaign's mission file, as a play copy
+/// carries it.
+fn is_play_copy_name(name: &str) -> bool {
+    name.trim() == "Caucasus.miz"
 }
 
 /// Whether a hello's group materialized once, and only after DCS began
@@ -1054,12 +1099,10 @@ mod tests {
     }
 
     #[test]
-    fn shell_file_names_are_recognized() {
-        assert!(is_shell_file_name("12.a.miz\n"));
-        assert!(is_shell_file_name("3.b.miz"));
-        assert!(!is_shell_file_name("Caucasus.miz"));
-        assert!(!is_shell_file_name("3.c.miz"));
-        assert!(!is_shell_file_name(".a.miz"));
+    fn play_copy_names_are_recognized() {
+        assert!(is_play_copy_name("Caucasus.miz\n"));
+        assert!(!is_play_copy_name("3.b.miz"));
+        assert!(!is_play_copy_name("Caucasus.miz.tmp"));
     }
 
     #[test]

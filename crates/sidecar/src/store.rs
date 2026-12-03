@@ -27,8 +27,8 @@ pub(crate) use disk::sync_file;
 pub use disk::{
     CampaignRecord, CampaignState, Checkpoint, DiskError, JournalPrune, MIGRATIONS, Migration,
     REVISION_RESERVE, SCHEMA, TierPeriod, backup_file, checkpoint_of, idempotency_of, ident_of,
-    journal_of, mission_files_of, next_entity_of, next_mission_of, rebase_world, record_of,
-    revision_of, schema_of, shell_slot_of, state_of, template_of, template_theaters_of,
+    journal_of, last_good_of, mission_files_of, next_entity_of, next_mission_of, rebase_world,
+    record_of, revision_of, schema_of, state_of,
 };
 
 /// A mission file's key: its kind (1 in the mission's resources, 2 a
@@ -67,6 +67,11 @@ mod disk {
         /// Nothing on disk to count.
         pub(super) fn disk_journal_bytes(&self) -> u64 {
             0
+        }
+
+        /// A store in memory has no record to write.
+        pub fn set_record_clock(&mut self, _ms: i64) -> bool {
+            false
         }
     }
 
@@ -110,6 +115,7 @@ pub fn check_lv(v: &Lv) -> Result<(), String> {
 mod adopted;
 pub mod drawing;
 mod markers;
+mod run;
 
 pub use adopted::{AdoptedUnit, Ended};
 pub use drawing::DrawingShape;
@@ -117,6 +123,7 @@ pub use markers::{
     BootIssue, ISSUE_BOOTS_KEEP, LABEL_MAX, LAYER_NAME_MAX, Layer, Marker, MarkerError, MarkerKind,
     MarkerPut, MarkerSpec, Markers, Put, dcs_ids, drawing_layout_ok, drawing_style_change, scope,
 };
+pub use run::{Accounted, NOT_TAKEN};
 
 /// Who simulates a managed entity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -495,20 +502,122 @@ pub struct Loaded {
     pub mission_gen: u32,
     /// The theater, empty when none is loaded.
     pub theater: String,
+    /// The file name DCS reports for the mission, without its folder; empty
+    /// when none is known.
+    pub mission: String,
+    /// Whether a load the sidecar sent began this generation.
+    pub by_load: bool,
 }
 
-/// An activation's mission load, owed until the agent answers it
-/// (spec/persistence.md, "Campaign operations").
+/// A mission load of the campaign's mission, owed until the agent answers
+/// it (spec/persistence.md, "Campaign operations").
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwedLoad {
     /// The mission file as DCS opens it.
     pub path: String,
+    /// The play copy the path names: `b'a'` or `b'b'`.
+    pub copy: u8,
     /// The `MISSION_LOAD`'s epoch and sequence number once sent.
     pub cmd: Option<(u64, u64)>,
     /// The date and start time written into the shell, milliseconds since
     /// the Unix epoch; `None` for a file the sidecar did not write.
     pub start_ms: Option<i64>,
 }
+
+/// Keep the records of the newest [`BOOTS_KEPT`] agent boots in a list that
+/// is oldest first, and at most [`RECORDS_MAX`] of them.
+fn trim_boots<T>(list: &mut Vec<T>, boot: impl Fn(&T) -> u64) {
+    let mut boots: Vec<u64> = Vec::new();
+    for r in list.iter().rev() {
+        let b = boot(r);
+        if !boots.contains(&b) {
+            boots.push(b);
+        }
+    }
+    boots.truncate(BOOTS_KEPT);
+    list.retain(|r| boots.contains(&boot(r)));
+    if list.len() > RECORDS_MAX {
+        list.drain(..list.len() - RECORDS_MAX);
+    }
+}
+
+/// The last version of the operator's mission file that passed the checks
+/// (spec/persistence.md, "The last good copy").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LastGood {
+    /// When it was read, milliseconds since the Unix epoch.
+    pub at_ms: i64,
+    /// The SHA-256 of `body`.
+    pub sha256: [u8; 32],
+    /// The file's bytes as read.
+    pub body: Vec<u8>,
+}
+
+impl LastGood {
+    /// A copy read at `at_ms`, with its hash.
+    pub fn new(body: Vec<u8>, at_ms: i64) -> LastGood {
+        use sha2::{Digest, Sha256};
+        LastGood {
+            at_ms,
+            sha256: Sha256::digest(&body).into(),
+            body,
+        }
+    }
+}
+
+/// The last known owner and inventory of one airbase, from the last sample of
+/// the campaign's mission (spec/world.md, "Airbase owner and stock").
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AirbaseLast {
+    /// The coalition that owned it, when a sample gave one.
+    pub coalition: Option<u32>,
+    /// Its inventory, when a sample gave one.
+    pub stock: Option<Stock>,
+    /// The agent boot of the sample.
+    pub agent_boot: u64,
+    /// The mission generation of the sample.
+    pub mission_gen: u32,
+}
+
+/// How a load of the campaign's mission ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoadOutcome {
+    /// The agent applied the load.
+    Applied,
+    /// The load did not build, was not written, was refused or rejected, or
+    /// brought no generation; the cause as logged.
+    Failed(String),
+}
+
+/// A load of the campaign's mission the sidecar began (an activation, a
+/// `Reload` or a start load), whatever its outcome (spec/persistence.md,
+/// "The load at every DCS start").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadRecord {
+    /// The agent boot the load was made for.
+    pub agent_boot: u64,
+    /// The agent's mission generation when the load was sent; `None` for a
+    /// load that was not sent.
+    pub sent_gen: Option<u32>,
+    /// The generation the load began, once it began.
+    pub began_gen: Option<u32>,
+    /// The start the load's play copy carries, milliseconds since the Unix
+    /// epoch; `None` for a file the sidecar did not write.
+    pub start_ms: Option<i64>,
+    /// The outcome, once known.
+    pub outcome: Option<LoadOutcome>,
+}
+
+/// How many agent boots the load records and generation records keep.
+/// Status reasons read the running boot and the one before it, and the
+/// older ones are only history; a record of a boot older than these is
+/// dropped when a newer one is added.
+pub const BOOTS_KEPT: usize = 4;
+
+/// The most records of each kind the store keeps, whatever their boots: a
+/// boot that loads missions without end cannot grow `meta.world` without
+/// bound. The oldest go first.
+pub const RECORDS_MAX: usize = 256;
 
 /// How a unit left DCS without a death fact.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -839,16 +948,30 @@ pub struct Store {
     /// The model time of the first sample of the mission that runs now,
     /// with its agent boot and generation.
     model0: Option<(u64, u32, f64)>,
-    /// The shell slot (`a` or `b`) of the last load DCS applied.
-    shell_slot: Option<u8>,
+    /// The campaign clock reached when an earlier generation began, ms since
+    /// the Unix epoch, for the `CLOCK_REWOUND` event.
+    clock_reached_ms: Option<i64>,
+    /// The campaign's mission file name, when the sidecar tracks which
+    /// generation is the campaign's mission (volatile, set by the driver);
+    /// `None` for a backend that loads its missions itself.
+    campaign_file: Option<String>,
+    /// Loads of the campaign's mission, oldest first, of the newest
+    /// [`BOOTS_KEPT`] agent boots.
+    loads: Vec<LoadRecord>,
+    /// The generations that counted as the campaign's mission, as agent boot
+    /// and generation, oldest first, of the newest [`BOOTS_KEPT`] boots.
+    generations: Vec<(u64, u32)>,
     /// What the next shell is written with, in the API's encoding; opaque
     /// to the store.
     next_mission: Option<Lv>,
-    /// The campaign's own templates by theater (plan revision 35).
-    templates: BTreeMap<String, Vec<u8>>,
-    /// Theaters whose template changed since the last commit.
-    templates_dirty: BTreeSet<String>,
-    /// The image and sound files the campaign carries into its shells.
+    /// The last good copy of the operator's mission file.
+    last_good: Option<LastGood>,
+    /// The last good copy changed since the last commit.
+    last_good_dirty: bool,
+    /// The last known owner and inventory of every airbase, by name; written
+    /// at the checkpoint.
+    airbases: BTreeMap<String, AirbaseLast>,
+    /// The image and sound files the campaign carries into its play copies.
     mission_files: BTreeMap<MissionFileKey, Vec<u8>>,
     /// Files that changed since the last commit.
     mission_files_dirty: BTreeSet<MissionFileKey>,
@@ -1019,10 +1142,14 @@ impl Store {
             owed_load: None,
             mission_start_ms: None,
             model0: None,
-            shell_slot: None,
+            clock_reached_ms: None,
+            campaign_file: None,
+            loads: Vec::new(),
+            generations: Vec::new(),
             next_mission: None,
-            templates: BTreeMap::new(),
-            templates_dirty: BTreeSet::new(),
+            last_good: None,
+            last_good_dirty: false,
+            airbases: BTreeMap::new(),
             mission_files: BTreeMap::new(),
             mission_files_dirty: BTreeSet::new(),
             countries: None,
@@ -1592,28 +1719,120 @@ impl Store {
         self.next_mission = next;
     }
 
-    /// The campaign's own template for `theater`.
-    pub fn template(&self, theater: &str) -> Option<&[u8]> {
-        self.templates.get(theater).map(Vec::as_slice)
+    /// The last good copy of the operator's mission file.
+    pub fn last_good(&self) -> Option<&LastGood> {
+        self.last_good.as_ref()
     }
 
-    /// The theaters the campaign has its own template for.
-    pub fn template_theaters(&self) -> impl Iterator<Item = &str> {
-        self.templates.keys().map(String::as_str)
+    /// Set or clear the last good copy. It goes to disk with the next commit,
+    /// in `mission_source`.
+    pub fn set_last_good(&mut self, copy: Option<LastGood>) {
+        if self.last_good != copy {
+            self.last_good = copy;
+            self.last_good_dirty = true;
+        }
     }
 
-    /// Set or remove the campaign's own template for `theater`. It goes to
-    /// disk with the next commit.
-    pub fn set_template(&mut self, theater: &str, bytes: Option<Vec<u8>>) {
-        match bytes {
-            Some(b) => {
-                self.templates.insert(theater.to_owned(), b);
+    /// The last known owner and inventory of airbase `name`.
+    pub fn airbase_last(&self, name: &str) -> Option<&AirbaseLast> {
+        self.airbases.get(name)
+    }
+
+    /// The last known owner and inventory of every airbase, by name.
+    pub fn airbases_last(&self) -> impl Iterator<Item = (&str, &AirbaseLast)> {
+        self.airbases.iter().map(|(k, v)| (k.as_str(), v))
+    }
+
+    /// Set or forget the last known owner and inventory of airbase `name`.
+    /// It goes to disk with the next checkpoint, in `airbase`.
+    pub fn set_airbase_last(&mut self, name: &str, last: Option<AirbaseLast>) {
+        match last {
+            Some(l) => {
+                self.airbases.insert(name.to_owned(), l);
             }
             None => {
-                self.templates.remove(theater);
+                self.airbases.remove(name);
             }
         }
-        self.templates_dirty.insert(theater.to_owned());
+    }
+
+    /// The campaign clock reached when an earlier generation began, ms since
+    /// the Unix epoch.
+    pub fn clock_reached_ms(&self) -> Option<i64> {
+        self.clock_reached_ms
+    }
+
+    /// Set the clock reached when a generation began earlier. It goes to
+    /// disk with the next commit, in `meta.world`.
+    pub fn set_clock_reached_ms(&mut self, ms: Option<i64>) {
+        self.clock_reached_ms = ms;
+    }
+
+    /// Write `ms` as the campaign clock of the record, for a store on disk.
+    /// It goes to disk with the next commit. Returns whether the record
+    /// changed.
+    #[cfg(feature = "disk")]
+    pub fn set_record_clock(&mut self, ms: i64) -> bool {
+        let Some(mut r) = self.record().cloned() else {
+            return false;
+        };
+        if r.clock_ms == Some(ms) {
+            return false;
+        }
+        r.clock_ms = Some(ms);
+        self.stage_record(r);
+        true
+    }
+
+    /// The loads of the campaign's mission the store records, oldest first.
+    pub fn loads(&self) -> &[LoadRecord] {
+        &self.loads
+    }
+
+    /// The loads recorded for agent boot `boot`, oldest first.
+    pub fn loads_of_boot(&self, boot: u64) -> impl Iterator<Item = &LoadRecord> {
+        self.loads.iter().filter(move |l| l.agent_boot == boot)
+    }
+
+    /// Record a load. Records of boots older than the newest [`BOOTS_KEPT`]
+    /// go, and no more than [`RECORDS_MAX`] stay.
+    pub fn add_load(&mut self, load: LoadRecord) {
+        self.loads.push(load);
+        trim_boots(&mut self.loads, |l| l.agent_boot);
+    }
+
+    /// Change the newest load record, the one a load in progress updates:
+    /// sequential loads leave one open at a time. Returns whether there was
+    /// one.
+    pub fn update_last_load(&mut self, f: impl FnOnce(&mut LoadRecord)) -> bool {
+        match self.loads.last_mut() {
+            Some(l) => {
+                f(l);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The generations that counted as the campaign's mission, as agent boot
+    /// and generation, oldest first.
+    pub fn generations(&self) -> &[(u64, u32)] {
+        &self.generations
+    }
+
+    /// Whether generation `mission_gen` of agent boot `agent_boot` counted as
+    /// the campaign's mission.
+    pub fn is_campaign_generation(&self, agent_boot: u64, mission_gen: u32) -> bool {
+        self.generations.contains(&(agent_boot, mission_gen))
+    }
+
+    /// Record that a generation counted as the campaign's mission. Trimmed as
+    /// [`Store::add_load`] is.
+    pub fn add_generation(&mut self, agent_boot: u64, mission_gen: u32) {
+        if !self.is_campaign_generation(agent_boot, mission_gen) {
+            self.generations.push((agent_boot, mission_gen));
+            trim_boots(&mut self.generations, |g| g.0);
+        }
     }
 
     /// The campaign's mission files, by key.
@@ -2706,7 +2925,13 @@ impl Store {
         self.sample_time = t;
         if let Some(l) = &self.loaded {
             let (b, g) = (l.agent_boot, l.mission_gen);
-            self.count_played(b, g, t);
+            // Time outside the campaign's mission is not play: the mark
+            // follows the samples and adds nothing.
+            if self.mission_runs() {
+                self.count_played(b, g, t);
+            } else {
+                self.follow_played(b, g, t);
+            }
         }
         // The first sample of a generation sets its model time zero for the
         // campaign clock.
@@ -2739,16 +2964,6 @@ impl Store {
             }
             _ => 0.0,
         }
-    }
-
-    /// The shell slot of the last load DCS applied.
-    pub fn shell_slot(&self) -> Option<u8> {
-        self.shell_slot
-    }
-
-    /// Set the shell slot of the last load DCS applied.
-    pub fn set_shell_slot(&mut self, slot: Option<u8>) {
-        self.shell_slot = slot;
     }
 
     /// Forget the last samples of every group's lead unit: no segment is made

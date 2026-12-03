@@ -128,7 +128,7 @@ pub fn drive(run: &Run, endpoint: &str, token: &str, results: &mut Value) -> Res
     let (north, east) = anchor();
 
     println!("== template: a campaign on Caucasus");
-    let c = api.create("template-live", &["Caucasus"], true)?;
+    let c = api.create("template-live", "Caucasus.miz", true)?;
     loaded(run, &mut api, "Caucasus", generation)?;
     // Each expected place must be on land, or the read says nothing.
     let surface = run.eval(

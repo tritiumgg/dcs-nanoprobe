@@ -227,7 +227,7 @@ fn put_shape(
             ));
         }
         (Some(t), None) => {
-            let theaters = &g.campaigns[&c].meta.theaters;
+            let theaters = std::slice::from_ref(&g.campaigns[&c].theater);
             crate::drawing::from_pb(t, &format!("{field}typed_shape"), theaters)?
         }
         (None, Some((shape, args))) => {

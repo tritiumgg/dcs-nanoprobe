@@ -24,3 +24,13 @@ The API names a player by the ucid DCS gives. The field numbers stay, except tha
   become `ucid`.
 - `AuthorEvent.player_keys`, `MenuEvent.player_keys`, `LoadoutEvent.player_keys` and
   `PublishEventRequest.player_keys` become `ucids`.
+
+## 0.5.0: the operator supplies the campaign's mission (ADR 0057)
+
+A campaign has one theater, the `theatre` of the mission file the operator names. Removed field numbers and names are reserved.
+
+- `CreateCampaignRequest.theaters` (3) and `first_theater` (4) are removed. `mission_file` (8) names the file.
+- `Campaign.theaters` (4), `loaded_theater` (5) and `templates` (12) are removed. `theater` (13), `mission_file` (14) and `last_good` (15) are added.
+- The `SetCampaignTemplate` RPC, `SetCampaignTemplateRequest` and `SetCampaignTemplateResponse` are removed.
+- The `SetNextMission` RPC, `SetNextMissionRequest` and `SetNextMissionResponse` are removed. `UpdateMission` and `GetMission` replace them; `UpdateMissionRequest` carries a field mask.
+- `NextMission.theater` (1) is removed.

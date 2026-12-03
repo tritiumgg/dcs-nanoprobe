@@ -122,16 +122,15 @@ const METHODS: &[&str] = &[
     "SendChat",
     "SendMessage",
     "SetAirbaseOwner",
-    "SetCampaignTemplate",
     "SetLostPolicy",
     "SetMissionFile",
-    "SetNextMission",
     "SetOptions",
     "SetOrder",
     "SetSampleRates",
     "SetWarehouseStock",
     "SuspendCampaign",
     "Unban",
+    "UpdateMission",
 ];
 
 /// An answer as a store keeps it (spec/persistence.md, "Idempotency keys"):

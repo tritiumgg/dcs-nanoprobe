@@ -83,7 +83,7 @@ async fn create(ch: &Channel, l: &Lease, name: &str, activate: bool) -> u64 {
         .create_campaign(CreateCampaignRequest {
             lease: Some(l.clone()),
             name: name.into(),
-            theaters: vec!["Caucasus".into()],
+            mission_file: format!("Caucasus.{name}.miz"),
             activate,
             idempotency: key(&format!("create/{name}")),
             ..CreateCampaignRequest::default()

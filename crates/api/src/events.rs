@@ -1037,11 +1037,13 @@ pub fn loadout_body(
     })
 }
 
-/// Whether an event passes a filter's DCS IDs and player ucid. Gap and
-/// lifecycle events pass every filter.
+/// Whether an event passes a filter's DCS IDs and player ucid. Gap,
+/// lifecycle and mission events pass every filter.
 pub fn passes(e: &Event, dcs_ids: &[u32], ucid: &str) -> bool {
     match &e.body {
-        Some(event::Body::Gap(_) | event::Body::Lifecycle(_)) | None => true,
+        Some(event::Body::Gap(_) | event::Body::Lifecycle(_) | event::Body::Mission(_)) | None => {
+            true
+        }
         Some(event::Body::World(w)) => {
             (dcs_ids.is_empty() || dcs_ids.contains(&w.dcs_id))
                 && (ucid.is_empty()
@@ -1081,31 +1083,51 @@ mod tests {
     #[test]
     fn an_event_body_encodes_as_the_golden_file_says() {
         const GOLDEN: &str = include_str!("../../../spec/persistence.golden");
-        let e = Event {
-            sequence: 3,
-            // Boot 0 is not encoded: the golden body predates the field.
-            stamp: Some(crate::convert::stamp(
-                0,
-                2,
-                77,
-                12.5,
-                Some(prost_types::Timestamp {
-                    seconds: 1_700_000_000,
-                    nanos: 5_000_000,
-                }),
-            )),
-            body: Some(body(9)),
-            campaign_id: 7,
+        let hex_of = |body: event::Body| -> String {
+            let e = Event {
+                sequence: 3,
+                // Boot 0 is not encoded: the golden body predates the field.
+                stamp: Some(crate::convert::stamp(
+                    0,
+                    2,
+                    77,
+                    12.5,
+                    Some(prost_types::Timestamp {
+                        seconds: 1_700_000_000,
+                        nanos: 5_000_000,
+                    }),
+                )),
+                body: Some(body),
+                campaign_id: 7,
+            };
+            e.encode_to_vec()
+                .iter()
+                .map(|x| format!("{x:02x}"))
+                .collect()
         };
-        let hex: String = e
-            .encode_to_vec()
-            .iter()
-            .map(|x| format!("{x:02x}"))
-            .collect();
-        let line = format!("event.world {hex}\n");
+        let at = |seconds| prost_types::Timestamp { seconds, nanos: 0 };
+        let line = format!(
+            "event.world {}\nevent.mission.other {}\nevent.mission.clock_rewound {}\n",
+            hex_of(body(9)),
+            hex_of(event::Body::Mission(pb::MissionEvent {
+                kind: pb::MissionEventKind::OtherMission as i32,
+                mission_file: "other.miz".into(),
+                clock_reached: None,
+                generation_start: None,
+            })),
+            hex_of(event::Body::Mission(pb::MissionEvent {
+                kind: pb::MissionEventKind::ClockRewound as i32,
+                mission_file: "c.miz".into(),
+                clock_reached: Some(at(1_700_003_600)),
+                generation_start: Some(at(1_700_000_000)),
+            })),
+        );
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../spec/persistence.golden");
         if std::env::var_os("NANOPROBE_BLESS").is_some() {
-            let others: String = GOLDEN
+            // The file as it is now: the other test's lines may have changed
+            // since this one was compiled.
+            let now = std::fs::read_to_string(path).expect("read the golden file");
+            let others: String = now
                 .lines()
                 .filter(|l| !l.starts_with("event."))
                 .map(|l| format!("{l}\n"))

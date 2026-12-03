@@ -605,7 +605,7 @@ pub fn drive(
     let generation = api.status()?.now.map_or(0, |n| n.mission_generation);
 
     println!("== template-heliport: a campaign on {theater}");
-    let c = api.create("template-heliport-live", &[&theater], true)?;
+    let c = api.create("template-heliport-live", "Caucasus.miz", true)?;
     loaded(run, &mut api, &theater, generation)?;
     let places: Vec<String> = all
         .statics

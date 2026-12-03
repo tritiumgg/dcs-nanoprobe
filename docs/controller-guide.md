@@ -285,18 +285,20 @@ its record holds. The record takes the clock at creation, at each checkpoint, at
 play copy build (activation, `Reload`, the load at a DCS start), at suspend, at finish,
 at the start of another mission and at sidecar stop. The clock follows DCS's model time,
 counted from each new generation of the campaign's mission. When an administrator
-restarts the running mission in DCS, it starts earlier than the clock reached; when the
-operator's own file is loaded right after it, its start can be earlier or later. The sidecar reports that in a `CLOCK_REWOUND`
-mission event and a status reason (`clock_rewound`), and the next load carries the clock
-as it is then, counted from the restarted generation; the time the restart set back is
-not recovered. A load's build records the clock reached and writes it into the copy as
+restarts the running mission in DCS, it starts at the play copy's start, earlier than the
+clock reached. The sidecar reports that in a `CLOCK_REWOUND` mission event and a status
+reason (`clock_rewound`), and the next load carries the clock as it is then, counted from
+the restarted generation; the time the restart set back is not recovered. The sidecar
+reads the operator's own file loaded right after the campaign's mission as a restart of
+the play copy, and does not detect a restart at a later start than the clock reached. A load's build records the clock reached and writes it into the copy as
 its start, or `NextMission.start` when it is set. Until the load's generation begins, and
 while another mission or none runs after a failed load, the clock is the
 record's and does not advance; a write retried under `copy_held` keeps the build's start.
 A start you set with `UpdateMission` (`NextMission.start`) stays set
 until a generation of the load that uses it begins; a load that does not begin a
 generation leaves it set for the next load. A generation of another mission is reported
-as an `OTHER_MISSION` mission event and the status reason `other_mission`; the boot mission
+as an `OTHER_MISSION` mission event and the status reason `other_mission` (the
+reasons are in `ServerStatus.campaign_mission`); the boot mission
 while its start load is owed reports only `load_owed`. With no clock
 given at creation, the clock is the file's date and start time. The weather of the
 running mission cannot be read.
@@ -313,7 +315,7 @@ other than a refused rename (disk full, permission) fails the same way, after th
 are captured. A build that an `UpdateMission` sent during a `Reload`'s capture makes fail
 is refused after the groups are captured. A refused rename means something holds that
 copy (DCS holds the one it runs): the sidecar writes the other one. When both are refused, the call still succeeds, and the status reports `copy_held`
-until the write lands. A file that later fails a check or
+with the operating system's error in `copy_error` until the write lands. A file that later fails a check or
 cannot be read refuses nothing: the load uses the last good copy of the file, and the
 status reports `file_rejected`. An operator's file that drops a name a stored mission
 setting needs, such as an airport for `dynamic_spawn`, fails the check the same way. An

@@ -4,6 +4,7 @@ syntax = "proto3";
 package nanoprobe.v1alpha1;
 
 import "google/protobuf/duration.proto";
+import "google/protobuf/field_mask.proto";
 import "google/protobuf/struct.proto";
 import "google/protobuf/timestamp.proto";
 import "nanoprobe/v1alpha1/common.proto";
@@ -15,15 +16,20 @@ option java_package = "nanoprobe.v1alpha1";
 
 service MissionService {
   rpc GetServerStatus(GetServerStatusRequest) returns (GetServerStatusResponse);
-  // Date, time, weather, briefing and briefing images written into the
-  // shell at the next load.
-  rpc SetNextMission(SetNextMissionRequest) returns (SetNextMissionResponse);
-  // Write the shell and load it. The campaign is restored after the load.
+  // Set the fields of the mission's parameters that the field mask names:
+  // date, time, weather, briefing, briefing images, dynamic spawn, forced
+  // options and coalitions, built into the play copy at the next load
+  // (spec/persistence.md, "The mission's parameters").
+  rpc UpdateMission(UpdateMissionRequest) returns (UpdateMissionResponse);
+  // The stored mission parameters of a campaign. Needs no lease.
+  rpc GetMission(GetMissionRequest) returns (GetMissionResponse);
+  // Build the play copy and load it. The campaign is restored after the
+  // load.
   rpc Reload(ReloadRequest) returns (ReloadResponse);
   // Copy an image or sound file into the campaign, or remove one. Every
-  // shell the campaign writes from then on carries it.
+  // play copy the campaign builds from then on carries it.
   rpc SetMissionFile(SetMissionFileRequest) returns (SetMissionFileResponse);
-  // The files the campaign carries into its shells.
+  // The files the campaign carries into its play copies.
   rpc ListMissionFiles(ListMissionFilesRequest) returns (ListMissionFilesResponse);
 }
 
@@ -101,6 +107,50 @@ message ServerStatus {
   // The pool is low: dcs_ids_left is under 1% of the pool (about 10.7
   // million IDs). Not part of health: restarting DCS is the owner's call.
   bool dcs_ids_low = 25;
+  // The active campaign's mission against what DCS runs; unset with no
+  // active campaign.
+  CampaignMission campaign_mission = 26;
+}
+
+// Whether the active campaign's mission runs, and why not
+// (spec/errors.md, "The campaign's mission"). Not part of health.
+message CampaignMission {
+  // The campaign's mission is the one DCS runs (spec/persistence.md, "No
+  // work outside the campaign's mission").
+  bool running = 1;
+  // The mission file name DCS reports, without its folder; empty for none.
+  string dcs_mission = 2;
+  repeated MissionReason reasons = 3;
+  // The failed check, for FILE_REJECTED; empty for none.
+  string file_error = 4;
+  // The cause of the failed load, for LOAD_FAILED; empty for none.
+  string load_error = 7;
+  // CLOCK_REWOUND: the clock reached before the restart.
+  google.protobuf.Timestamp clock_reached = 5;
+  // CLOCK_REWOUND: the start the restarted generation runs with.
+  google.protobuf.Timestamp generation_start = 6;
+  // The operating system's error of the last refused rename, for COPY_HELD;
+  // empty for none.
+  string copy_error = 8;
+}
+
+enum MissionReason {
+  MISSION_REASON_UNSPECIFIED = 0;
+  // A load of the campaign's mission is owed or in flight.
+  MISSION_REASON_LOAD_OWED = 1;
+  // A load did not build, could not be written, was refused or rejected, or
+  // brought no generation in time.
+  MISSION_REASON_LOAD_FAILED = 2;
+  // A generation that is not the campaign's mission runs.
+  MISSION_REASON_OTHER_MISSION = 3;
+  // Both play copies are held; the write is tried each second.
+  MISSION_REASON_COPY_HELD = 4;
+  // The operator's file failed a check or could not be read; the build uses
+  // the last good copy.
+  MISSION_REASON_FILE_REJECTED = 5;
+  // A restart of the campaign's mission began at the running play copy's
+  // start, earlier than the clock reached. A later start is not detected.
+  MISSION_REASON_CLOCK_REWOUND = 6;
 }
 
 // What the active campaign's store holds and how fast it is bounded
@@ -156,32 +206,51 @@ message GetServerStatusResponse {
   ServerStatus status = 1;
 }
 
+// The mission's parameters: what the sidecar sets in the play copy it builds
+// from the operator's file. A field left unset keeps the file's value
+// (spec/persistence.md, "The campaign's mission").
 message NextMission {
-  // The theater to load. Empty keeps the loaded one.
-  string theater = 1;
+  reserved 1;
+  reserved "theater";
   // The mission's date and start time, the mission's own calendar time in
   // a Timestamp with no time-zone conversion. Absent carries the campaign
-  // clock. Used by the next shell written for this theater (any theater
-  // when `theater` is empty); the commit that owes that load clears it.
+  // clock. Used by each play copy built until a generation of a load that
+  // carried it begins; then the campaign clock takes it and it is cleared. A
+  // load that begins no generation leaves it set.
   google.protobuf.Timestamp start = 2;
-  // The whole DCS weather table, in place of the template's. Absent keeps
-  // the template's. It must hold `clouds` and `season` tables. Setting it
+  // The whole DCS weather table, in place of the mission file's. Absent
+  // keeps the file's. It must hold `clouds` and `season` tables. Setting it
   // together with `conditions` is INVALID_FIELD.
   google.protobuf.Struct weather = 3 [deprecated = true];
-  // Dynamic-spawn flags of airports, by their key in the template's
+  // Dynamic-spawn flags of airports, by their key in the mission file's
   // `warehouses.airports` (that it equals DCS `Airbase:getID()` is
-  // UNVERIFIED). Airports not named keep the template's flags. An ID the
-  // template does not hold is INVALID_FIELD.
+  // UNVERIFIED). Airports not named keep the file's flags. An ID the
+  // file does not hold is INVALID_FIELD.
   repeated DynamicSpawn dynamic_spawn = 4;
-  // The weather, typed. Each field left unset keeps the template's value;
-  // the checks run on the template's weather with these fields set. Any
+  // The weather, typed. Each field left unset keeps the file's value;
+  // the checks run on the file's weather with these fields set. Any
   // field set makes the weather static (`atmosphere_type` 0) and turns the
-  // template's legacy fog off.
+  // legacy fog off.
   Weather conditions = 5;
-  // The briefing text. Each field left unset keeps the template's text.
+  // The briefing text. Each field left unset keeps the file's text.
   Briefing briefing = 6;
-  // The briefing images. A list left unset keeps the template's.
+  // The briefing images. A list left unset keeps the file's.
   BriefingImages briefing_images = 7;
+  // The mission's `forcedOptions`: options a client cannot change, by the
+  // key the Mission Editor writes (the key names are UNVERIFIED). Each key
+  // given replaces the file's value, a key not given keeps it. A value is a
+  // boolean, a number or a string; a key is 1 to 64 characters of `A`-`Z`,
+  // `a`-`z`, `0`-`9` and `_`, at most 64 keys (spec/persistence.md,
+  // "Forced options and coalitions").
+  map<string, google.protobuf.Value> forced_options = 8;
+  // The side of countries. A country not named keeps the file's side.
+  repeated CountryCoalition coalitions = 9;
+}
+
+message CountryCoalition {
+  // A DCS country number.
+  uint32 country = 1;
+  Coalition coalition = 2;
 }
 
 // A mission's weather, in the Mission Editor's terms and ranges.
@@ -215,7 +284,7 @@ message Wind {
 }
 
 message Clouds {
-  // UNSPECIFIED keeps the template's preset; NONE removes it.
+  // UNSPECIFIED keeps the file's preset; NONE removes it.
   CloudPreset preset = 1;
   // The cloud base in meters: 300 to 5000 with no preset, or within the
   // preset's range (spec/persistence.md, "Weather").
@@ -282,7 +351,7 @@ enum Precipitation {
 
 // Fog that is not off cannot be set together with dust.
 message Fog {
-  // UNSPECIFIED keeps the template's fog.
+  // UNSPECIFIED keeps the file's fog.
   FogMode mode = 1;
   // MANUAL only, and then required: 1 to 16 keys, times strictly increasing.
   repeated FogKey manual = 2;
@@ -312,9 +381,9 @@ message Dust {
 }
 
 message Halo {
-  // UNSPECIFIED keeps the template's.
+  // UNSPECIFIED keeps the file's.
   HaloPreset preset = 1;
-  // UNSPECIFIED keeps the template's. Only with a preset other than OFF.
+  // UNSPECIFIED keeps the file's. Only with a preset other than OFF.
   HaloCrystals crystals = 2;
 }
 
@@ -361,7 +430,7 @@ message BriefingImages {
 
 // Images in the order the briefing shows them, 0 to 16. Each is the name of
 // an image the campaign holds (SetMissionFile, kind MISSION) or of one in
-// the template's `l10n/DEFAULT/`. An empty list removes the coalition's
+// the mission file's `l10n/DEFAULT/`. An empty list removes the coalition's
 // images.
 message ImageList {
   repeated string files = 1;
@@ -371,7 +440,7 @@ enum MissionFileKind {
   MISSION_FILE_KIND_UNSPECIFIED = 0;
   // In the mission's resources (`l10n/DEFAULT/`): briefing images, and
   // files the `sound` and `picture` effects, a broadcast and the
-  // template's triggers use.
+  // mission file's triggers use.
   MISSION_FILE_KIND_MISSION = 1;
   // A kneeboard page for every aircraft (`KNEEBOARD/IMAGES/`). An image.
   // Shown in a UH-1H cockpit (LIVE).
@@ -381,7 +450,7 @@ enum MissionFileKind {
   MISSION_FILE_KIND_KNEEBOARD_TYPE = 3;
 }
 
-// A file the campaign carries into its shells.
+// A file the campaign carries into its play copies.
 message MissionFile {
   // The file's name in the mission.
   string name = 1;
@@ -399,8 +468,8 @@ message SetMissionFileRequest {
   // `0`-`9`, `_`, `-` and `.`, ending in `.png`, `.jpg`, `.jpeg`, `.ogg` or
   // `.wav`. No two paths in the mission differ only in case: not two
   // aircraft types' folders, nor two names in one folder, among the
-  // campaign's files and its templates' files. A name the
-  // template already holds is replaced, and must then be the template's name
+  // campaign's files and the mission file's files. A name the
+  // mission file already holds is replaced, and must then be that name
   // exactly, with the same media type; such a name may be longer or use
   // other characters, but holds no `/`, `\`, `..` or NUL.
   string name = 2;
@@ -409,8 +478,9 @@ message SetMissionFileRequest {
   // it, such as `UH-1H`, 1 to 64 characters of `A`-`Z`, `a`-`z`, `0`-`9`,
   // `_`, `-` and `.`. A file is known by its kind, type and name together.
   string aircraft_type = 5;
-  // The file as the sidecar opens it: an absolute path that resolves,
-  // after symbolic links and `..`, to a file inside a folder that
+  // The file as the sidecar opens it, under the path rules of
+  // spec/persistence.md, "Paths under template_dirs": an absolute path that
+  // resolves, after symbolic links and `..`, to a file inside a folder that
   // [missions] template_dirs lists (spec/config.md). At most 8 MiB, a PNG,
   // JPEG, Ogg Vorbis or PCM WAV file whose contents match its name's type.
   // Empty removes the campaign's file.
@@ -446,12 +516,29 @@ message DynamicSpawn {
   bool hot_start = 3;
 }
 
-message SetNextMissionRequest {
+message UpdateMissionRequest {
   Write write = 1;
-  NextMission next = 2;
+  NextMission mission = 2;
+  // The paths are field names of NextMission. Each path named is set whole;
+  // one named with its field absent in `mission` clears it, so the file's
+  // value applies again. An empty mask replaces the whole NextMission with
+  // `mission`. Any other path is INVALID_FIELD (`update_mask`).
+  google.protobuf.FieldMask update_mask = 3;
 }
 
-message SetNextMissionResponse {}
+message UpdateMissionResponse {
+  // The stored value after the update.
+  NextMission mission = 1;
+}
+
+message GetMissionRequest {
+  // 0 for the active campaign.
+  uint64 campaign_id = 1;
+}
+
+message GetMissionResponse {
+  NextMission mission = 1;
+}
 
 message ReloadRequest {
   Write write = 1;

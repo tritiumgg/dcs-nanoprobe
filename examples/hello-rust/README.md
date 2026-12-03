@@ -3,7 +3,8 @@
 The hello campaign in Rust: the smallest program that runs a campaign through the
 nanoprobe API. It takes the controller lease, creates and activates a campaign, puts one
 ground group in it with a route, watches the world until the group is live and its lead
-reaches the route's end, then releases the lease. `examples/hello-python` and
+reaches the route's end, finishes the campaign, which releases its mission file for a
+second run, then releases the lease. `examples/hello-python` and
 `examples/hello-kotlin` do the same.
 
 The program is `src/main.rs`; the campaign is `src/lib.rs`. The gRPC code comes from the

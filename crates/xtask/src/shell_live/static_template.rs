@@ -259,7 +259,7 @@ pub fn drive(
     let generation = api.status()?.now.map_or(0, |n| n.mission_generation);
 
     println!("== static-template: a campaign on Caucasus");
-    let c = api.create("static-template-live", &["Caucasus"], true)?;
+    let c = api.create("static-template-live", "Caucasus.miz", true)?;
     loaded(run, &mut api, "Caucasus", generation)?;
     // Each expected place must be on land, or the read says nothing.
     let places: Vec<String> = expected()

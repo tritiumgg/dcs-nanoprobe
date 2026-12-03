@@ -794,6 +794,7 @@ fn a_lost_destroy_result_keeps_the_mark_of_a_spawn_written_since() {
         agent_boot: 7,
         mission_gen: 3,
         theater: THEATER.into(),
+        ..Default::default()
     });
     // Held in generation 2; a spawn written in generation 3.
     store.ruin_held(id, 7, 2).expect("held");

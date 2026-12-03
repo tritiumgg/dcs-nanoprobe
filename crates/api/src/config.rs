@@ -67,8 +67,8 @@ pub struct Config {
     /// The `[store]` files; `None` keeps every store in memory, as
     /// `[store] enabled = false` does.
     pub store: Option<StoreFiles>,
-    /// `[missions] template_dirs`: the folders a `SetCampaignTemplate` may
-    /// name a file in. Empty refuses every path.
+    /// `[missions] template_dirs`: the folders a call that names a template,
+    /// preset, image or sound file may name a file in. Empty refuses every path.
     pub template_dirs: Vec<PathBuf>,
 }
 

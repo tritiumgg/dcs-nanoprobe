@@ -70,7 +70,7 @@ async fn campaign(ch: &Channel, l: &Lease, name: &str, activate: bool) -> u64 {
         .create_campaign(CreateCampaignRequest {
             lease: Some(l.clone()),
             name: name.into(),
-            theaters: vec!["Caucasus".into()],
+            mission_file: format!("Caucasus.{name}.miz"),
             activate,
             idempotency: key(&format!("create/{name}")),
             ..CreateCampaignRequest::default()
@@ -393,7 +393,8 @@ async fn campaigns_switch_and_a_takeover_keeps_the_world() {
         .campaign
         .expect("campaign");
     assert_eq!(got.id, b);
-    assert_eq!(got.loaded_theater, "Caucasus");
+    assert_eq!(got.theater, "Caucasus");
+    assert_eq!(got.mission_file, "Caucasus.b.miz");
 
     // A takeover restarts the reconciler under a new command epoch; the
     // group is live again and DCS holds it once.
@@ -753,4 +754,78 @@ fn the_stream_watcher_sends_its_token() {
         "ended by the stop, not refused: {err}"
     );
     let _ = out;
+}
+
+/// `UpdateMission` sets the fields its mask names, whole, and clears one
+/// named with its field absent; `GetMission` reads them with no lease.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn update_mission_applies_its_field_mask_and_get_mission_reads_it() {
+    let (_hub, ch) = in_process(cfg(), fake_config()).await.expect("server");
+    let l = lease(&ch).await;
+    let c = campaign(&ch, &l, "mission", false).await;
+    let mut m = MissionServiceClient::new(ch.clone());
+    let flag = |b| prost_types::Value {
+        kind: Some(prost_types::value::Kind::BoolValue(b)),
+    };
+    let mask = |p: &[&str]| {
+        Some(prost_types::FieldMask {
+            paths: p.iter().map(|p| (*p).to_owned()).collect(),
+        })
+    };
+    let set = pb::NextMission {
+        start: Some(prost_types::Timestamp {
+            seconds: 1_700_000_000,
+            nanos: 0,
+        }),
+        forced_options: [("labels".to_owned(), flag(true))].into(),
+        coalitions: vec![pb::CountryCoalition {
+            country: 2,
+            coalition: pb::Coalition::Red as i32,
+        }],
+        ..pb::NextMission::default()
+    };
+    let r = m
+        .update_mission(pb::UpdateMissionRequest {
+            write: write(&l, "um1", c),
+            mission: Some(set.clone()),
+            update_mask: None,
+        })
+        .await
+        .expect("replace")
+        .into_inner();
+    assert_eq!(r.mission, Some(set.clone()));
+    // Named and absent: cleared. Not named: kept.
+    let r = m
+        .update_mission(pb::UpdateMissionRequest {
+            write: write(&l, "um2", c),
+            mission: Some(pb::NextMission::default()),
+            update_mask: mask(&["forced_options"]),
+        })
+        .await
+        .expect("clear")
+        .into_inner();
+    let want = pb::NextMission {
+        forced_options: Default::default(),
+        ..set
+    };
+    assert_eq!(r.mission, Some(want.clone()));
+    let got = m
+        .get_mission(pb::GetMissionRequest { campaign_id: c })
+        .await
+        .expect("get")
+        .into_inner();
+    assert_eq!(got.mission, Some(want));
+    let e = m
+        .update_mission(pb::UpdateMissionRequest {
+            write: write(&l, "um3", c),
+            mission: None,
+            update_mask: mask(&["nope"]),
+        })
+        .await
+        .expect_err("unknown path");
+    assert_eq!(e.code(), Code::InvalidArgument);
+    assert_eq!(
+        nanoprobe_proto::errors::detail(&e).expect("detail").field,
+        "update_mask"
+    );
 }

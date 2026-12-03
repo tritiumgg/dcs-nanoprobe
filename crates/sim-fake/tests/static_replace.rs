@@ -334,8 +334,10 @@ fn nothing_is_carried_to_a_farp_spawned_in_a_new_generation() {
     assert_eq!(again, 1, "one spawn of the FARP in the new generation");
     assert_eq!(w.store.group(id).unwrap().state, State::Live);
     let stock = w.sim.airbase_stock(&name).expect("stock");
-    assert_eq!(stock.get(&Item::Weapon("Mk-82".into())), None);
+    // The new generation restores the last known stock, which is no carry.
+    assert_eq!(stock.get(&Item::Weapon("Mk-82".into())), Some(10.0));
     assert_eq!(w.rec.counters().carried, 0);
+    assert!(w.rec.counters().restored > 0, "the last known stock is set");
 }
 
 #[test]

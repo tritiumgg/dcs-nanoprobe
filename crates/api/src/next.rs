@@ -1,5 +1,5 @@
-//! What the next shell of a campaign is written with (`SetNextMission`),
-//! kept in the store's `meta.world` as a Lua value (spec/persistence.md,
+//! The mission's parameters a campaign's next play copy is built with
+//! (`UpdateMission`), kept in the store's `meta.world` as a Lua value (spec/persistence.md,
 //! "The store file").
 
 use nanoprobe_sidecar::shell::DynamicSpawn;
@@ -10,8 +10,6 @@ use nanoprobe_transport::codec::{Lv, Reader, Writer};
 /// The next mission's settings.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Next {
-    /// The theater to load; empty keeps the loaded one.
-    pub theater: String,
     /// The date and start time, ms since the Unix epoch; `None` carries
     /// the campaign clock.
     pub start_ms: Option<i64>,
@@ -26,7 +24,14 @@ pub struct Next {
     /// Briefing images, blue, red, neutral and the coalition selection
     /// screen; `None` keeps the template's.
     pub images: Images,
+    /// The mission's `forcedOptions`, by key: each value a bool, number or
+    /// string (spec/persistence.md, "Forced options and coalitions").
+    pub forced: std::collections::BTreeMap<String, Lv>,
+    /// The side of countries: a DCS country number and `Side`.
+    pub coalitions: Vec<(u32, Side)>,
 }
+
+pub use nanoprobe_sidecar::shell::Side;
 
 const BRIEFING_KEYS: [&str; 5] = [
     "sortie",
@@ -231,7 +236,7 @@ impl Next {
     /// As kept in the store; a weather too deep or too large to encode whole
     /// is an error, never stored as nil.
     pub fn to_lv(&self) -> Result<Lv, String> {
-        let mut p = vec![(s("theater"), s(&self.theater))];
+        let mut p = Vec::new();
         if let Some(ms) = self.start_ms {
             p.push((s("start_ms"), s(&ms.to_string())));
         }
@@ -284,6 +289,29 @@ impl Next {
         if !images.is_empty() {
             p.push((s("images"), Lv::Table(images)));
         }
+        // Absent when unset, as `conditions` is.
+        if !self.forced.is_empty() {
+            p.push((
+                s("forced_options"),
+                Lv::Table(self.forced.iter().map(|(k, v)| (s(k), v.clone())).collect()),
+            ));
+        }
+        if !self.coalitions.is_empty() {
+            p.push((
+                s("coalitions"),
+                list(
+                    self.coalitions
+                        .iter()
+                        .map(|(c, side)| {
+                            Lv::Table(vec![
+                                (s("country"), Lv::Number(f64::from(*c))),
+                                (s("coalition"), s(side.name())),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ));
+        }
         Ok(Lv::Table(p))
     }
 
@@ -293,7 +321,10 @@ impl Next {
             Some(Lv::String(b)) => String::from_utf8(b.clone()).ok(),
             _ => None,
         };
-        let theater = text(get(v, "theater")).ok_or("next mission: theater")?;
+        // A store written before ADR 0057 holds a `theater` key: ignored.
+        if !matches!(v, Lv::Table(_)) {
+            return Err("next mission: not a table".into());
+        }
         let start_ms = match get(v, "start_ms") {
             None => None,
             some => Some(
@@ -358,14 +389,47 @@ impl Next {
                 }
             }
         }
+        let mut forced = std::collections::BTreeMap::new();
+        if let Some(Lv::Table(items)) = get(v, "forced_options") {
+            for (k, val) in items {
+                match (k, val) {
+                    (Lv::String(k), Lv::Bool(_) | Lv::Number(_) | Lv::String(_)) => {
+                        forced.insert(
+                            String::from_utf8(k.clone())
+                                .map_err(|_| "next mission: forced_options key")?,
+                            val.clone(),
+                        );
+                    }
+                    _ => return Err("next mission: forced_options".into()),
+                }
+            }
+        }
+        let mut coalitions = Vec::new();
+        if let Some(t) = get(v, "coalitions") {
+            for c in items(t) {
+                let country = match get(c, "country") {
+                    Some(Lv::Number(n))
+                        if n.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(n) =>
+                    {
+                        *n as u32
+                    }
+                    _ => return Err("next mission: coalitions country".into()),
+                };
+                let side = text(get(c, "coalition"))
+                    .and_then(|n| Side::of(&n))
+                    .ok_or("next mission: coalitions coalition")?;
+                coalitions.push((country, side));
+            }
+        }
         Ok(Next {
-            theater,
             start_ms,
             weather,
             dynamic,
             conditions,
             briefing,
             images,
+            forced,
+            coalitions,
         })
     }
 }
@@ -377,7 +441,6 @@ mod tests {
     #[test]
     fn reads_back_what_it_writes() {
         let n = Next {
-            theater: "Caucasus".into(),
             start_ms: Some(-1_000),
             weather: Some(Lv::Table(vec![(s("a"), Lv::Number(1.0))])),
             dynamic: vec![DynamicSpawn {
@@ -413,6 +476,13 @@ mod tests {
                 None,
                 Some(vec!["s.png".into()]),
             ],
+            forced: [
+                ("labels".to_owned(), Lv::Bool(true)),
+                ("netAccess".to_owned(), Lv::Number(2.0)),
+                ("name".to_owned(), s("x")),
+            ]
+            .into(),
+            coalitions: vec![(2, Side::Blue), (0, Side::Red), (7, Side::Neutral)],
         };
         assert_eq!(Next::from_lv(&n.to_lv().expect("encodes")), Ok(n));
         for fog in [Fog::Off, Fog::Auto] {
@@ -507,7 +577,6 @@ mod tests {
             .expect("next_mission")
             .1;
         let n = Next {
-            theater: "Caucasus".into(),
             start_ms: Some(1_700_000_000_000),
             weather: Some(Lv::Table(vec![(s("k"), Lv::Bool(true))])),
             dynamic: vec![DynamicSpawn {

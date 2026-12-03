@@ -1450,6 +1450,13 @@ impl Store {
         self.markers.played_s
     }
 
+    /// Follow the samples' model time without counting it as play.
+    pub(super) fn follow_played(&mut self, boot: u64, gen_: u32, t: f64) {
+        if t.is_finite() && t >= 0.0 {
+            self.markers.played_at = Some((boot, gen_, t));
+        }
+    }
+
     /// Count the model time of a sample into the campaign model time. A new
     /// agent boot or generation starts counting from its first sample.
     pub(super) fn count_played(&mut self, boot: u64, gen_: u32, t: f64) {
@@ -1772,6 +1779,7 @@ mod tests {
             agent_boot,
             mission_gen: 1,
             theater: "Caucasus".into(),
+            ..Default::default()
         });
     }
 

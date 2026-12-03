@@ -99,6 +99,11 @@ impl Reconciler {
         u: &Unmanaged,
     ) -> Option<(u64, u64)> {
         self.adopted.refresh(store);
+        // A player's unit in a mission that is not the campaign's is not
+        // adopted: nothing there is play.
+        if !store.mission_runs() {
+            return None;
+        }
         scope_of(store)?;
         if let Some(b) = self.adopted.rows.get(&u.object) {
             return Some((b.unit.0, b.group.0));

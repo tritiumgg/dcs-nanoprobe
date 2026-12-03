@@ -170,7 +170,7 @@ pub fn drive(
     let generation = api.status()?.now.map_or(0, |n| n.mission_generation);
 
     println!("== payload-preset: a campaign on Caucasus");
-    let c = api.create("payload-preset-live", &["Caucasus"], true)?;
+    let c = api.create("payload-preset-live", "Caucasus.miz", true)?;
     loaded(run, &mut api, "Caucasus", generation)?;
 
     let on_profile = format!("{}/own/{FILE}", crate::sidecar::MISSIONS_DIR);

@@ -608,7 +608,7 @@ pub fn drive(
     let generation = api.status()?.now.map_or(0, |n| n.mission_generation);
     let found_paused = run.eval("hook", "drawing-layers-paused", PAUSED_LUA, 60)?;
     println!("== drawing-layers: a campaign on {THEATER}");
-    let c = api.create("drawing-layers-live", &[THEATER], true)?;
+    let c = api.create("drawing-layers-live", "Caucasus.miz", true)?;
     loaded(run, &mut api, THEATER, generation)?;
     api.renew()?;
 

@@ -371,6 +371,8 @@ pub enum ErrorReason {
     NotController = 11,
     LeaseHeld = 12,
     RawLuaOff = 13,
+    /// Not given: a campaign has one theater, and MISSION_NOT_LOADED covers a
+    /// mission that is not the campaign's (spec/errors.md).
     TheaterNotLoaded = 14,
     UnmanagedEntity = 15,
     ConfirmationRequired = 16,
@@ -393,6 +395,17 @@ pub enum ErrorReason {
     /// A campaign holds as many mission files, or as many bytes of them, as it
     /// may.
     FilesFull = 30,
+    /// The campaign's mission does not run: a load is owed or not yet begun, or
+    /// another mission runs (spec/persistence.md, "No work outside the
+    /// campaign's mission").
+    MissionNotLoaded = 31,
+    /// A CreateCampaign names a file that is not in \[missions\] dir.
+    MissionFileNotFound = 32,
+    /// A mission file cannot be read or fails a check (spec/persistence.md,
+    /// "The last good copy").
+    MissionFileRejected = 33,
+    /// A campaign that is not finished already names the file.
+    MissionFileInUse = 34,
 }
 impl ErrorReason {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -432,6 +445,10 @@ impl ErrorReason {
             Self::SpaceLow => "ERROR_REASON_SPACE_LOW",
             Self::DcsIdsFull => "ERROR_REASON_DCS_IDS_FULL",
             Self::FilesFull => "ERROR_REASON_FILES_FULL",
+            Self::MissionNotLoaded => "ERROR_REASON_MISSION_NOT_LOADED",
+            Self::MissionFileNotFound => "ERROR_REASON_MISSION_FILE_NOT_FOUND",
+            Self::MissionFileRejected => "ERROR_REASON_MISSION_FILE_REJECTED",
+            Self::MissionFileInUse => "ERROR_REASON_MISSION_FILE_IN_USE",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -468,6 +485,10 @@ impl ErrorReason {
             "ERROR_REASON_SPACE_LOW" => Some(Self::SpaceLow),
             "ERROR_REASON_DCS_IDS_FULL" => Some(Self::DcsIdsFull),
             "ERROR_REASON_FILES_FULL" => Some(Self::FilesFull),
+            "ERROR_REASON_MISSION_NOT_LOADED" => Some(Self::MissionNotLoaded),
+            "ERROR_REASON_MISSION_FILE_NOT_FOUND" => Some(Self::MissionFileNotFound),
+            "ERROR_REASON_MISSION_FILE_REJECTED" => Some(Self::MissionFileRejected),
+            "ERROR_REASON_MISSION_FILE_IN_USE" => Some(Self::MissionFileInUse),
             _ => None,
         }
     }
@@ -2521,7 +2542,7 @@ pub struct Event {
     /// The campaign the sequence number belongs to, 0 for the server log.
     #[prost(uint64, tag = "9")]
     pub campaign_id: u64,
-    #[prost(oneof = "event::Body", tags = "3, 4, 5, 6, 7, 8, 10, 11, 12")]
+    #[prost(oneof = "event::Body", tags = "3, 4, 5, 6, 7, 8, 10, 11, 12, 13")]
     pub body: ::core::option::Option<event::Body>,
 }
 /// Nested message and enum types in `Event`.
@@ -2546,6 +2567,8 @@ pub mod event {
         Moderation(super::ModerationEvent),
         #[prost(message, tag = "12")]
         Loadout(super::LoadoutEvent),
+        #[prost(message, tag = "13")]
+        Mission(super::MissionEvent),
     }
 }
 /// A DCS world event.
@@ -2773,7 +2796,25 @@ pub struct LifecycleEvent {
     #[prost(string, tag = "2")]
     pub theater: ::prost::alloc::string::String,
 }
-/// Gap and lifecycle events pass every filter.
+/// What the sidecar saw of the mission DCS runs against the active campaign's
+/// mission (spec/persistence.md, "The mission event"). At most one per agent
+/// boot and generation.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct MissionEvent {
+    #[prost(enumeration = "MissionEventKind", tag = "1")]
+    pub kind: i32,
+    /// OTHER_MISSION and CLOCK_REWOUND: the file name DCS runs, without its folder.
+    #[prost(string, tag = "2")]
+    pub mission_file: ::prost::alloc::string::String,
+    /// CLOCK_REWOUND: the clock reached before the restart.
+    #[prost(message, optional, tag = "3")]
+    pub clock_reached: ::core::option::Option<::prost_types::Timestamp>,
+    /// CLOCK_REWOUND: the start the restarted generation runs with: the
+    /// running play copy's start ("A clock that went back").
+    #[prost(message, optional, tag = "4")]
+    pub generation_start: ::core::option::Option<::prost_types::Timestamp>,
+}
+/// Gap, lifecycle and mission events pass every filter.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct EventFilter {
     /// The campaign to read, 0 for the active one.
@@ -3047,6 +3088,38 @@ impl SimState {
             "SIM_STATE_DISABLED" => Some(Self::Disabled),
             "SIM_STATE_GONE" => Some(Self::Gone),
             "SIM_STATE_HUNG" => Some(Self::Hung),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum MissionEventKind {
+    Unspecified = 0,
+    /// A generation of a mission that is not the campaign's began.
+    OtherMission = 1,
+    /// A restart of the campaign's mission began at the running play copy's
+    /// start, earlier than the clock reached. A later start is not detected.
+    ClockRewound = 2,
+}
+impl MissionEventKind {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "MISSION_EVENT_KIND_UNSPECIFIED",
+            Self::OtherMission => "MISSION_EVENT_KIND_OTHER_MISSION",
+            Self::ClockRewound => "MISSION_EVENT_KIND_CLOCK_REWOUND",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "MISSION_EVENT_KIND_UNSPECIFIED" => Some(Self::Unspecified),
+            "MISSION_EVENT_KIND_OTHER_MISSION" => Some(Self::OtherMission),
+            "MISSION_EVENT_KIND_CLOCK_REWOUND" => Some(Self::ClockRewound),
             _ => None,
         }
     }
@@ -3540,6 +3613,40 @@ pub struct ServerStatus {
     /// million IDs). Not part of health: restarting DCS is the owner's call.
     #[prost(bool, tag = "25")]
     pub dcs_ids_low: bool,
+    /// The active campaign's mission against what DCS runs; unset with no
+    /// active campaign.
+    #[prost(message, optional, tag = "26")]
+    pub campaign_mission: ::core::option::Option<CampaignMission>,
+}
+/// Whether the active campaign's mission runs, and why not
+/// (spec/errors.md, "The campaign's mission"). Not part of health.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CampaignMission {
+    /// The campaign's mission is the one DCS runs (spec/persistence.md, "No
+    /// work outside the campaign's mission").
+    #[prost(bool, tag = "1")]
+    pub running: bool,
+    /// The mission file name DCS reports, without its folder; empty for none.
+    #[prost(string, tag = "2")]
+    pub dcs_mission: ::prost::alloc::string::String,
+    #[prost(enumeration = "MissionReason", repeated, tag = "3")]
+    pub reasons: ::prost::alloc::vec::Vec<i32>,
+    /// The failed check, for FILE_REJECTED; empty for none.
+    #[prost(string, tag = "4")]
+    pub file_error: ::prost::alloc::string::String,
+    /// The cause of the failed load, for LOAD_FAILED; empty for none.
+    #[prost(string, tag = "7")]
+    pub load_error: ::prost::alloc::string::String,
+    /// CLOCK_REWOUND: the clock reached before the restart.
+    #[prost(message, optional, tag = "5")]
+    pub clock_reached: ::core::option::Option<::prost_types::Timestamp>,
+    /// CLOCK_REWOUND: the start the restarted generation runs with.
+    #[prost(message, optional, tag = "6")]
+    pub generation_start: ::core::option::Option<::prost_types::Timestamp>,
+    /// The operating system's error of the last refused rename, for COPY_HELD;
+    /// empty for none.
+    #[prost(string, tag = "8")]
+    pub copy_error: ::prost::alloc::string::String,
 }
 /// What the active campaign's store holds and how fast it is bounded
 /// (spec/persistence.md, "Size"). The counters count since the campaign's
@@ -3614,41 +3721,64 @@ pub struct GetServerStatusResponse {
     #[prost(message, optional, tag = "1")]
     pub status: ::core::option::Option<ServerStatus>,
 }
+/// The mission's parameters: what the sidecar sets in the play copy it builds
+/// from the operator's file. A field left unset keeps the file's value
+/// (spec/persistence.md, "The campaign's mission").
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct NextMission {
-    /// The theater to load. Empty keeps the loaded one.
-    #[prost(string, tag = "1")]
-    pub theater: ::prost::alloc::string::String,
     /// The mission's date and start time, the mission's own calendar time in
     /// a Timestamp with no time-zone conversion. Absent carries the campaign
-    /// clock. Used by the next shell written for this theater (any theater
-    /// when `theater` is empty); the commit that owes that load clears it.
+    /// clock. Used by each play copy built until a generation of a load that
+    /// carried it begins; then the campaign clock takes it and it is cleared. A
+    /// load that begins no generation leaves it set.
     #[prost(message, optional, tag = "2")]
     pub start: ::core::option::Option<::prost_types::Timestamp>,
-    /// The whole DCS weather table, in place of the template's. Absent keeps
-    /// the template's. It must hold `clouds` and `season` tables. Setting it
+    /// The whole DCS weather table, in place of the mission file's. Absent
+    /// keeps the file's. It must hold `clouds` and `season` tables. Setting it
     /// together with `conditions` is INVALID_FIELD.
     #[deprecated]
     #[prost(message, optional, tag = "3")]
     pub weather: ::core::option::Option<::prost_types::Struct>,
-    /// Dynamic-spawn flags of airports, by their key in the template's
+    /// Dynamic-spawn flags of airports, by their key in the mission file's
     /// `warehouses.airports` (that it equals DCS `Airbase:getID()` is
-    /// UNVERIFIED). Airports not named keep the template's flags. An ID the
-    /// template does not hold is INVALID_FIELD.
+    /// UNVERIFIED). Airports not named keep the file's flags. An ID the
+    /// file does not hold is INVALID_FIELD.
     #[prost(message, repeated, tag = "4")]
     pub dynamic_spawn: ::prost::alloc::vec::Vec<DynamicSpawn>,
-    /// The weather, typed. Each field left unset keeps the template's value;
-    /// the checks run on the template's weather with these fields set. Any
+    /// The weather, typed. Each field left unset keeps the file's value;
+    /// the checks run on the file's weather with these fields set. Any
     /// field set makes the weather static (`atmosphere_type` 0) and turns the
-    /// template's legacy fog off.
+    /// legacy fog off.
     #[prost(message, optional, tag = "5")]
     pub conditions: ::core::option::Option<Weather>,
-    /// The briefing text. Each field left unset keeps the template's text.
+    /// The briefing text. Each field left unset keeps the file's text.
     #[prost(message, optional, tag = "6")]
     pub briefing: ::core::option::Option<Briefing>,
-    /// The briefing images. A list left unset keeps the template's.
+    /// The briefing images. A list left unset keeps the file's.
     #[prost(message, optional, tag = "7")]
     pub briefing_images: ::core::option::Option<BriefingImages>,
+    /// The mission's `forcedOptions`: options a client cannot change, by the
+    /// key the Mission Editor writes (the key names are UNVERIFIED). Each key
+    /// given replaces the file's value, a key not given keeps it. A value is a
+    /// boolean, a number or a string; a key is 1 to 64 characters of `A`-`Z`,
+    /// `a`-`z`, `0`-`9` and `_`, at most 64 keys (spec/persistence.md,
+    /// "Forced options and coalitions").
+    #[prost(btree_map = "string, message", tag = "8")]
+    pub forced_options: ::prost::alloc::collections::BTreeMap<
+        ::prost::alloc::string::String,
+        ::prost_types::Value,
+    >,
+    /// The side of countries. A country not named keeps the file's side.
+    #[prost(message, repeated, tag = "9")]
+    pub coalitions: ::prost::alloc::vec::Vec<CountryCoalition>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CountryCoalition {
+    /// A DCS country number.
+    #[prost(uint32, tag = "1")]
+    pub country: u32,
+    #[prost(enumeration = "Coalition", tag = "2")]
+    pub coalition: i32,
 }
 /// A mission's weather, in the Mission Editor's terms and ranges.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -3695,7 +3825,7 @@ pub struct Wind {
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct Clouds {
-    /// UNSPECIFIED keeps the template's preset; NONE removes it.
+    /// UNSPECIFIED keeps the file's preset; NONE removes it.
     #[prost(enumeration = "CloudPreset", tag = "1")]
     pub preset: i32,
     /// The cloud base in meters: 300 to 5000 with no preset, or within the
@@ -3717,7 +3847,7 @@ pub struct Clouds {
 /// Fog that is not off cannot be set together with dust.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Fog {
-    /// UNSPECIFIED keeps the template's fog.
+    /// UNSPECIFIED keeps the file's fog.
     #[prost(enumeration = "FogMode", tag = "1")]
     pub mode: i32,
     /// MANUAL only, and then required: 1 to 16 keys, times strictly increasing.
@@ -3747,10 +3877,10 @@ pub struct Dust {
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Halo {
-    /// UNSPECIFIED keeps the template's.
+    /// UNSPECIFIED keeps the file's.
     #[prost(enumeration = "HaloPreset", tag = "1")]
     pub preset: i32,
-    /// UNSPECIFIED keeps the template's. Only with a preset other than OFF.
+    /// UNSPECIFIED keeps the file's. Only with a preset other than OFF.
     #[prost(enumeration = "HaloCrystals", tag = "2")]
     pub crystals: i32,
 }
@@ -3786,14 +3916,14 @@ pub struct BriefingImages {
 }
 /// Images in the order the briefing shows them, 0 to 16. Each is the name of
 /// an image the campaign holds (SetMissionFile, kind MISSION) or of one in
-/// the template's `l10n/DEFAULT/`. An empty list removes the coalition's
+/// the mission file's `l10n/DEFAULT/`. An empty list removes the coalition's
 /// images.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ImageList {
     #[prost(string, repeated, tag = "1")]
     pub files: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
-/// A file the campaign carries into its shells.
+/// A file the campaign carries into its play copies.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct MissionFile {
     /// The file's name in the mission.
@@ -3818,8 +3948,8 @@ pub struct SetMissionFileRequest {
     /// `0`-`9`, `_`, `-` and `.`, ending in `.png`, `.jpg`, `.jpeg`, `.ogg` or
     /// `.wav`. No two paths in the mission differ only in case: not two
     /// aircraft types' folders, nor two names in one folder, among the
-    /// campaign's files and its templates' files. A name the
-    /// template already holds is replaced, and must then be the template's name
+    /// campaign's files and the mission file's files. A name the
+    /// mission file already holds is replaced, and must then be that name
     /// exactly, with the same media type; such a name may be longer or use
     /// other characters, but holds no `/`, `\`, `..` or NUL.
     #[prost(string, tag = "2")]
@@ -3831,8 +3961,9 @@ pub struct SetMissionFileRequest {
     /// `_`, `-` and `.`. A file is known by its kind, type and name together.
     #[prost(string, tag = "5")]
     pub aircraft_type: ::prost::alloc::string::String,
-    /// The file as the sidecar opens it: an absolute path that resolves,
-    /// after symbolic links and `..`, to a file inside a folder that
+    /// The file as the sidecar opens it, under the path rules of
+    /// spec/persistence.md, "Paths under template_dirs": an absolute path that
+    /// resolves, after symbolic links and `..`, to a file inside a folder that
     /// \[missions\] template_dirs lists (spec/config.md). At most 8 MiB, a PNG,
     /// JPEG, Ogg Vorbis or PCM WAV file whose contents match its name's type.
     /// Empty removes the campaign's file.
@@ -3875,14 +4006,35 @@ pub struct DynamicSpawn {
     pub hot_start: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
-pub struct SetNextMissionRequest {
+pub struct UpdateMissionRequest {
     #[prost(message, optional, tag = "1")]
     pub write: ::core::option::Option<Write>,
     #[prost(message, optional, tag = "2")]
-    pub next: ::core::option::Option<NextMission>,
+    pub mission: ::core::option::Option<NextMission>,
+    /// The paths are field names of NextMission. Each path named is set whole;
+    /// one named with its field absent in `mission` clears it, so the file's
+    /// value applies again. An empty mask replaces the whole NextMission with
+    /// `mission`. Any other path is INVALID_FIELD (`update_mask`).
+    #[prost(message, optional, tag = "3")]
+    pub update_mask: ::core::option::Option<::prost_types::FieldMask>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct UpdateMissionResponse {
+    /// The stored value after the update.
+    #[prost(message, optional, tag = "1")]
+    pub mission: ::core::option::Option<NextMission>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct SetNextMissionResponse {}
+pub struct GetMissionRequest {
+    /// 0 for the active campaign.
+    #[prost(uint64, tag = "1")]
+    pub campaign_id: u64,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetMissionResponse {
+    #[prost(message, optional, tag = "1")]
+    pub mission: ::core::option::Option<NextMission>,
+}
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ReloadRequest {
     #[prost(message, optional, tag = "1")]
@@ -3924,6 +4076,56 @@ impl Health {
             "HEALTH_HUNG" => Some(Self::Hung),
             "HEALTH_GONE" => Some(Self::Gone),
             "HEALTH_DISABLED" => Some(Self::Disabled),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum MissionReason {
+    Unspecified = 0,
+    /// A load of the campaign's mission is owed or in flight.
+    LoadOwed = 1,
+    /// A load did not build, could not be written, was refused or rejected, or
+    /// brought no generation in time.
+    LoadFailed = 2,
+    /// A generation that is not the campaign's mission runs.
+    OtherMission = 3,
+    /// Both play copies are held; the write is tried each second.
+    CopyHeld = 4,
+    /// The operator's file failed a check or could not be read; the build uses
+    /// the last good copy.
+    FileRejected = 5,
+    /// A restart of the campaign's mission began at the running play copy's
+    /// start, earlier than the clock reached. A later start is not detected.
+    ClockRewound = 6,
+}
+impl MissionReason {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "MISSION_REASON_UNSPECIFIED",
+            Self::LoadOwed => "MISSION_REASON_LOAD_OWED",
+            Self::LoadFailed => "MISSION_REASON_LOAD_FAILED",
+            Self::OtherMission => "MISSION_REASON_OTHER_MISSION",
+            Self::CopyHeld => "MISSION_REASON_COPY_HELD",
+            Self::FileRejected => "MISSION_REASON_FILE_REJECTED",
+            Self::ClockRewound => "MISSION_REASON_CLOCK_REWOUND",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "MISSION_REASON_UNSPECIFIED" => Some(Self::Unspecified),
+            "MISSION_REASON_LOAD_OWED" => Some(Self::LoadOwed),
+            "MISSION_REASON_LOAD_FAILED" => Some(Self::LoadFailed),
+            "MISSION_REASON_OTHER_MISSION" => Some(Self::OtherMission),
+            "MISSION_REASON_COPY_HELD" => Some(Self::CopyHeld),
+            "MISSION_REASON_FILE_REJECTED" => Some(Self::FileRejected),
+            "MISSION_REASON_CLOCK_REWOUND" => Some(Self::ClockRewound),
             _ => None,
         }
     }
@@ -4216,7 +4418,7 @@ pub enum MissionFileKind {
     Unspecified = 0,
     /// In the mission's resources (`l10n/DEFAULT/`): briefing images, and
     /// files the `sound` and `picture` effects, a broadcast and the
-    /// template's triggers use.
+    /// mission file's triggers use.
     Mission = 1,
     /// A kneeboard page for every aircraft (`KNEEBOARD/IMAGES/`). An image.
     /// Shown in a UH-1H cockpit (LIVE).
@@ -4369,13 +4571,15 @@ pub mod mission_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /// Date, time, weather, briefing and briefing images written into the
-        /// shell at the next load.
-        pub async fn set_next_mission(
+        /// Set the fields of the mission's parameters that the field mask names:
+        /// date, time, weather, briefing, briefing images, dynamic spawn, forced
+        /// options and coalitions, built into the play copy at the next load
+        /// (spec/persistence.md, "The mission's parameters").
+        pub async fn update_mission(
             &mut self,
-            request: impl tonic::IntoRequest<super::SetNextMissionRequest>,
+            request: impl tonic::IntoRequest<super::UpdateMissionRequest>,
         ) -> std::result::Result<
-            tonic::Response<super::SetNextMissionResponse>,
+            tonic::Response<super::UpdateMissionResponse>,
             tonic::Status,
         > {
             self.inner
@@ -4388,19 +4592,44 @@ pub mod mission_service_client {
                 })?;
             let codec = tonic_prost::ProstCodec::default();
             let path = http::uri::PathAndQuery::from_static(
-                "/nanoprobe.v1alpha1.MissionService/SetNextMission",
+                "/nanoprobe.v1alpha1.MissionService/UpdateMission",
             );
             let mut req = request.into_request();
             req.extensions_mut()
                 .insert(
-                    GrpcMethod::new(
-                        "nanoprobe.v1alpha1.MissionService",
-                        "SetNextMission",
-                    ),
+                    GrpcMethod::new("nanoprobe.v1alpha1.MissionService", "UpdateMission"),
                 );
             self.inner.unary(req, path, codec).await
         }
-        /// Write the shell and load it. The campaign is restored after the load.
+        /// The stored mission parameters of a campaign. Needs no lease.
+        pub async fn get_mission(
+            &mut self,
+            request: impl tonic::IntoRequest<super::GetMissionRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::GetMissionResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/nanoprobe.v1alpha1.MissionService/GetMission",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new("nanoprobe.v1alpha1.MissionService", "GetMission"),
+                );
+            self.inner.unary(req, path, codec).await
+        }
+        /// Build the play copy and load it. The campaign is restored after the
+        /// load.
         pub async fn reload(
             &mut self,
             request: impl tonic::IntoRequest<super::ReloadRequest>,
@@ -4423,7 +4652,7 @@ pub mod mission_service_client {
             self.inner.unary(req, path, codec).await
         }
         /// Copy an image or sound file into the campaign, or remove one. Every
-        /// shell the campaign writes from then on carries it.
+        /// play copy the campaign builds from then on carries it.
         pub async fn set_mission_file(
             &mut self,
             request: impl tonic::IntoRequest<super::SetMissionFileRequest>,
@@ -4453,7 +4682,7 @@ pub mod mission_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /// The files the campaign carries into its shells.
+        /// The files the campaign carries into its play copies.
         pub async fn list_mission_files(
             &mut self,
             request: impl tonic::IntoRequest<super::ListMissionFilesRequest>,
@@ -4505,22 +4734,33 @@ pub mod mission_service_server {
             tonic::Response<super::GetServerStatusResponse>,
             tonic::Status,
         >;
-        /// Date, time, weather, briefing and briefing images written into the
-        /// shell at the next load.
-        async fn set_next_mission(
+        /// Set the fields of the mission's parameters that the field mask names:
+        /// date, time, weather, briefing, briefing images, dynamic spawn, forced
+        /// options and coalitions, built into the play copy at the next load
+        /// (spec/persistence.md, "The mission's parameters").
+        async fn update_mission(
             &self,
-            request: tonic::Request<super::SetNextMissionRequest>,
+            request: tonic::Request<super::UpdateMissionRequest>,
         ) -> std::result::Result<
-            tonic::Response<super::SetNextMissionResponse>,
+            tonic::Response<super::UpdateMissionResponse>,
             tonic::Status,
         >;
-        /// Write the shell and load it. The campaign is restored after the load.
+        /// The stored mission parameters of a campaign. Needs no lease.
+        async fn get_mission(
+            &self,
+            request: tonic::Request<super::GetMissionRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::GetMissionResponse>,
+            tonic::Status,
+        >;
+        /// Build the play copy and load it. The campaign is restored after the
+        /// load.
         async fn reload(
             &self,
             request: tonic::Request<super::ReloadRequest>,
         ) -> std::result::Result<tonic::Response<super::ReloadResponse>, tonic::Status>;
         /// Copy an image or sound file into the campaign, or remove one. Every
-        /// shell the campaign writes from then on carries it.
+        /// play copy the campaign builds from then on carries it.
         async fn set_mission_file(
             &self,
             request: tonic::Request<super::SetMissionFileRequest>,
@@ -4528,7 +4768,7 @@ pub mod mission_service_server {
             tonic::Response<super::SetMissionFileResponse>,
             tonic::Status,
         >;
-        /// The files the campaign carries into its shells.
+        /// The files the campaign carries into its play copies.
         async fn list_mission_files(
             &self,
             request: tonic::Request<super::ListMissionFilesRequest>,
@@ -4659,26 +4899,25 @@ pub mod mission_service_server {
                     };
                     Box::pin(fut)
                 }
-                "/nanoprobe.v1alpha1.MissionService/SetNextMission" => {
+                "/nanoprobe.v1alpha1.MissionService/UpdateMission" => {
                     #[allow(non_camel_case_types)]
-                    struct SetNextMissionSvc<T: MissionService>(pub Arc<T>);
+                    struct UpdateMissionSvc<T: MissionService>(pub Arc<T>);
                     impl<
                         T: MissionService,
-                    > tonic::server::UnaryService<super::SetNextMissionRequest>
-                    for SetNextMissionSvc<T> {
-                        type Response = super::SetNextMissionResponse;
+                    > tonic::server::UnaryService<super::UpdateMissionRequest>
+                    for UpdateMissionSvc<T> {
+                        type Response = super::UpdateMissionResponse;
                         type Future = BoxFuture<
                             tonic::Response<Self::Response>,
                             tonic::Status,
                         >;
                         fn call(
                             &mut self,
-                            request: tonic::Request<super::SetNextMissionRequest>,
+                            request: tonic::Request<super::UpdateMissionRequest>,
                         ) -> Self::Future {
                             let inner = Arc::clone(&self.0);
                             let fut = async move {
-                                <T as MissionService>::set_next_mission(&inner, request)
-                                    .await
+                                <T as MissionService>::update_mission(&inner, request).await
                             };
                             Box::pin(fut)
                         }
@@ -4689,7 +4928,52 @@ pub mod mission_service_server {
                     let max_encoding_message_size = self.max_encoding_message_size;
                     let inner = self.inner.clone();
                     let fut = async move {
-                        let method = SetNextMissionSvc(inner);
+                        let method = UpdateMissionSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/nanoprobe.v1alpha1.MissionService/GetMission" => {
+                    #[allow(non_camel_case_types)]
+                    struct GetMissionSvc<T: MissionService>(pub Arc<T>);
+                    impl<
+                        T: MissionService,
+                    > tonic::server::UnaryService<super::GetMissionRequest>
+                    for GetMissionSvc<T> {
+                        type Response = super::GetMissionResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::GetMissionRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as MissionService>::get_mission(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = GetMissionSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(
@@ -4890,12 +5174,6 @@ pub struct Campaign {
     pub name: ::prost::alloc::string::String,
     #[prost(enumeration = "CampaignState", tag = "3")]
     pub state: i32,
-    /// The maps the campaign uses.
-    #[prost(string, repeated, tag = "4")]
-    pub theaters: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    /// The one loaded now, empty unless active.
-    #[prost(string, tag = "5")]
-    pub loaded_theater: ::prost::alloc::string::String,
     /// The campaign's date and time. For the active campaign: the date and
     /// start time its running mission was written with, plus the model time
     /// since. For another, or the active one while no mission of its own runs:
@@ -4920,9 +5198,31 @@ pub struct Campaign {
     /// The last checkpoint written to the store, absent before the first.
     #[prost(message, optional, tag = "11")]
     pub last_checkpoint: ::core::option::Option<CheckpointInfo>,
-    /// The theaters the campaign has its own template for.
-    #[prost(string, repeated, tag = "12")]
-    pub templates: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// The campaign's theater: the mission file's `theatre`, for the
+    /// campaign's whole life (spec/persistence.md, "The campaign's mission").
+    #[prost(string, tag = "13")]
+    pub theater: ::prost::alloc::string::String,
+    /// The operator's mission file, by its file name in \[missions\] dir.
+    #[prost(string, tag = "14")]
+    pub mission_file: ::prost::alloc::string::String,
+    /// The last version of the operator's file that passed the checks and
+    /// that the campaign's play copies are built from; absent when the
+    /// campaign holds none (spec/persistence.md, "The last good copy").
+    #[prost(message, optional, tag = "15")]
+    pub last_good: ::core::option::Option<MissionSource>,
+}
+/// A version of the operator's mission file.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct MissionSource {
+    /// When the sidecar read it.
+    #[prost(message, optional, tag = "1")]
+    pub read: ::core::option::Option<::prost_types::Timestamp>,
+    /// SHA-256 of the file's bytes.
+    #[prost(bytes = "vec", tag = "2")]
+    pub sha256: ::prost::alloc::vec::Vec<u8>,
+    /// The file's size in bytes.
+    #[prost(uint64, tag = "3")]
+    pub size: u64,
 }
 /// A checkpoint of the observed state (spec/persistence.md, "Writes").
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
@@ -4960,11 +5260,12 @@ pub struct CreateCampaignRequest {
     pub lease: ::core::option::Option<Lease>,
     #[prost(string, tag = "2")]
     pub name: ::prost::alloc::string::String,
-    #[prost(string, repeated, tag = "3")]
-    pub theaters: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    /// The theater to load first.
-    #[prost(string, tag = "4")]
-    pub first_theater: ::prost::alloc::string::String,
+    /// The campaign's mission: the file name in \[missions\] dir, a plain `.miz`
+    /// name (spec/config.md). The file's `theatre` is the campaign's theater.
+    #[prost(string, tag = "8")]
+    pub mission_file: ::prost::alloc::string::String,
+    /// The campaign's date and time. Absent takes the file's date and start
+    /// time.
     #[prost(message, optional, tag = "5")]
     pub clock: ::core::option::Option<::prost_types::Timestamp>,
     /// Activate it once created. Otherwise it starts suspended, and the first
@@ -5088,26 +5389,6 @@ pub struct ListCampaignBackupsRequest {
 pub struct ListCampaignBackupsResponse {
     #[prost(message, repeated, tag = "1")]
     pub backups: ::prost::alloc::vec::Vec<Backup>,
-}
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct SetCampaignTemplateRequest {
-    #[prost(message, optional, tag = "1")]
-    pub write: ::core::option::Option<Write>,
-    /// One of the campaign's theaters; the template's `theatre` member must
-    /// name it exactly.
-    #[prost(string, tag = "2")]
-    pub theater: ::prost::alloc::string::String,
-    /// The .miz file, at most 16 MiB, as the sidecar opens it: an absolute
-    /// path that resolves, after symbolic links and `..`, to a file inside a
-    /// folder that \[missions\] template_dirs lists (spec/config.md). Empty
-    /// removes the campaign's template.
-    #[prost(string, tag = "4")]
-    pub path: ::prost::alloc::string::String,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct SetCampaignTemplateResponse {
-    #[prost(message, optional, tag = "1")]
-    pub campaign: ::core::option::Option<Campaign>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -5354,7 +5635,9 @@ pub mod campaign_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /// Load the campaign's shell and restore it. Suspends the active one first.
+        /// Build the campaign's play copy, load it and restore the campaign.
+        /// Suspends the active one first (spec/persistence.md, "The campaign's
+        /// mission").
         pub async fn activate_campaign(
             &mut self,
             request: impl tonic::IntoRequest<super::ActivateCampaignRequest>,
@@ -5568,41 +5851,6 @@ pub mod campaign_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /// Set or remove the campaign's own template for one of its theaters: a
-        /// mission saved in the Mission Editor, used in place of the shared one in
-        /// \[missions\] dir. Its units stay unmanaged. The sidecar copies the file
-        /// into the campaign's store when the call is made, so a backup or a copy
-        /// of the campaign carries it, and a later edit of the file takes effect
-        /// when the template is set again.
-        pub async fn set_campaign_template(
-            &mut self,
-            request: impl tonic::IntoRequest<super::SetCampaignTemplateRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::SetCampaignTemplateResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic_prost::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/nanoprobe.v1alpha1.CampaignService/SetCampaignTemplate",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(
-                    GrpcMethod::new(
-                        "nanoprobe.v1alpha1.CampaignService",
-                        "SetCampaignTemplate",
-                    ),
-                );
-            self.inner.unary(req, path, codec).await
-        }
     }
 }
 /// Generated server implementations.
@@ -5639,7 +5887,9 @@ pub mod campaign_service_server {
             tonic::Response<super::GetCampaignResponse>,
             tonic::Status,
         >;
-        /// Load the campaign's shell and restore it. Suspends the active one first.
+        /// Build the campaign's play copy, load it and restore the campaign.
+        /// Suspends the active one first (spec/persistence.md, "The campaign's
+        /// mission").
         async fn activate_campaign(
             &self,
             request: tonic::Request<super::ActivateCampaignRequest>,
@@ -5703,19 +5953,6 @@ pub mod campaign_service_server {
             request: tonic::Request<super::ListCampaignBackupsRequest>,
         ) -> std::result::Result<
             tonic::Response<super::ListCampaignBackupsResponse>,
-            tonic::Status,
-        >;
-        /// Set or remove the campaign's own template for one of its theaters: a
-        /// mission saved in the Mission Editor, used in place of the shared one in
-        /// \[missions\] dir. Its units stay unmanaged. The sidecar copies the file
-        /// into the campaign's store when the call is made, so a backup or a copy
-        /// of the campaign carries it, and a later edit of the file takes effect
-        /// when the template is set again.
-        async fn set_campaign_template(
-            &self,
-            request: tonic::Request<super::SetCampaignTemplateRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::SetCampaignTemplateResponse>,
             tonic::Status,
         >;
     }
@@ -6246,55 +6483,6 @@ pub mod campaign_service_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = ListCampaignBackupsSvc(inner);
-                        let codec = tonic_prost::ProstCodec::default();
-                        let mut grpc = tonic::server::Grpc::new(codec)
-                            .apply_compression_config(
-                                accept_compression_encodings,
-                                send_compression_encodings,
-                            )
-                            .apply_max_message_size_config(
-                                max_decoding_message_size,
-                                max_encoding_message_size,
-                            );
-                        let res = grpc.unary(method, req).await;
-                        Ok(res)
-                    };
-                    Box::pin(fut)
-                }
-                "/nanoprobe.v1alpha1.CampaignService/SetCampaignTemplate" => {
-                    #[allow(non_camel_case_types)]
-                    struct SetCampaignTemplateSvc<T: CampaignService>(pub Arc<T>);
-                    impl<
-                        T: CampaignService,
-                    > tonic::server::UnaryService<super::SetCampaignTemplateRequest>
-                    for SetCampaignTemplateSvc<T> {
-                        type Response = super::SetCampaignTemplateResponse;
-                        type Future = BoxFuture<
-                            tonic::Response<Self::Response>,
-                            tonic::Status,
-                        >;
-                        fn call(
-                            &mut self,
-                            request: tonic::Request<super::SetCampaignTemplateRequest>,
-                        ) -> Self::Future {
-                            let inner = Arc::clone(&self.0);
-                            let fut = async move {
-                                <T as CampaignService>::set_campaign_template(
-                                        &inner,
-                                        request,
-                                    )
-                                    .await
-                            };
-                            Box::pin(fut)
-                        }
-                    }
-                    let accept_compression_encodings = self.accept_compression_encodings;
-                    let send_compression_encodings = self.send_compression_encodings;
-                    let max_decoding_message_size = self.max_decoding_message_size;
-                    let max_encoding_message_size = self.max_encoding_message_size;
-                    let inner = self.inner.clone();
-                    let fut = async move {
-                        let method = SetCampaignTemplateSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

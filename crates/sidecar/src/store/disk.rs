@@ -19,10 +19,10 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use nanoprobe_transport::records::Rates;
 
 use super::{
-    Authority, BootIssue, CapturedMore, DesiredOwner, DesiredStock, DrawingShape, Entry, Extension,
-    FurtherUnit, Group, IdemRow, Journalled, Kind, Layer, LeftAs, Loaded, LostPolicy, Marker,
-    MarkerSpec, Outcome, OwedLoad, Point, RemoveCause, RouteEvent, Store, Unit, UnitState,
-    check_lv,
+    AirbaseLast, Authority, BootIssue, CapturedMore, DesiredOwner, DesiredStock, DrawingShape,
+    Entry, Extension, FurtherUnit, Group, IdemRow, Journalled, Kind, LastGood, Layer, LeftAs,
+    LoadOutcome, LoadRecord, Loaded, LostPolicy, Marker, MarkerSpec, Outcome, OwedLoad, Point,
+    RemoveCause, RouteEvent, Store, Unit, UnitState, check_lv,
 };
 use crate::ids::{CampaignId, EntityId};
 use crate::intents::{Intent, Waypoint};
@@ -30,7 +30,7 @@ use crate::lifecycle::State;
 use crate::stock::Stock;
 
 /// The schema version this sidecar writes (spec/persistence.md).
-pub const SCHEMA: u32 = 4;
+pub const SCHEMA: u32 = 5;
 
 /// What [`Store::prune_journal`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -240,6 +240,7 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration { to: 2, run: step_2 },
     Migration { to: 3, run: step_3 },
     Migration { to: 4, run: step_4 },
+    Migration { to: 5, run: step_5 },
 ];
 
 /// Schema 2: the marker and layer tables, empty (spec/persistence.md,
@@ -267,8 +268,76 @@ fn step_4(_tx: &Transaction<'_>) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Schema 5: the campaign names the operator's mission file (ADR 0057). The
+/// `mission_source` and `airbase` tables are made, empty, and `template` goes
+/// (the `pre_migration` backup keeps its rows). The campaign record drops
+/// `theaters` and its `theater` is the first of them; it names no mission
+/// file, so a load the store owed is dropped with the old shell slot
+/// (spec/persistence.md, "Schema version and migration"). The step reads
+/// `meta` by the layout of schema 4.
+fn step_5(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    let bad = |what: &str| {
+        rusqlite::Error::ToSqlConversionFailure(format!("schema 5 migration: {what}").into())
+    };
+    tx.execute_batch(MISSION_SOURCE_TABLE)?;
+    tx.execute_batch(AIRBASE_TABLE)?;
+    tx.execute_batch("DROP TABLE IF EXISTS template;")?;
+    let read = |key: &str| -> rusqlite::Result<Lv> {
+        let v: Vec<u8> =
+            tx.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))?;
+        decode(&v).map_err(|e| bad(&format!("meta {key}: {e}")))
+    };
+    let write = |key: &str, v: &Lv| {
+        tx.execute(
+            "UPDATE meta SET value = ?2 WHERE key = ?1",
+            params![key, encode(v)],
+        )
+    };
+    let Lv::Table(pairs) = read("campaign")? else {
+        return Err(bad("meta campaign is not a table"));
+    };
+    write("campaign", &Lv::Table(record_v5(pairs)))?;
+    let Lv::Table(pairs) = read("world")? else {
+        return Err(bad("meta world is not a table"));
+    };
+    let pairs = pairs
+        .into_iter()
+        .filter(|(k, _)| *k != s("shell_slot") && *k != s("owed_load"))
+        .collect();
+    write("world", &Lv::Table(pairs))?;
+    Ok(())
+}
+
+/// A campaign record's pairs in the schema 5 layout, from either layout: the
+/// schema 4 `theaters` list is dropped and its first entry is the theater.
+fn record_v5(pairs: Vec<(Lv, Lv)>) -> Vec<(Lv, Lv)> {
+    let first = pairs
+        .iter()
+        .find(|(k, _)| *k == s("theaters"))
+        .and_then(|(_, v)| match v {
+            Lv::Table(items) => items.first().map(|(_, x)| x.clone()),
+            _ => None,
+        });
+    let mut out: Vec<(Lv, Lv)> = pairs
+        .into_iter()
+        .filter(|(k, _)| *k != s("theaters"))
+        .collect();
+    if let Some(first @ Lv::String(_)) = first {
+        out.retain(|(k, _)| *k != s("theater"));
+        out.push((s("theater"), first));
+    }
+    out
+}
+
 /// The mission file table, from schema 3.
 const MISSION_FILE_TABLE: &str = "CREATE TABLE mission_file (kind INTEGER NOT NULL, aircraft_type TEXT NOT NULL, name TEXT NOT NULL, body BLOB NOT NULL, PRIMARY KEY (kind, aircraft_type, name));";
+
+/// The last good copy of the operator's mission file, one row, from schema 5.
+const MISSION_SOURCE_TABLE: &str = "CREATE TABLE IF NOT EXISTS mission_source (id INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL, sha256 BLOB NOT NULL, body BLOB NOT NULL);";
+
+/// The last known owner and inventory of each airbase, from schema 5.
+const AIRBASE_TABLE: &str =
+    "CREATE TABLE IF NOT EXISTS airbase (name TEXT PRIMARY KEY, body BLOB NOT NULL);";
 
 /// The tables of marks, drawings, menu items and layers, from schema 2.
 const MARKER_TABLES: &str = "
@@ -294,10 +363,12 @@ pub struct CampaignRecord {
     pub name: String,
     /// Its state.
     pub state: CampaignState,
-    /// The maps it uses.
-    pub theaters: Vec<String>,
-    /// The theater to load when it is activated.
+    /// The campaign's theater: the `theatre` of its mission file, for its
+    /// whole life.
     pub theater: String,
+    /// The operator's mission file by its name in `[missions] dir`; empty for
+    /// a campaign that names none (one a schema 4 store held).
+    pub mission_file: String,
     /// The campaign clock, milliseconds since the Unix epoch, or `None`.
     pub clock_ms: Option<i64>,
     /// When it was created, milliseconds since the Unix epoch.
@@ -366,6 +437,8 @@ pub struct Disk {
     layers: BTreeMap<String, Layer>,
     /// The issued DCS ID slots per agent boot as the file holds them.
     issue: BTreeMap<u64, BootIssue>,
+    /// The last known airbase owners and inventories as the file holds them.
+    airbases: BTreeMap<String, AirbaseLast>,
     /// The campaign model time and its last sample, as last written, by a
     /// checkpoint.
     played: (f64, Option<(u64, u32, f64)>),
@@ -449,7 +522,8 @@ CREATE TABLE journal (seq INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL, kind TEXT
 CREATE TABLE inflight (epoch INTEGER NOT NULL, seq INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY (epoch, seq));
 CREATE TABLE idempotency (key TEXT PRIMARY KEY, at_ms INTEGER NOT NULL, request_hash BLOB NOT NULL, response BLOB NOT NULL);
 CREATE TABLE checkpoint (seq INTEGER PRIMARY KEY, body BLOB NOT NULL);
-CREATE TABLE template (theater TEXT PRIMARY KEY, body BLOB NOT NULL);
+CREATE TABLE mission_source (id INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL, sha256 BLOB NOT NULL, body BLOB NOT NULL);
+CREATE TABLE airbase (name TEXT PRIMARY KEY, body BLOB NOT NULL);
 CREATE TABLE marker (id INTEGER PRIMARY KEY, body BLOB NOT NULL);
 CREATE TABLE layer (name TEXT PRIMARY KEY, body BLOB NOT NULL);
 CREATE TABLE dcs_issue (boot INTEGER PRIMARY KEY, body BLOB NOT NULL);
@@ -460,11 +534,6 @@ CREATE TABLE mission_file (kind INTEGER NOT NULL, aircraft_type TEXT NOT NULL, n
 /// it (schema 2 has not shipped; spec/persistence.md).
 const ISSUE_TABLE: &str =
     "CREATE TABLE IF NOT EXISTS dcs_issue (boot INTEGER PRIMARY KEY, body BLOB NOT NULL);";
-
-/// The template table, made at open in a schema 1 file written before it
-/// (schema 1 has not shipped; spec/persistence.md).
-const TEMPLATE_TABLE: &str =
-    "CREATE TABLE IF NOT EXISTS template (theater TEXT PRIMARY KEY, body BLOB NOT NULL);";
 
 /// The schema version of the store file at `path`.
 pub fn schema_of(path: &Path) -> Result<u32, DiskError> {
@@ -522,13 +591,14 @@ pub fn revision_of(path: &Path) -> Result<u64, DiskError> {
     Rd(&get_meta(&conn, "world")?).u("revision")
 }
 
-/// The campaign's own template for `theater` in the store file at `path`,
-/// read without opening the store; `None` when it has none.
-pub fn template_of(path: &Path, theater: &str) -> Result<Option<Vec<u8>>, DiskError> {
+/// The last good copy of the operator's mission file in the store file at
+/// `path`, read without opening the store; none for a file older than
+/// schema 5 or one that holds none.
+pub fn last_good_of(path: &Path) -> Result<Option<LastGood>, DiskError> {
     let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let has_table: bool = conn
+    let has_table = conn
         .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'template'",
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'mission_source'",
             [],
             |_| Ok(()),
         )
@@ -537,13 +607,27 @@ pub fn template_of(path: &Path, theater: &str) -> Result<Option<Vec<u8>>, DiskEr
     if !has_table {
         return Ok(None);
     }
-    Ok(conn
+    read_last_good(&conn)
+}
+
+fn read_last_good(conn: &Connection) -> Result<Option<LastGood>, DiskError> {
+    let row: Option<(i64, Vec<u8>, Vec<u8>)> = conn
         .query_row(
-            "SELECT body FROM template WHERE theater = ?1",
-            params![theater],
-            |r| r.get(0),
+            "SELECT at_ms, sha256, body FROM mission_source WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
-        .optional()?)
+        .optional()?;
+    row.map(|(at_ms, sha, body)| {
+        Ok(LastGood {
+            at_ms,
+            sha256: sha
+                .try_into()
+                .map_err(|_| DiskError::Corrupt("mission_source sha256".into()))?,
+            body,
+        })
+    })
+    .transpose()
 }
 
 fn read_mission_files(
@@ -585,26 +669,6 @@ pub fn mission_files_of(
     read_mission_files(&conn)
 }
 
-/// The theaters the store file at `path` holds a campaign template for,
-/// read without opening the store.
-pub fn template_theaters_of(path: &Path) -> Result<Vec<String>, DiskError> {
-    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let has_table = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'template'",
-            [],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some();
-    if !has_table {
-        return Ok(Vec::new());
-    }
-    let mut q = conn.prepare("SELECT theater FROM template ORDER BY theater")?;
-    let rows = q.query_map([], |r| r.get::<_, String>(0))?;
-    Ok(rows.collect::<Result<_, _>>()?)
-}
-
 /// The next mission's settings in the store file at `path`, read without
 /// opening the store.
 pub fn next_mission_of(path: &Path) -> Result<Option<Lv>, DiskError> {
@@ -612,31 +676,6 @@ pub fn next_mission_of(path: &Path) -> Result<Option<Lv>, DiskError> {
     Ok(match Rd(&get_meta(&conn, "world")?).get("next_mission") {
         Lv::Nil => None,
         v => Some(v.clone()),
-    })
-}
-
-/// The shell slot DCS may hold, in the store file at `path`, read without
-/// opening the store: the slot of an owed load already sent, else that of
-/// the last load applied.
-pub fn shell_slot_of(path: &Path) -> Result<Option<u8>, DiskError> {
-    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let world = get_meta(&conn, "world")?;
-    let w = Rd(&world);
-    if let v @ Lv::Table(_) = w.get("owed_load") {
-        let owed = dec_owed_load(v)?;
-        let named = owed
-            .path
-            .strip_suffix(".miz")
-            .and_then(|p| p.rsplit_once('.'))
-            .map(|(_, s)| s.as_bytes())
-            .filter(|s| *s == b"a" || *s == b"b");
-        if let (Some(_), Some(s)) = (owed.cmd, named) {
-            return Ok(Some(s[0]));
-        }
-    }
-    Ok(match w.get("shell_slot") {
-        Lv::String(b) if b.len() == 1 => Some(b[0]),
-        _ => None,
     })
 }
 
@@ -653,15 +692,10 @@ pub fn next_entity_of(path: &Path) -> Result<u64, DiskError> {
 /// revision the larger of its own and `revision` plus
 /// [`REVISION_RESERVE`], and it is marked closed; its record is
 /// `suspended` unless it is `finished`; its commands in flight, its owed
-/// mission load and a start set for the next shell are cleared; its shell
-/// slot is `shell_slot`, the replaced store's. Returns
+/// mission load, its load and generation records, the start of its running
+/// play copy and a start set for the next play copy are cleared. Returns
 /// the new next `EntityId` and revision.
-pub fn rebase_world(
-    path: &Path,
-    next_entity: u64,
-    revision: u64,
-    shell_slot: Option<u8>,
-) -> Result<(u64, u64), DiskError> {
+pub fn rebase_world(path: &Path, next_entity: u64, revision: u64) -> Result<(u64, u64), DiskError> {
     let mut conn = connect(path)?;
     let world = get_meta(&conn, "world")?;
     let (own_next, own_rev) = {
@@ -686,7 +720,8 @@ pub fn rebase_world(
         }
     }
     // A restored store owes no mission load and waits for no command; a
-    // start set for the next shell is not carried over.
+    // start set for the next play copy is not carried over, and the agent
+    // boots of its load records say nothing about the DCS that runs now.
     let mut pairs: Vec<(Lv, Lv)> = pairs
         .into_iter()
         .filter(|(k, _)| *k != s("owed_load"))
@@ -700,11 +735,16 @@ pub fn rebase_world(
             (k, v)
         })
         .collect();
-    pairs.retain(|(k, _)| *k != s("mission_start_ms") && *k != s("shell_slot"));
-    // The slot DCS may hold is the replaced store's, not the backup's.
-    if let Some(c) = shell_slot {
-        pairs.push((s("shell_slot"), s(&char::from(c).to_string())));
-    }
+    pairs.retain(|(k, _)| {
+        ![
+            "mission_start_ms",
+            "clock_reached_ms",
+            "loads",
+            "generations",
+        ]
+        .iter()
+        .any(|n| *k == s(n))
+    });
     let mut record = dec_record(&get_meta(&conn, "campaign")?)?;
     if record.state != CampaignState::Finished {
         record.state = CampaignState::Suspended;
@@ -854,6 +894,7 @@ impl Store {
             markers: BTreeMap::new(),
             layers: BTreeMap::new(),
             issue: BTreeMap::new(),
+            airbases: BTreeMap::new(),
             played: (0.0, None),
             record,
             record_written: false,
@@ -946,7 +987,7 @@ impl Store {
         self.dirty.clear();
         self.dirty_all = false;
         self.idempotency.clear();
-        self.templates_dirty.clear();
+        self.last_good_dirty = false;
         self.mission_files_dirty.clear();
         if self.keep_journal {
             return;
@@ -991,9 +1032,10 @@ impl Store {
         if let Some(last) = d
             .last_checkpoint
             .as_ref()
-            .filter(|c| c.revision == revision)
+            .filter(|c| c.revision == revision && d.airbases == self.airbases)
         {
-            // Nothing moved: no new checkpoint.
+            // Nothing moved: no new checkpoint. A last known airbase value
+            // moves no revision, so a change to one takes a checkpoint too.
             let last = last.clone();
             self.disk.0 = Some(d);
             return Ok(last);
@@ -1355,10 +1397,13 @@ impl Disk {
             owed_load,
             mission_start_ms,
             model0,
-            shell_slot,
+            clock_reached_ms,
+            loads,
+            generations,
             next_mission,
-            templates,
-            templates_dirty,
+            last_good,
+            last_good_dirty,
+            airbases,
             mission_files,
             mission_files_dirty,
             countries,
@@ -1383,6 +1428,7 @@ impl Disk {
             purged_deaths: _,
             orphan_destroys: _,
             frame_stamp: _,
+            campaign_file: _,
         } = store;
         let _ = take_overflow();
         // The step's clock when the driver set one, so the journal's times
@@ -1634,8 +1680,9 @@ impl Disk {
             *mission_start_ms,
             next_mission,
             *model0,
-            *shell_slot,
+            *clock_reached_ms,
         ));
+        world_pairs.extend(enc_world_loads(loads, generations));
         world_pairs.extend([
             (
                 "countries",
@@ -1653,19 +1700,32 @@ impl Disk {
         if world != self.world {
             put_meta_raw(&tx, "world", &world)?;
         }
-        let theaters: Vec<&String> = if init {
-            templates.keys().collect()
-        } else {
-            templates_dirty.iter().collect()
-        };
-        for theater in theaters {
-            match templates.get(theater) {
-                Some(body) => tx.execute(
-                    "INSERT OR REPLACE INTO template (theater, body) VALUES (?1, ?2)",
-                    params![theater, body],
+        if *last_good_dirty || (init && last_good.is_some()) {
+            match last_good {
+                Some(g) => tx.execute(
+                    "INSERT OR REPLACE INTO mission_source (id, at_ms, sha256, body) VALUES (1, ?1, ?2, ?3)",
+                    params![g.at_ms, g.sha256.as_slice(), g.body],
                 )?,
-                None => tx.execute("DELETE FROM template WHERE theater = ?1", params![theater])?,
+                None => tx.execute("DELETE FROM mission_source", [])?,
             };
+        }
+        // The last known airbase values move with the sampled state: at a
+        // checkpoint, as positions do.
+        let mut changed_airbases = Vec::new();
+        if full || init {
+            for (name, a) in airbases {
+                if self.airbases.get(name) != Some(a) {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO airbase (name, body) VALUES (?1, ?2)",
+                        params![name, encode(&enc_airbase(a))],
+                    )?;
+                    changed_airbases.push(name.clone());
+                }
+            }
+            for name in self.airbases.keys().filter(|n| !airbases.contains_key(*n)) {
+                tx.execute("DELETE FROM airbase WHERE name = ?1", params![name])?;
+                changed_airbases.push(name.clone());
+            }
         }
         let files: Vec<&crate::store::MissionFileKey> = if init {
             mission_files.keys().collect()
@@ -1735,6 +1795,16 @@ impl Disk {
                 }
                 None => {
                     self.layers.remove(&name);
+                }
+            }
+        }
+        for name in changed_airbases {
+            match airbases.get(&name) {
+                Some(a) => {
+                    self.airbases.insert(name, a.clone());
+                }
+                None => {
+                    self.airbases.remove(&name);
                 }
             }
         }
@@ -1927,7 +1997,6 @@ fn opt_record(v: Option<(u64, u64)>) -> Lv {
 }
 
 fn load(path: &Path, conn: Connection, changes_keep: usize) -> Result<Store, DiskError> {
-    conn.execute_batch(TEMPLATE_TABLE)?;
     conn.execute_batch(ISSUE_TABLE)?;
     let campaign = CampaignId(dec_u(&get_meta(&conn, "campaign_id")?, "campaign_id")?);
     let record = dec_record(&get_meta(&conn, "campaign")?)?;
@@ -1939,16 +2008,19 @@ fn load(path: &Path, conn: Connection, changes_keep: usize) -> Result<Store, Dis
         .ok_or_else(|| DiskError::Corrupt("no meta world".into()))?;
     let mut store = Store::new(campaign, changes_keep);
     let (played_s, played_at);
+    store.last_good = read_last_good(&conn)?;
+    let mut airbases = BTreeMap::new();
     {
-        let mut q = conn.prepare("SELECT theater, body FROM template")?;
+        let mut q = conn.prepare("SELECT name, body FROM airbase")?;
         let rows = q.query_map([], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
         })?;
         for row in rows {
-            let (theater, body) = row?;
-            store.templates.insert(theater, body);
+            let (name, body) = row?;
+            airbases.insert(name, dec_airbase(&decode(&body)?)?);
         }
     }
+    store.airbases = airbases.clone();
     store.mission_files = read_mission_files(&conn)?.into_iter().collect();
     {
         let w = decode(&world_bytes)?;
@@ -1994,11 +2066,17 @@ fn load(path: &Path, conn: Connection, changes_keep: usize) -> Result<Store, Dis
             )),
             _ => return Err(DiskError::Corrupt("model0".into())),
         };
-        store.shell_slot = match w.get("shell_slot") {
-            Lv::Nil => None,
-            Lv::String(b) if b.as_slice() == b"a" || b.as_slice() == b"b" => Some(b[0]),
-            _ => return Err(DiskError::Corrupt("shell_slot".into())),
-        };
+        store.clock_reached_ms = opt_i64(w.get("clock_reached_ms"), "clock_reached_ms")?;
+        store.loads = w
+            .list("loads")?
+            .into_iter()
+            .map(dec_load)
+            .collect::<Result<_, _>>()?;
+        store.generations = w
+            .list("generations")?
+            .into_iter()
+            .map(dec_generation)
+            .collect::<Result<_, _>>()?;
         store.next_mission = match w.get("next_mission") {
             Lv::Nil => None,
             v => Some(v.clone()),
@@ -2250,6 +2328,7 @@ fn load(path: &Path, conn: Connection, changes_keep: usize) -> Result<Store, Dis
         markers,
         layers,
         issue,
+        airbases,
         played: (played_s, played_at),
         record,
         record_written: true,
@@ -2387,14 +2466,15 @@ fn nested(v: &Lv) -> Lv {
     }
 }
 
-/// The keys of `meta.world` that follow the loaded mission: its start, the
-/// next mission's settings, the model time of the generation's first sample
-/// and the shell slot DCS may hold.
+/// The keys of `meta.world` that follow the loaded mission: the start
+/// written into the running play copy, the next mission's parameters, the model
+/// time of the generation's first sample and the clock reached when a
+/// generation began earlier.
 fn enc_world_mission(
     mission_start_ms: Option<i64>,
     next_mission: &Option<Lv>,
     model0: Option<(u64, u32, f64)>,
-    shell_slot: Option<u8>,
+    clock_reached_ms: Option<i64>,
 ) -> Vec<(&'static str, Lv)> {
     vec![
         (
@@ -2409,10 +2489,129 @@ fn enc_world_mission(
             }),
         ),
         (
-            "shell_slot",
-            shell_slot.map_or(Lv::Nil, |c| s(&char::from(c).to_string())),
+            "clock_reached_ms",
+            clock_reached_ms.map_or(Lv::Nil, |v| s(&v.to_string())),
         ),
     ]
+}
+
+/// The keys of `meta.world` that record the loads of the campaign's
+/// mission and the generations that counted as it.
+fn enc_world_loads(loads: &[LoadRecord], generations: &[(u64, u32)]) -> Vec<(&'static str, Lv)> {
+    vec![
+        ("loads", list(loads.iter().map(enc_load).collect())),
+        (
+            "generations",
+            list(
+                generations
+                    .iter()
+                    .map(|(b, g)| list(vec![s(&b.to_string()), s(&g.to_string())]))
+                    .collect(),
+            ),
+        ),
+    ]
+}
+
+fn enc_load(v: &LoadRecord) -> Lv {
+    let LoadRecord {
+        agent_boot,
+        sent_gen,
+        began_gen,
+        start_ms,
+        outcome,
+    } = v;
+    let (outcome, cause) = match outcome {
+        None => (Lv::Nil, Lv::Nil),
+        Some(LoadOutcome::Applied) => (s("applied"), Lv::Nil),
+        Some(LoadOutcome::Failed(c)) => (s("failed"), s(c)),
+    };
+    t(vec![
+        ("agent_boot", u(*agent_boot)),
+        ("sent_gen", sent_gen.map_or(Lv::Nil, |g| s(&g.to_string()))),
+        (
+            "began_gen",
+            began_gen.map_or(Lv::Nil, |g| s(&g.to_string())),
+        ),
+        ("start_ms", start_ms.map_or(Lv::Nil, |v| s(&v.to_string()))),
+        ("outcome", outcome),
+        ("cause", cause),
+    ])
+}
+
+fn dec_load(v: &Lv) -> Result<LoadRecord, DiskError> {
+    let r = Rd(v);
+    let gen_of = |key: &str| match r.get(key) {
+        Lv::Nil => Ok(None),
+        g => u32::try_from(dec_u(g, key)?)
+            .map(Some)
+            .map_err(|_| DiskError::Corrupt(format!("load {key}"))),
+    };
+    Ok(LoadRecord {
+        agent_boot: r.u("agent_boot")?,
+        sent_gen: gen_of("sent_gen")?,
+        began_gen: gen_of("began_gen")?,
+        start_ms: opt_i64(r.get("start_ms"), "load start_ms")?,
+        outcome: match r.s("outcome")?.as_str() {
+            "" => None,
+            "applied" => Some(LoadOutcome::Applied),
+            "failed" => Some(LoadOutcome::Failed(r.s("cause")?)),
+            o => return Err(DiskError::Corrupt(format!("load outcome {o}"))),
+        },
+    })
+}
+
+fn dec_generation(v: &Lv) -> Result<(u64, u32), DiskError> {
+    let bad = || DiskError::Corrupt("generations".into());
+    let Lv::Table(items) = v else {
+        return Err(bad());
+    };
+    match items.as_slice() {
+        [(_, boot), (_, generation)] => Ok((
+            dec_u(boot, "generations")?,
+            u32::try_from(dec_u(generation, "generations")?).map_err(|_| bad())?,
+        )),
+        _ => Err(bad()),
+    }
+}
+
+fn enc_airbase(v: &AirbaseLast) -> Lv {
+    let AirbaseLast {
+        coalition,
+        stock,
+        agent_boot,
+        mission_gen,
+    } = v;
+    t(vec![
+        (
+            "coalition",
+            coalition.map_or(Lv::Nil, |c| s(&c.to_string())),
+        ),
+        (
+            "stock",
+            stock.as_ref().map_or(Lv::Nil, |x| nested(&x.to_lv())),
+        ),
+        ("agent_boot", u(*agent_boot)),
+        ("mission_gen", u(u64::from(*mission_gen))),
+    ])
+}
+
+fn dec_airbase(v: &Lv) -> Result<AirbaseLast, DiskError> {
+    let r = Rd(v);
+    Ok(AirbaseLast {
+        coalition: match r.get("coalition") {
+            Lv::Nil => None,
+            c => Some(
+                u32::try_from(dec_u(c, "airbase coalition")?)
+                    .map_err(|_| DiskError::Corrupt("airbase coalition".into()))?,
+            ),
+        },
+        stock: match r.get("stock") {
+            Lv::Nil => None,
+            _ => Some(Stock::from_lv(&r.nested("stock")?)),
+        },
+        agent_boot: r.u("agent_boot")?,
+        mission_gen: r.u32("mission_gen")?,
+    })
 }
 
 fn opt_pair(v: Option<(u64, u32)>) -> Lv {
@@ -3203,11 +3402,13 @@ fn dec_extension(v: &Lv) -> Result<Extension, DiskError> {
 fn enc_owed_load(v: &OwedLoad) -> Lv {
     let OwedLoad {
         path,
+        copy,
         cmd,
         start_ms,
     } = v;
     t(vec![
         ("path", s(path)),
+        ("copy", s(&char::from(*copy).to_string())),
         ("start_ms", start_ms.map_or(Lv::Nil, |v| s(&v.to_string()))),
         (
             "cmd",
@@ -3225,8 +3426,13 @@ fn dec_owed_load(v: &Lv) -> Result<OwedLoad, DiskError> {
         [e, q] => Some((dec_u(e, "owed_load")?, dec_u(q, "owed_load")?)),
         _ => return Err(DiskError::Corrupt("owed_load".into())),
     };
+    let copy = match r.get("copy") {
+        Lv::String(b) if b.as_slice() == b"a" || b.as_slice() == b"b" => b[0],
+        _ => return Err(DiskError::Corrupt("owed_load copy".into())),
+    };
     Ok(OwedLoad {
         path: r.s("path")?,
+        copy,
         cmd,
         start_ms: opt_i64(r.get("start_ms"), "owed_load start_ms")?,
     })
@@ -3250,11 +3456,15 @@ fn enc_loaded(v: &Loaded) -> Lv {
         agent_boot,
         mission_gen,
         theater,
+        mission,
+        by_load,
     } = v;
     t(vec![
         ("agent_boot", u(*agent_boot)),
         ("mission_gen", u(u64::from(*mission_gen))),
         ("theater", s(theater)),
+        ("mission", s(mission)),
+        ("by_load", b(*by_load)),
     ])
 }
 
@@ -3264,6 +3474,8 @@ fn dec_loaded(v: &Lv) -> Result<Loaded, DiskError> {
         agent_boot: r.u("agent_boot")?,
         mission_gen: r.u32("mission_gen")?,
         theater: r.s("theater")?,
+        mission: r.s("mission")?,
+        by_load: r.b("by_load")?,
     })
 }
 
@@ -3556,8 +3768,8 @@ fn enc_record(v: &CampaignRecord) -> Lv {
     let CampaignRecord {
         name,
         state,
-        theaters,
         theater,
+        mission_file,
         clock_ms,
         created_ms,
         component_schemas,
@@ -3566,8 +3778,8 @@ fn enc_record(v: &CampaignRecord) -> Lv {
     t(vec![
         ("name", s(name)),
         ("state", s(campaign_state_name(*state))),
-        ("theaters", list(theaters.iter().map(|x| s(x)).collect())),
         ("theater", s(theater)),
+        ("mission_file", s(mission_file)),
         (
             "clock_ms",
             clock_ms.map_or(Lv::Nil, |c| list(vec![s(&c.to_string())])),
@@ -3591,13 +3803,19 @@ fn enc_record(v: &CampaignRecord) -> Lv {
     ])
 }
 
+/// A campaign record, as schema 5 writes it or as schema 4 did: a record
+/// listing `theaters` is read through [`record_v5`], so a campaign not yet
+/// migrated lists with its first theater and no mission file.
 fn dec_record(v: &Lv) -> Result<CampaignRecord, DiskError> {
+    let migrated;
+    let v = match v {
+        Lv::Table(pairs) if pairs.iter().any(|(k, _)| *k == s("theaters")) => {
+            migrated = Lv::Table(record_v5(pairs.clone()));
+            &migrated
+        }
+        v => v,
+    };
     let r = Rd(v);
-    let theaters = r
-        .list("theaters")?
-        .into_iter()
-        .map(|x| Rd(&t(vec![("x", x.clone())])).s("x"))
-        .collect::<Result<_, _>>()?;
     let clock_ms = match r.list("clock_ms")?.as_slice() {
         [] => None,
         [c] => Some(
@@ -3629,8 +3847,8 @@ fn dec_record(v: &Lv) -> Result<CampaignRecord, DiskError> {
     Ok(CampaignRecord {
         name: r.s("name")?,
         state: dec_campaign_state(&r.s("state")?)?,
-        theaters,
         theater: r.s("theater")?,
+        mission_file: r.s("mission_file")?,
         clock_ms,
         created_ms: r.u("created_ms")?,
         component_schemas,
@@ -4072,6 +4290,7 @@ fn dec_layer(name: &str, v: &Lv) -> Result<Layer, DiskError> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{BOOTS_KEPT, RECORDS_MAX};
     use super::*;
 
     /// The golden file of the store's row encodings (spec/persistence.md,
@@ -4379,6 +4598,7 @@ mod tests {
             agent_boot: boot,
             mission_gen: 1,
             theater: "Caucasus".into(),
+            ..Loaded::default()
         };
         s.set_loaded(loaded(7));
         let a = put_item(&mut s, "a", "");
@@ -4460,10 +4680,11 @@ mod tests {
         assert_eq!(schema_of(&path).expect("schema"), SCHEMA);
     }
 
-    /// A schema 3 file migrates to schema 4 with every table as it was: the
-    /// step changes none (no table holds a player key).
+    /// A schema 3 file migrates with every table as it was: step 4 changes
+    /// none (no table holds a player key) and step 5 makes the tables a
+    /// schema 5 file holds.
     #[test]
-    fn a_schema_3_file_migrates_to_schema_4_and_keeps_its_tables() {
+    fn a_schema_3_file_migrates_to_the_current_schema_and_keeps_its_tables() {
         let d = tempfile::tempdir().expect("dir");
         let path = d.path().join("store.sqlite");
         let mut s = Store::new(CampaignId(7), 10);
@@ -4489,8 +4710,7 @@ mod tests {
             .expect("schema 3");
         assert_eq!(schema_of(&path).expect("schema"), 3);
         let s = Store::open(&path, 10).expect("migrated");
-        assert_eq!(schema_of(&path).expect("schema"), 4);
-        assert_eq!(SCHEMA, 4);
+        assert_eq!(schema_of(&path).expect("schema"), SCHEMA);
         drop(s);
         assert_eq!(tables(&path), before);
     }
@@ -4848,7 +5068,8 @@ mod tests {
             (
                 "world.owed_load".to_owned(),
                 encode(&enc_owed_load(&OwedLoad {
-                    path: "Z:\\m\\shells\\9.a.miz".into(),
+                    path: "Z:\\m\\.nanoprobe\\b\\c.miz".into(),
+                    copy: b'b',
                     cmd: Some((3, 7)),
                     start_ms: Some(1_700_000_000_000),
                 })),
@@ -4979,6 +5200,14 @@ mod tests {
                 encode(&enc_layer(&golden_layer(Some(20)))),
             ),
             ("dcs_issue".to_owned(), encode(&enc_issue(&golden_issue()))),
+            // The server store's row of the play copy DCS may hold.
+            (
+                "play_copy".to_owned(),
+                encode(&crate::server::enc_play_copy(crate::server::PlayCopy {
+                    copy: b'b',
+                    campaign: 7,
+                })),
+            ),
             (
                 "world.played".to_owned(),
                 encode(&t(vec![
@@ -4992,7 +5221,6 @@ mod tests {
                 encode(&t(enc_world_mission(
                     Some(-5),
                     &Some(t(vec![
-                        ("theater", super::s("Caucasus")),
                         ("start_ms", super::s("1700000000000")),
                         (
                             "weather",
@@ -5008,8 +5236,65 @@ mod tests {
                         ),
                     ])),
                     Some((11, 2, 1.5)),
-                    Some(b'b'),
+                    Some(1_700_000_100_000),
                 ))),
+            ),
+            // The record of the loaded mission, with the file name DCS
+            // reports and whether the sidecar's load began it.
+            (
+                "world.loaded".to_owned(),
+                encode(&enc_loaded(&Loaded {
+                    agent_boot: 11,
+                    mission_gen: 2,
+                    theater: "Caucasus".into(),
+                    mission: "c.miz".into(),
+                    by_load: true,
+                })),
+            ),
+            // The loads of the campaign's mission and the generations that
+            // counted as it.
+            (
+                "world.loads".to_owned(),
+                encode(&t(enc_world_loads(
+                    &[
+                        LoadRecord {
+                            agent_boot: 11,
+                            sent_gen: Some(1),
+                            began_gen: Some(2),
+                            start_ms: Some(1_466_496_000_000),
+                            outcome: Some(LoadOutcome::Applied),
+                        },
+                        LoadRecord {
+                            agent_boot: 11,
+                            sent_gen: Some(2),
+                            began_gen: None,
+                            start_ms: None,
+                            outcome: Some(LoadOutcome::Failed("no LOADING within 60 s".into())),
+                        },
+                        LoadRecord {
+                            agent_boot: 12,
+                            sent_gen: None,
+                            began_gen: None,
+                            start_ms: None,
+                            outcome: None,
+                        },
+                    ],
+                    &[(11, 2), (12, 1)],
+                ))),
+            ),
+            // The last known owner and inventory of an airbase.
+            (
+                "airbase".to_owned(),
+                encode(&enc_airbase(&AirbaseLast {
+                    coalition: Some(2),
+                    stock: Some(Stock {
+                        weapon: BTreeMap::from([("weapons.bombs.Mk_82".to_owned(), 12.0)]),
+                        aircraft: BTreeMap::from([("UH-1H".to_owned(), 4.0)]),
+                        liquids: BTreeMap::from([(0, 5000.0)]),
+                    }),
+                    agent_boot: 11,
+                    mission_gen: 2,
+                })),
             ),
         ];
         for (i, e) in s.entries().iter().enumerate() {
@@ -5120,6 +5405,7 @@ mod tests {
             agent_boot: 88,
             mission_gen: 3,
             theater: "Caucasus".into(),
+            ..Default::default()
         });
         let c = s.checkpoint(2, Vec::new()).expect("checkpoint");
         assert_eq!((c.agent_boot, c.mission_gen), (88, 3));
@@ -5198,6 +5484,7 @@ mod tests {
             agent_boot: 4,
             mission_gen: 2,
             theater: "Caucasus".into(),
+            ..Default::default()
         });
         assert!(!s.spawn_behind(id));
         s.bump_spec(id).expect("bump");
@@ -5299,7 +5586,10 @@ mod tests {
             .collect();
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../spec/persistence.golden");
         if std::env::var_os("NANOPROBE_BLESS").is_some() {
-            let others: String = GOLDEN
+            // The file as it is now: the other test's lines may have changed
+            // since this one was compiled.
+            let now = std::fs::read_to_string(path).expect("read the golden file");
+            let others: String = now
                 .lines()
                 .filter(|l| !l.starts_with("store."))
                 .map(|l| format!("{l}\n"))
@@ -5354,8 +5644,8 @@ mod tests {
         CampaignRecord {
             name: "a".into(),
             state: CampaignState::Active,
-            theaters: vec!["Caucasus".into()],
             theater: "Caucasus".into(),
+            mission_file: "Caucasus.miz".into(),
             clock_ms: None,
             created_ms: 1,
             component_schemas: BTreeMap::new(),
@@ -5553,52 +5843,304 @@ mod tests {
     }
 
     #[test]
-    fn templates_next_mission_and_start_survive_a_reopen() {
+    fn the_last_good_copy_next_mission_and_start_survive_a_reopen() {
         let d = tempfile::tempdir().expect("dir");
         let p = d.path().join("store.sqlite");
         let mut s = Store::create_on_disk(&p, CampaignId(7), record(), 10).expect("create");
-        assert_eq!(template_of(&p, "Caucasus").expect("read"), None);
-        s.set_template("Caucasus", Some(b"miz".to_vec()));
-        s.set_template("Syria", Some(b"other".to_vec()));
+        assert_eq!(last_good_of(&p).expect("read"), None);
+        let copy = LastGood::new(b"miz".to_vec(), 1_700_000_000_000);
+        assert_eq!(copy.sha256[0], 0x93, "the SHA-256 of the bytes");
+        s.set_last_good(Some(copy.clone()));
         let next = Lv::Table(vec![(
-            Lv::String(b"theater".to_vec()),
-            Lv::String(b"Syria".to_vec()),
+            Lv::String(b"start_ms".to_vec()),
+            Lv::String(b"5".to_vec()),
         )]);
         s.set_next_mission(Some(next.clone()));
         s.set_mission_start_ms(Some(-5));
+        s.set_clock_reached_ms(Some(1_700_000_050_000));
         s.commit().expect("commit");
-        s.set_template("Syria", None);
+        assert_eq!(last_good_of(&p).expect("read"), Some(copy.clone()));
+        let newer = LastGood::new(b"newer".to_vec(), 1_700_000_100_000);
+        s.set_last_good(Some(newer.clone()));
         s.commit().expect("commit");
-        assert_eq!(
-            template_of(&p, "Caucasus").expect("read"),
-            Some(b"miz".to_vec())
-        );
-        assert_eq!(template_of(&p, "Syria").expect("read"), None);
+        assert_eq!(last_good_of(&p).expect("read"), Some(newer.clone()));
         drop(s);
-        let s = Store::open(&p, 10).expect("open");
-        assert_eq!(s.template("Caucasus"), Some(&b"miz"[..]));
-        assert_eq!(s.template_theaters().collect::<Vec<_>>(), ["Caucasus"]);
+        let mut s = Store::open(&p, 10).expect("open");
+        assert_eq!(s.last_good(), Some(&newer));
         assert_eq!(s.next_mission(), Some(&next));
         assert_eq!(s.mission_start_ms(), Some(-5));
+        assert_eq!(s.clock_reached_ms(), Some(1_700_000_050_000));
+        s.set_last_good(None);
+        s.commit().expect("commit");
+        assert_eq!(last_good_of(&p).expect("read"), None);
     }
 
     #[test]
-    fn a_store_without_the_template_table_opens_and_gains_it() {
+    fn the_clock_of_the_record_is_set_by_a_play_copy_build() {
         let d = tempfile::tempdir().expect("dir");
         let p = d.path().join("store.sqlite");
-        drop(Store::create_on_disk(&p, CampaignId(7), record(), 10).expect("create"));
-        Connection::open(&p)
-            .expect("conn")
-            .execute_batch("DROP TABLE template")
-            .expect("drop");
-        assert_eq!(template_of(&p, "Caucasus").expect("no table"), None);
-        let mut s = Store::open(&p, 10).expect("open");
-        s.set_template("Caucasus", Some(b"miz".to_vec()));
+        let mut s = Store::create_on_disk(&p, CampaignId(7), record(), 10).expect("create");
+        assert!(s.set_record_clock(1_700_000_000_000));
+        assert!(!s.set_record_clock(1_700_000_000_000), "no change");
         s.commit().expect("commit");
-        assert_eq!(
-            template_of(&p, "Caucasus").expect("read"),
-            Some(b"miz".to_vec())
+        let (_, _, r) = record_of(&p).expect("record");
+        assert_eq!(r.clock_ms, Some(1_700_000_000_000));
+    }
+
+    #[test]
+    fn airbases_are_written_at_a_checkpoint_and_read_back() {
+        let d = tempfile::tempdir().expect("dir");
+        let p = d.path().join("store.sqlite");
+        let mut s = Store::create_on_disk(&p, CampaignId(7), record(), 10).expect("create");
+        let batumi = AirbaseLast {
+            coalition: Some(2),
+            stock: Some(Stock {
+                weapon: BTreeMap::from([("w".to_owned(), 3.0)]),
+                aircraft: BTreeMap::new(),
+                liquids: BTreeMap::from([(0, 100.0)]),
+            }),
+            agent_boot: 5,
+            mission_gen: 2,
+        };
+        let neutral = AirbaseLast {
+            coalition: Some(0),
+            stock: Some(Stock::default()),
+            agent_boot: 5,
+            mission_gen: 2,
+        };
+        s.set_airbase_last("Batumi", Some(batumi.clone()));
+        s.set_airbase_last("Kobuleti", Some(neutral.clone()));
+        s.set_airbase_last("Anapa", Some(AirbaseLast::default()));
+        s.commit().expect("commit");
+        let rows = |p: &Path| -> i64 {
+            Connection::open(p)
+                .expect("conn")
+                .query_row("SELECT count(*) FROM airbase", [], |r| r.get(0))
+                .expect("count")
+        };
+        assert_eq!(rows(&p), 0, "a commit is not a checkpoint");
+        s.checkpoint(10, Vec::new()).expect("checkpoint");
+        assert_eq!(rows(&p), 3);
+        s.set_airbase_last("Anapa", None);
+        s.checkpoint(11, Vec::new()).expect("checkpoint");
+        // A forgotten airbase moves no revision and is written all the same.
+        s.set_airbase_last(
+            "Batumi",
+            Some(AirbaseLast {
+                coalition: Some(1),
+                ..batumi.clone()
+            }),
         );
+        s.commit().expect("commit");
+        s.checkpoint(12, Vec::new()).expect("checkpoint");
+        drop(s);
+        let s = Store::open(&p, 10).expect("open");
+        let got: Vec<(&str, &AirbaseLast)> = s.airbases_last().collect();
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(s.airbase_last("Kobuleti"), Some(&neutral));
+        assert_eq!(s.airbase_last("Batumi").map(|a| a.coalition), Some(Some(1)));
+        assert_eq!(s.airbase_last("Anapa"), None);
+    }
+
+    #[test]
+    fn load_and_generation_records_survive_a_reopen_and_stay_bounded() {
+        let d = tempfile::tempdir().expect("dir");
+        let p = d.path().join("store.sqlite");
+        let mut s = Store::create_on_disk(&p, CampaignId(7), record(), 10).expect("create");
+        s.add_load(LoadRecord {
+            agent_boot: 3,
+            sent_gen: Some(1),
+            began_gen: None,
+            start_ms: None,
+            outcome: None,
+        });
+        assert!(s.update_last_load(|l| {
+            l.began_gen = Some(2);
+            l.outcome = Some(LoadOutcome::Applied);
+        }));
+        s.add_load(LoadRecord {
+            agent_boot: 3,
+            sent_gen: None,
+            began_gen: None,
+            start_ms: None,
+            outcome: Some(LoadOutcome::Failed("write refused".into())),
+        });
+        s.add_generation(3, 2);
+        s.add_generation(3, 2);
+        s.add_generation(3, 3);
+        s.set_owed_load(Some(OwedLoad {
+            path: "Z:\\m\\.nanoprobe\\a\\c.miz".into(),
+            copy: b'a',
+            cmd: Some((1, 2)),
+            start_ms: Some(9),
+        }));
+        s.set_loaded(Loaded {
+            agent_boot: 3,
+            mission_gen: 2,
+            theater: "Caucasus".into(),
+            mission: "c.miz".into(),
+            by_load: true,
+        });
+        s.commit().expect("commit");
+        drop(s);
+        let mut s = Store::open(&p, 10).expect("open");
+        assert_eq!(s.loads().len(), 2);
+        assert_eq!(s.loads()[0].outcome, Some(LoadOutcome::Applied));
+        assert_eq!(s.loads()[0].began_gen, Some(2));
+        assert_eq!(s.loads_of_boot(3).count(), 2);
+        assert_eq!(s.generations(), [(3, 2), (3, 3)]);
+        assert!(s.is_campaign_generation(3, 3) && !s.is_campaign_generation(4, 3));
+        let owed = s.owed_load().expect("owed");
+        assert_eq!((owed.copy, owed.cmd), (b'a', Some((1, 2))));
+        let l = s.loaded().expect("loaded");
+        assert_eq!((l.mission.as_str(), l.by_load), ("c.miz", true));
+        // Only the newest boots are kept.
+        for boot in 4..=9 {
+            s.add_load(LoadRecord {
+                agent_boot: boot,
+                sent_gen: Some(1),
+                began_gen: Some(2),
+                start_ms: None,
+                outcome: Some(LoadOutcome::Applied),
+            });
+            s.add_generation(boot, 2);
+        }
+        let boots: Vec<u64> = s.loads().iter().map(|l| l.agent_boot).collect();
+        assert_eq!(boots, [6, 7, 8, 9]);
+        assert_eq!(s.generations().len(), BOOTS_KEPT);
+        // A boot that loads without end cannot grow the record without bound.
+        for g in 0..(RECORDS_MAX as u32 + 10) {
+            s.add_generation(9, 10 + g);
+        }
+        assert_eq!(s.generations().len(), RECORDS_MAX);
+        assert!(s.is_campaign_generation(9, 10 + RECORDS_MAX as u32 + 9));
+    }
+
+    /// A schema 4 store: templates and a record that lists theaters. It
+    /// migrates to schema 5 keeping its state, names no mission file, loses
+    /// the old shell slot and its owed load, and drops `template`.
+    #[test]
+    fn a_schema_4_store_migrates_to_schema_5() {
+        let d = tempfile::tempdir().expect("dir");
+        let p = d.path().join("store.sqlite");
+        let mut st = Store::create_on_disk(&p, CampaignId(7), record(), 10).expect("create");
+        st.close().expect("close");
+        drop(st);
+        {
+            let conn = connect(&p).expect("conn");
+            conn.execute_batch(
+                "DROP TABLE mission_source; DROP TABLE airbase;
+                 CREATE TABLE template (theater TEXT PRIMARY KEY, body BLOB NOT NULL);
+                 INSERT INTO template (theater, body) VALUES ('Caucasus', x'6d697a');",
+            )
+            .expect("schema 4 tables");
+            let old = |key: &str, extra: Vec<(&str, Lv)>, drop: &[&str]| {
+                let Lv::Table(mut pairs) = get_meta(&conn, key).expect("meta") else {
+                    panic!("not a table");
+                };
+                pairs.retain(|(k, _)| !drop.iter().any(|d| *k == s(d)));
+                pairs.extend(extra.into_iter().map(|(k, v)| (s(k), v)));
+                conn.execute(
+                    "UPDATE meta SET value = ?2 WHERE key = ?1",
+                    params![key, encode(&Lv::Table(pairs))],
+                )
+                .expect("update");
+            };
+            old(
+                "campaign",
+                vec![
+                    ("theaters", list(vec![s("Caucasus"), s("Syria")])),
+                    ("theater", s("Syria")),
+                ],
+                &["theater", "mission_file"],
+            );
+            old(
+                "world",
+                vec![
+                    ("shell_slot", s("b")),
+                    ("owed_load", t(vec![("path", s("Z:\\m\\shells\\7.a.miz"))])),
+                    ("mission_start_ms", s("1700000000000")),
+                ],
+                &[],
+            );
+            conn.execute(
+                "UPDATE meta SET value = ?1 WHERE key = 'schema'",
+                params![encode(&Lv::Number(4.0))],
+            )
+            .expect("schema 4");
+        }
+        // Listing reads the record without migrating: the first theater, no
+        // mission file.
+        let (_, schema, r) = record_of(&p).expect("record");
+        assert_eq!(schema, 4);
+        assert_eq!(
+            (r.theater.as_str(), r.mission_file.as_str()),
+            ("Caucasus", "")
+        );
+        assert_eq!(r.state, CampaignState::Active);
+        let st = Store::open(&p, 10).expect("migrated");
+        assert_eq!(schema_of(&p).expect("schema"), 5);
+        let r = st.record().expect("record");
+        assert_eq!(r.state, CampaignState::Active);
+        assert_eq!(
+            (r.theater.as_str(), r.mission_file.as_str()),
+            ("Caucasus", "")
+        );
+        assert_eq!(r.name, "a");
+        assert!(
+            st.owed_load().is_none(),
+            "a load owed to no file is dropped"
+        );
+        assert_eq!(st.mission_start_ms(), Some(1_700_000_000_000));
+        assert!(st.last_good().is_none() && st.airbases_last().next().is_none());
+        drop(st);
+        let conn = connect(&p).expect("conn");
+        let tables: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .expect("prepare")
+            .query_map([], |r| r.get(0))
+            .expect("query")
+            .map(Result::unwrap)
+            .collect();
+        assert!(!tables.contains(&"template".to_owned()), "{tables:?}");
+        for t in ["mission_source", "airbase"] {
+            assert!(tables.contains(&t.to_owned()), "{t} in {tables:?}");
+        }
+        let world = get_meta(&conn, "world").expect("world");
+        assert!(matches!(Rd(&world).get("shell_slot"), Lv::Nil));
+        // The record writes back in the schema 5 layout.
+        let record = get_meta(&conn, "campaign").expect("campaign");
+        assert!(matches!(Rd(&record).get("theaters"), Lv::Nil));
+    }
+
+    #[test]
+    fn a_restore_clears_the_load_records_and_the_running_start() {
+        let d = tempfile::tempdir().expect("dir");
+        let p = d.path().join("store.sqlite");
+        let mut s = Store::create_on_disk(&p, CampaignId(7), record(), 10).expect("create");
+        s.add_load(LoadRecord {
+            agent_boot: 3,
+            sent_gen: Some(1),
+            began_gen: Some(2),
+            start_ms: None,
+            outcome: Some(LoadOutcome::Applied),
+        });
+        s.add_generation(3, 2);
+        s.set_mission_start_ms(Some(5));
+        s.set_clock_reached_ms(Some(6));
+        s.set_owed_load(Some(OwedLoad {
+            path: "p".into(),
+            copy: b'a',
+            cmd: None,
+            start_ms: None,
+        }));
+        s.close().expect("close");
+        drop(s);
+        rebase_world(&p, 1, 1).expect("rebase");
+        let s = Store::open(&p, 10).expect("open");
+        assert!(s.loads().is_empty() && s.generations().is_empty());
+        assert!(s.owed_load().is_none() && s.mission_start_ms().is_none());
+        assert_eq!(s.clock_reached_ms(), None);
     }
 
     fn command(seq: u64) -> Entry {

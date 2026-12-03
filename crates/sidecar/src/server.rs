@@ -22,7 +22,7 @@ pub const LOCK: &str = "lock";
 pub const PLAYERS_JSON: &str = "players.json";
 
 /// The schema version of the server store.
-pub const SCHEMA: u32 = 2;
+pub const SCHEMA: u32 = 3;
 
 const STORE: &str = "store.sqlite";
 
@@ -34,11 +34,26 @@ CREATE TABLE idempotency (key TEXT PRIMARY KEY, at_ms INTEGER NOT NULL, campaign
 CREATE TABLE extension (name TEXT PRIMARY KEY, body BLOB NOT NULL);
 CREATE TABLE deleted_campaign (id INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL);
 CREATE TABLE dcs_issue (boot INTEGER PRIMARY KEY, next INTEGER NOT NULL);
+CREATE TABLE play_copy (name TEXT PRIMARY KEY, body BLOB NOT NULL);
 ";
 
 /// The `dcs_issue` table alone, made at open in a file written before it.
 const DCS_ISSUE: &str =
     "CREATE TABLE IF NOT EXISTS dcs_issue (boot INTEGER PRIMARY KEY, next INTEGER NOT NULL);";
+
+/// The `play_copy` table alone, from schema 3.
+const PLAY_COPY: &str =
+    "CREATE TABLE IF NOT EXISTS play_copy (name TEXT PRIMARY KEY, body BLOB NOT NULL);";
+
+/// The play copy DCS may hold for a mission file name, and the campaign that
+/// wrote it (spec/persistence.md, "Writing a play copy").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlayCopy {
+    /// The copy, `b'a'` or `b'b'`.
+    pub copy: u8,
+    /// The campaign that wrote it.
+    pub campaign: u64,
+}
 
 /// One migration step of the server store, as a campaign store's.
 #[derive(Clone, Copy)]
@@ -50,7 +65,16 @@ pub struct Migration {
 }
 
 /// The steps of this sidecar, oldest first.
-pub const MIGRATIONS: &[Migration] = &[Migration { to: 2, run: step_2 }];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration { to: 2, run: step_2 },
+    Migration { to: 3, run: step_3 },
+];
+
+/// Schema 3: the `play_copy` table, empty (spec/persistence.md, "The server
+/// store").
+fn step_3(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(PLAY_COPY)
+}
 
 /// Schema 2: players are named by their ucid (spec/persistence.md, "The
 /// server store"). `player` is keyed by the ucid its rows already held,
@@ -119,6 +143,17 @@ pub struct ServerStore {
     written_epoch: u64,
 }
 
+/// The body of a `play_copy` row (spec/persistence.md, "The server store").
+pub(crate) fn enc_play_copy(held: PlayCopy) -> Lv {
+    Lv::Table(vec![
+        (Lv::String(b"copy".to_vec()), Lv::String(vec![held.copy])),
+        (
+            Lv::String(b"campaign".to_vec()),
+            Lv::String(held.campaign.to_string().into_bytes()),
+        ),
+    ])
+}
+
 fn enc(v: &Lv) -> Result<Vec<u8>, DiskError> {
     check_lv(v).map_err(DiskError::TooLarge)?;
     let mut w = Writer::new();
@@ -165,6 +200,60 @@ fn schema_of(conn: &Connection) -> Result<u32, DiskError> {
         }
         _ => Err(DiskError::Corrupt("server schema version".into())),
     }
+}
+
+/// The play copy record of the mission file `name`, read through a
+/// read-only connection to the server store in `store_dir`: nothing is
+/// created, migrated or marked open. `None` when there is no server store,
+/// or it is older than the table. A store that cannot be read is an error.
+pub fn read_play_copy(store_dir: &Path, name: &str) -> Result<Option<PlayCopy>, DiskError> {
+    let path = store_dir.join(FOLDER).join(STORE);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let conn = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let found = schema_of(&conn)?;
+    if found > SCHEMA {
+        return Err(DiskError::Newer {
+            found,
+            known: SCHEMA,
+        });
+    }
+    if found < 3 {
+        return Ok(None);
+    }
+    play_copy_in(&conn, name)
+}
+
+fn play_copy_in(conn: &Connection, name: &str) -> Result<Option<PlayCopy>, DiskError> {
+    let body: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT body FROM play_copy WHERE name = ?1",
+            [name.to_ascii_lowercase()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(body) = body else {
+        return Ok(None);
+    };
+    let bad = || DiskError::Corrupt(format!("server play_copy {name}"));
+    let Lv::Table(pairs) = dec(&body)? else {
+        return Err(bad());
+    };
+    let get = |k: &str| {
+        pairs
+            .iter()
+            .find(|(key, _)| matches!(key, Lv::String(b) if b.as_slice() == k.as_bytes()))
+            .map(|(_, v)| v.clone())
+    };
+    let copy = match get("copy") {
+        Some(Lv::String(b)) if b.as_slice() == b"a" || b.as_slice() == b"b" => b[0],
+        _ => return Err(bad()),
+    };
+    Ok(Some(PlayCopy {
+        copy,
+        campaign: u_of(get("campaign"), "play_copy campaign")?,
+    }))
 }
 
 fn connect(path: &Path) -> Result<Connection, DiskError> {
@@ -240,6 +329,7 @@ impl ServerStore {
             tx.commit()?;
         }
         conn.execute_batch(DCS_ISSUE)?;
+        conn.execute_batch(PLAY_COPY)?;
         let epoch = u_of(get_meta(&conn, "epoch")?, "epoch")?;
         put_meta(&conn, "open", &Lv::Bool(true))?;
         Ok(ServerStore {
@@ -502,6 +592,21 @@ impl ServerStore {
         Ok(())
     }
 
+    /// The play copy DCS may hold for the mission file `name`, if one was
+    /// written.
+    pub fn play_copy(&self, name: &str) -> Result<Option<PlayCopy>, DiskError> {
+        play_copy_in(&self.conn, name)
+    }
+
+    /// Record the play copy DCS may hold for the mission file `name`.
+    pub fn set_play_copy(&self, name: &str, held: PlayCopy) -> Result<(), DiskError> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO play_copy (name, body) VALUES (?1, ?2)",
+            params![name.to_ascii_lowercase(), enc(&enc_play_copy(held))?],
+        )?;
+        Ok(())
+    }
+
     /// Server-scoped extension data by name.
     pub fn extension(&self, name: &str) -> Result<Option<Vec<u8>>, DiskError> {
         Ok(self
@@ -754,6 +859,72 @@ mod tests {
     }
 
     #[test]
+    fn the_play_copy_of_a_file_name_is_kept_and_replaced() {
+        let d = tempfile::tempdir().expect("dir");
+        let s = ServerStore::open(d.path(), 1).expect("open");
+        assert_eq!(s.play_copy("c.miz").unwrap(), None);
+        let held = PlayCopy {
+            copy: b'a',
+            campaign: 1_763_000_000_000,
+        };
+        s.set_play_copy("c.miz", held).unwrap();
+        s.set_play_copy(
+            "other.miz",
+            PlayCopy {
+                copy: b'b',
+                campaign: 5,
+            },
+        )
+        .unwrap();
+        assert_eq!(s.play_copy("c.miz").unwrap(), Some(held));
+        let moved = PlayCopy {
+            copy: b'b',
+            campaign: 7,
+        };
+        s.set_play_copy("c.miz", moved).unwrap();
+        // The key ignores case: names that differ only in case are one file.
+        assert_eq!(s.play_copy("C.MIZ").unwrap(), Some(moved));
+        drop(s);
+        let s = ServerStore::open(d.path(), 2).expect("reopen");
+        assert_eq!(s.play_copy("c.miz").unwrap(), Some(moved));
+        assert_eq!(
+            s.play_copy("other.miz").unwrap().map(|p| p.copy),
+            Some(b'b')
+        );
+    }
+
+    /// A schema 2 file gains the `play_copy` table at its migration, after a
+    /// backup, and keeps its rows.
+    #[test]
+    fn a_schema_2_store_gains_the_play_copy_table() {
+        let d = tempfile::tempdir().expect("dir");
+        let mut s = ServerStore::open(d.path(), 1).expect("open");
+        s.raise_epoch(6);
+        s.put_player("u1").unwrap();
+        s.close().expect("close");
+        drop(s);
+        {
+            let conn = connect(&d.path().join(FOLDER).join(STORE)).expect("conn");
+            conn.execute_batch("DROP TABLE play_copy").expect("drop");
+            put_meta(&conn, "schema", &Lv::Number(2.0)).expect("schema 2");
+        }
+        let s = ServerStore::open(d.path(), 2).expect("migrated");
+        assert_eq!(schema_of(&s.conn).expect("schema"), SCHEMA);
+        assert_eq!(s.epoch(), 6);
+        assert_eq!(s.players().unwrap(), vec!["u1".to_owned()]);
+        assert_eq!(s.play_copy("c.miz").unwrap(), None);
+        let held = PlayCopy {
+            copy: b'b',
+            campaign: 2,
+        };
+        s.set_play_copy("c.miz", held).unwrap();
+        assert_eq!(s.play_copy("c.miz").unwrap(), Some(held));
+        let b = s.backup_folder(7).list().expect("backups");
+        assert_eq!(b.len(), 1);
+        assert_eq!((b[0].schema, b[0].reason), (2, BackupReason::PreMigration));
+    }
+
+    #[test]
     fn a_migration_backs_up_the_server_store_first() {
         fn step(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             tx.execute_batch("CREATE TABLE later (x);")
@@ -763,7 +934,14 @@ mod tests {
         s.raise_epoch(4);
         s.close().expect("close");
         drop(s);
-        let steps = [MIGRATIONS[0], Migration { to: 3, run: step }];
+        let steps = [
+            MIGRATIONS[0],
+            MIGRATIONS[1],
+            Migration {
+                to: SCHEMA + 1,
+                run: step,
+            },
+        ];
         let s = ServerStore::open_with(d.path(), 2, &steps).expect("migrate");
         assert_eq!(s.epoch(), 4);
         let b = s.backup_folder(7).list().expect("backups");
@@ -775,7 +953,7 @@ mod tests {
         drop(s);
         assert!(matches!(
             ServerStore::open(d.path(), 3),
-            Err(DiskError::Newer { found: 3, known: 2 })
+            Err(DiskError::Newer { found: 4, known: 3 })
         ));
     }
 }

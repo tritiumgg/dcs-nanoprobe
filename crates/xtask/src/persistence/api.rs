@@ -211,26 +211,26 @@ impl<'r> Api<'r> {
         })
     }
 
-    pub fn create(&mut self, name: &str, theater: &str) -> Result<pb::Campaign, String> {
-        self.create_as(name, theater, true)
+    pub fn create(&mut self, name: &str, file: &str) -> Result<pb::Campaign, String> {
+        self.create_as(name, file, true)
     }
 
-    /// Create a campaign and leave it inactive; its ID.
-    pub fn create_inactive(&mut self, name: &str, theater: &str) -> Result<u64, String> {
-        Ok(self.create_as(name, theater, false)?.id)
+    /// Create a campaign on the mission file `file` and leave it inactive;
+    /// its ID.
+    pub fn create_inactive(&mut self, name: &str, file: &str) -> Result<u64, String> {
+        Ok(self.create_as(name, file, false)?.id)
     }
 
     fn create_as(
         &mut self,
         name: &str,
-        theater: &str,
+        file: &str,
         activate: bool,
     ) -> Result<pb::Campaign, String> {
         let req = pb::CreateCampaignRequest {
             lease: self.lease.clone(),
             name: name.into(),
-            theaters: vec![theater.into()],
-            first_theater: theater.into(),
+            mission_file: file.into(),
             clock: None,
             activate,
             idempotency: self.key("create"),

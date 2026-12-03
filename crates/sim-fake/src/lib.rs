@@ -114,6 +114,9 @@ pub struct Config {
     pub step_m: f64,
     /// The first agent boot; each restart adds one.
     pub first_boot: u64,
+    /// The file name of the mission a DCS process starts with, as the
+    /// server's own settings name it.
+    pub boot_mission: String,
     /// The longest a death event comes after a kill, in model seconds. 0
     /// sends it at once, with the row's `DEAD`. Otherwise each kill draws a
     /// delay from 0 to this, from `death_seed`.
@@ -150,6 +153,7 @@ impl Default for Config {
             load_delay_frames: 0,
             step_m: 100.0,
             first_boot: 0x1000,
+            boot_mission: "shell.miz".into(),
             death_delay_max: 0.0,
             death_seed: 0,
             warehouse_every: 5,
@@ -545,6 +549,11 @@ pub struct FakeSim {
     load_after: Option<u32>,
     /// The theater a `MISSION_LOAD` loads; `None` loads the configured one.
     load_theater: Option<String>,
+    /// The file name of the mission that runs, as `LIFECYCLE` reports it.
+    mission_name: String,
+    /// The file name the next load takes: a `MISSION_LOAD`'s, or one a test
+    /// set.
+    next_mission_name: Option<String>,
     cfg: Config,
     ledger: Ledger,
     // The process.
@@ -585,6 +594,8 @@ pub struct FakeSim {
     reflight: BTreeSet<u64>,
     // The link.
     attached: bool,
+    /// The next attach writes no `FRAME` before its `HELLO`.
+    bare_hello: bool,
     sidecar_boot: u64,
     inbound: VecDeque<(u64, u16, Vec<u8>)>,
     /// Commands written and held back until the sidecar's flush: the agent
@@ -757,6 +768,8 @@ impl FakeSim {
         let mut f = FakeSim {
             load_after: None,
             load_theater: None,
+            mission_name: "shell.miz".into(),
+            next_mission_name: Some(cfg.boot_mission.clone()),
             cfg,
             ledger: Ledger::default(),
             alive: true,
@@ -784,6 +797,7 @@ impl FakeSim {
             reflight: BTreeSet::new(),
             applied_order: HashMap::new(),
             attached: false,
+            bare_hello: false,
             sidecar_boot: 0,
             inbound: VecDeque::new(),
             held: VecDeque::new(),
@@ -1832,7 +1846,7 @@ impl FakeSim {
             mission: if self.mission_gen_ == 0 {
                 String::new()
             } else {
-                "shell.miz".into()
+                self.mission_name.clone()
             },
         }));
     }
@@ -1889,6 +1903,19 @@ impl FakeSim {
         self.load_theater = theater;
     }
 
+    /// Load the mission file `name`, as an administrator of the server would
+    /// from the web GUI: a new generation of the configured theater that
+    /// `LIFECYCLE` reports under `name`.
+    pub fn load_mission_named(&mut self, name: &str) {
+        self.next_mission_name = Some(name.to_owned());
+        self.load_mission();
+    }
+
+    /// The file name of the mission that runs.
+    pub fn mission_name(&self) -> &str {
+        &self.mission_name
+    }
+
     /// The load a `MISSION_LOAD` starts.
     fn load_commanded(&mut self) {
         match self.load_theater.clone() {
@@ -1905,6 +1932,9 @@ impl FakeSim {
         self.pending.clear();
         self.burst = false;
         self.theater = theater.to_owned();
+        if let Some(n) = self.next_mission_name.take() {
+            self.mission_name = n;
+        }
         self.mission_gen_ += 1;
         self.groups.clear();
         self.orphans.clear();
@@ -1962,6 +1992,15 @@ impl FakeSim {
         self.ledger = ledger;
         self.bans = bans;
         self.life0_of = life0_of;
+    }
+
+    /// The records queued while no sidecar was attached are lost, and the
+    /// next attach writes no `FRAME` before its `HELLO`, so the first records
+    /// a sidecar reads are the `HELLO` and the `LIFECYCLE` that follows it
+    /// (spec/records.md, "Delivery classes").
+    pub fn drop_queued_records(&mut self) {
+        self.queue.clear();
+        self.bare_hello = true;
     }
 
     /// DCS dies and stays down: nothing runs, nothing is read, and records
@@ -2263,7 +2302,9 @@ impl FakeSim {
             self.write(&input);
         }
         let s = self.stamp();
-        self.frame_record(&s, false);
+        if !std::mem::take(&mut self.bare_hello) {
+            self.frame_record(&s, false);
+        }
         let hello = Hello {
             agent_boot: self.agent_boot,
             sidecar_boot,
@@ -3214,6 +3255,8 @@ impl FakeSim {
                     );
                 }
                 self.ledger.mission_loads.push(path.clone());
+                // DCS runs the file under the name it has, without its folder.
+                self.next_mission_name = path.rsplit(['\\', '/']).next().map(str::to_owned);
                 self.result(&cmd, rc::APPLIED, 0, "", Lv::Nil);
                 // The result is queued, then DCS loads: the fake loads its
                 // one mission, now or after `load_delay_frames`.

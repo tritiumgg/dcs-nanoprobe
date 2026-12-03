@@ -3,7 +3,8 @@
 The hello campaign in Kotlin. It does what `examples/hello-rust` does: take the
 controller lease, create and activate a campaign, put one ground group in it with a
 route, watch the world until the group is live and its lead reaches the route's end,
-then release the lease.
+finish the campaign (a finished campaign releases its mission file, so a second run can
+name it), then release the lease.
 
 The gRPC code is generated from `proto/` at build time by the Gradle protobuf plugin,
 with the grpc-java and grpc-kotlin generators, into `build/`, which git ignores. The
