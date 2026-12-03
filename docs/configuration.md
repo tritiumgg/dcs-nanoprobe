@@ -143,7 +143,7 @@ is caught, but Lua that never returns hangs the server.
 
 `sidecar.toml` sets up the sidecar: how it reaches the agent, where the API listens and
 who may call it, where campaigns are stored and for how long, when DCS counts as hung,
-and where mission templates are. It lives wherever you choose. Start the sidecar with
+and where campaign missions are. It lives wherever you choose. Start the sidecar with
 its path: `nanoprobe-sidecar run --config sidecar.toml`. The sidecar reads it once, at
 start, so a change needs a sidecar restart.
 
@@ -179,8 +179,8 @@ archives hold an example to start from.
 | [`[world] on_lost`](#world-on_lost) | `"report"` | What to do with a group DCS lost |
 | [`[world] destroy_retries`](#world-destroy_retries) | `3` | Destroy attempts before giving up |
 | [`[log] dir`, `level`](#log-dir-and-level) | `logs`, `info` | No effect in this release |
-| [`[missions] dir`, `dcs_dir`](#missions-dir-and-dcs_dir) | empty | The mission folder. **Set this.** |
-| [`[missions] template_dirs`](#missions-template_dirs) | `[]` | Folders a controller may name files in |
+| [`[missions] dir`, `dcs_dir`](#missions-dir-and-dcs_dir) | empty | The mission folder: your campaign missions. **Set this.** |
+| [`[missions] template_dirs`](#missions-template_dirs) | `[]` | Folders a controller may name template, image and sound files in |
 
 ### Settings
 
@@ -421,20 +421,34 @@ output and standard error.
 #### `[missions] dir` and `dcs_dir`
 
 **Does:** names the mission folder twice: `dir` as the sidecar opens it, `dcs_dir` as
-DCS opens it. The folder holds one template per map as `<theater>.miz`, and the
-missions the sidecar writes under `shells/`.
+DCS opens it. The folder holds your mission files, each a `.miz` you save in the Mission
+Editor. `CreateCampaign` names one by its file name. A file name is 1 to 128 bytes of
+`A`-`Z`, `a`-`z`, `0`-`9`, `_`, `-`, `.` and space, ends in `.miz`, and does not start
+with `.`. It must match in case, also on a file system that ignores case. The sidecar
+never writes your files. It writes each campaign's play copies as
+`.nanoprobe/a/<name>` and `.nanoprobe/b/<name>` in the folder, and nothing else there.
+DCS loads a play copy by `dcs_dir` joined to that path. The sidecar refuses to start when
+`dcs_dir` joined to `.nanoprobe/a/` and 128 bytes is over 1,024 bytes, the agent's path
+limit.
 
-**Default:** empty. Activating or reloading a campaign fails while either is empty.
+**Default:** empty. Creating, activating or reloading a campaign fails while either is
+empty, and the load at a DCS start ends as `load_failed`.
 
 **Set them** always. Keep the folder outside the profile's `nanoprobe` folder, such as
-`<profile>/Missions/nanoprobe`, so uninstall does not delete your templates.
-[mission-templates.md](mission-templates.md) explains the templates.
+`<profile>/Missions/nanoprobe`, so uninstall does not delete your missions. DCS's own
+server settings name the mission DCS boots into (LIVE under Wine,
+[results](results/2026-12-02-mission-file-rewrite.md); PRIOR on Windows), and the
+sidecar loads the active campaign's play copy at its first attach. Name a mission no
+campaign names, such as a small lobby mission, because DCS holds the file it runs (LIVE,
+Windows and Wine, [results](results/2026-12-02-mission-file-rewrite.md)). You need not change the settings when campaigns change.
+[campaign-missions.md](campaign-missions.md) explains how to make a campaign's mission.
 
 #### `[missions] template_dirs`
 
-**Does:** lists the folders a controller may name a file in: a campaign's own mission
-template, a group template file, a static template file, a payload preset file, or an
-image or sound file a campaign packs into its missions (`SetMissionFile`).
+**Does:** lists the folders a controller may name a file in: a group template file, a
+static template file, a payload preset file, or an image or sound file a campaign packs
+into its missions (`SetMissionFile`). A campaign's own mission is not named here: it is a
+file in `[missions] dir`.
 Subfolders are allowed. Links that lead outside a listed folder are refused.
 
 **Default:** `[]`, which refuses every path.

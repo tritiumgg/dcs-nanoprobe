@@ -3,7 +3,9 @@
 ## Status
 
 Accepted. Its object and removal rules are superseded by
-[ADR 0045](0045-spawned-farps-are-tracked-statics.md).
+[ADR 0045](0045-spawned-farps-are-tracked-statics.md). Amended by
+[ADR 0057](0057-the-operator-supplies-the-campaign-mission.md): the play copy, not a
+mission shell, carries dynamic spawn.
 
 ## Context
 

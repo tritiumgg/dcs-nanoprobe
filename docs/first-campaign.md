@@ -48,8 +48,9 @@ You need:
 
 - the agent installed and the sidecar running ([install.md](install.md)), with
   `nanoprobe doctor` passing;
-- a Caucasus template, `Caucasus.miz`, in the sidecar's mission folder
-  ([mission-templates.md](mission-templates.md)): the hello's campaign is on Caucasus;
+- a Caucasus mission saved as a `.miz` file in the sidecar's mission folder
+  ([campaign-missions.md](campaign-missions.md)): the hello's campaign is on Caucasus,
+  and the hello's source names the file it creates the campaign on;
 - a server nobody is flying on. Activating a campaign loads the campaign's mission, as a
   mission change does.
 
@@ -84,8 +85,8 @@ nanoprobe watch events
    lease and renews it at a third of its lifetime. Every changing call carries the lease
    and an idempotency key, so a call sent twice is applied once.
 3. **`CreateCampaign`** with `activate`. A campaign is one persistent world with its own
-   store. Activating it writes its mission from the map's template, loads that mission,
-   and suspends the campaign that was active.
+   store. The call names the mission file. Activating the campaign builds a play
+   copy of that file, loads it, and suspends the campaign that was active.
 4. **`SubscribeEvents`** from sequence 0. Events are numbered, so a client that
    reconnects continues where it stopped.
 5. **`PutGroup`.** It describes a ground group, two M-113s, with a route order of one
@@ -112,9 +113,9 @@ one; `ListCampaigns` shows them all.
   each value can be. `GetServerStatus`
   reports the period each sampling tier achieved.
 - **Restarts.** Stop the sidecar while a convoy drives and start it again: the campaign
-  carries on. After a DCS restart the sidecar must be started again too; the groups on
-  the map DCS loaded are then spawned from their stored state, and the campaign's next
-  `Reload` loads its own mission ([spec/persistence.md](../spec/persistence.md),
-  "Restore").
+  carries on. After a DCS restart the sidecar must be running too: at its first attach
+  it loads the active campaign's mission, whatever mission DCS booted, and spawns the
+  groups from their stored state ([spec/persistence.md](../spec/persistence.md),
+  "Sidecar start and stop" and "Restore").
 - **Errors.** [spec/errors.md](../spec/errors.md) lists every error a call can return,
   the roles, and the health verdicts.

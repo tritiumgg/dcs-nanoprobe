@@ -284,7 +284,7 @@ The soak runs on the Wine server only.
 - The API is `v1alpha1` and can change in a way that breaks clients.
 - The API has no TLS. A listener off loopback needs a tokens file and a trusted network.
 - The project ships no mission. Save a template for each map in the Mission Editor
-  ([mission-templates.md](mission-templates.md)).
+  ([mission-templates.md](https://github.com/tritiumgg/dcs-nanoprobe/blob/v0.1.0/docs/mission-templates.md)).
 - The platform does not start or restart DCS. It reports DCS as healthy, hung or gone.
 - The sidecar exits when DCS restarts. Run it under something that starts it again: a
   service manager, or a Windows service or scheduled task. The compose overlay has a

@@ -2,12 +2,12 @@
 
 ## Status
 
-Accepted.
+Accepted. Amended by [ADR 0057](0057-the-operator-supplies-the-campaign-mission.md): its content is set with `UpdateMission` and built into a play copy.
 
 ## Context
 
 A campaign's mission is a shell the sidecar writes from a template before each load
-(spec/persistence.md, "Mission shells"). Controllers need to change more of it than the
+(spec/persistence.md, "The campaign's mission"; ADR 0057 replaced the shells). Controllers need to change more of it than the
 date, time and weather: each coalition's briefing, the sortie name and description,
 briefing images, the coalition selection screen's image, sounds the template's
 triggers play, kneeboard pages, and files a controller plays or shows at run time. The weather was an untyped `Struct` that replaced

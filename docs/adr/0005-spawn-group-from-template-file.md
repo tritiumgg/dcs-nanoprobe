@@ -53,7 +53,7 @@ folder allow-list of [ADR 0006](0006-templates-are-files-copied-at-set-time.md).
   `template`.
 
 Spec: [world](../../spec/world.md), "Group templates". Administrator steps:
-[mission templates](../mission-templates.md).
+[campaign missions](../campaign-missions.md).
 
 Rejected:
 

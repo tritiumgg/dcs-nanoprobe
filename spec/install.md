@@ -52,12 +52,12 @@ previous=<build>
   `install.txt` lists, one per line and relative to `<profile>`, the folders on the
   loader's path that did not exist before the first deploy, and `Config` when install
   created it. The `nanoprobe` folder is the platform's: it goes whole, whenever it was
-  made and with what an administrator put in it, the mission folder
-  `nanoprobe/missions/` and its templates included. Apart from that folder, the profile
-  after undeploy is as it was before the first deploy. Per-map templates kept through
-  an uninstall need a mission folder (`[missions] dir`) in the profile outside
-  `nanoprobe/`; other template files go in a folder that `template_dirs` lists
-  (spec/config.md).
+  made and with what an administrator put in it, a mission folder kept there (such as
+  `nanoprobe/missions/`) with its mission files and play copies included.
+  Apart from that folder, the profile after undeploy is as it was before the first
+  deploy. Campaign missions kept through an uninstall need a mission folder
+  (`[missions] dir`) in the profile outside `nanoprobe/`; template files go in a folder
+  that `template_dirs` lists (spec/config.md).
 - **Install**, the release's `nanoprobe install`, is deploy, then the token (as
   "Development only" describes for deploy), then the `autoexec.cfg` merge. Running it
   again with the same release changes nothing. **Uninstall** is undeploy.
@@ -214,10 +214,10 @@ line per check, marked `ok`, `fail` or `note`, and exits 0 when nothing failed, 
 check failed, and 2 when it has no one profile to check: none found, or, without
 `--profile`, none that holds the loader, or more than one with `--sidecar-config`. Without `--profile`
 it checks every profile found, as install finds them, that holds the loader. It also checks
-the per-map templates in the mission folder: `--missions DIR` names the folder the
+the mission files in the mission folder: `--missions DIR` names the folder the
 sidecar's `[missions] dir` names, as the machine doctor runs on sees it, and defaults to
-`nanoprobe/missions` in the profile. Each `--theater NAME` names a theater whose
-template must be there.
+`Missions/nanoprobe` in the profile. Each `--mission NAME` names a mission file that
+must be there.
 
 `--sidecar-config FILE` names the sidecar's `sidecar.toml` (spec/config.md), for a
 machine that sees the paths in it as the sidecar does: a sidecar that runs as a program
@@ -239,8 +239,8 @@ token.
 | `Logs/dcs.log`, newest start | the newest start has no platform line and began after the loader was written; a platform `ERROR` line | no log; a newest start from before the install; the hook runs another build than `active` |
 | `logs/hook.log` and `logs/shim.log`, newest start | an `error` record; a `capabilities` record with a name absent; no `hook loaded` record of the newest session and no `hook.log.1` | no shim record yet in that start; the start record rotated out; the newest start ran no hook, and the logs are not checked |
 | `autoexec.cfg` | the block is edited or cut short; an assignment after the block, or anywhere without one, sets a list that lacks the needed name | no block; a value doctor cannot read |
-| Per-map templates | the folder holds no `<theater>.miz`, or none for a `--theater`; a template the sidecar cannot write a shell from (spec/persistence.md, "Mission shells"); the mission folder does not read, except when `nanoprobe/missions` is absent and neither `--missions` nor `--theater` is given | a `.miz` whose name is no theater's; no `nanoprobe/missions` in the profile and no `--missions` or `--theater` |
-| `sidecar.toml`, with `--sidecar-config` | the sidecar would refuse to start with the file: the file does not parse, it cannot read the agent's token file or the tokens file, or the listener is off loopback with no tokens file; the token it names is not the profile's; one of `[missions] dir` and `dcs_dir` is set without the other | `[missions] dir` is empty, and the per-map templates are then not checked; `template_dirs` is empty |
+| Mission files | no file for a `--mission`; a `.miz` that is over 16 MiB, whose `mission` or `warehouses` do not parse, that has no `theatre` member, or that places a platform name (the checks of spec/persistence.md, "The last good copy", other than the theater check and the parameter check, which apply only to a campaign); the mission folder does not read, except when `Missions/nanoprobe` is absent and neither `--missions` nor `--mission` is given | the folder holds no `.miz`; a `.miz` whose name `[missions] dir` does not allow (spec/config.md); no `Missions/nanoprobe` in the profile and no `--missions` or `--mission` |
+| `sidecar.toml`, with `--sidecar-config` | the sidecar would refuse to start with the file: the file does not parse, it cannot read the agent's token file or the tokens file, or the listener is off loopback with no tokens file; the token it names is not the profile's; one of `[missions] dir` and `dcs_dir` is set without the other | `[missions] dir` is empty, and the mission files are then not checked; `template_dirs` is empty |
 | Template folders, from `--template-dir` or the file | a folder does not resolve or is not a folder, so the sidecar allows no file in it; on Linux and macOS, every user can write in it | on Linux and macOS, its group can write in it |
 
 A template folder's check reads the folder a symbolic link names, and only that

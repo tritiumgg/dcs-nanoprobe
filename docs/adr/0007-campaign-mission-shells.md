@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Superseded by [ADR 0057](0057-the-operator-supplies-the-campaign-mission.md)
 
 ## Context
 

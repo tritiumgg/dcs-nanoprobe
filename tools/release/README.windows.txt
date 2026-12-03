@@ -33,7 +33,7 @@ Uninstall
 
   Quit DCS and double-click uninstall.cmd. It removes everything install
   added, and the whole "nanoprobe" folder in the profile: copy out any
-  mission template you keep there first. The sidecar's folder stays.
+  mission file you keep there first. The sidecar's folder stays.
 
 The full documents are in this folder: start at docs\install.md, then
 docs\first-campaign.md. Run "nanoprobe.exe help" for every option.

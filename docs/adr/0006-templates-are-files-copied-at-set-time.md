@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted
+Accepted for group, static and payload-preset files and mission files. Superseded for
+mission templates by [ADR 0057](0057-the-operator-supplies-the-campaign-mission.md).
 
 ## Context
 
@@ -41,7 +42,7 @@ campaign's store when the call is made.
 - The copy lives in a row, not in a file beside the store. A write that fails changes
   nothing, and backup, restore and export carry the row with no further code.
 
-Spec: [persistence](../../spec/persistence.md), "Set a template";
+Spec: [persistence](../../spec/persistence.md), "Paths under template_dirs" and "Mission files";
 [config](../../spec/config.md), `[missions] template_dirs`.
 
 Rejected:

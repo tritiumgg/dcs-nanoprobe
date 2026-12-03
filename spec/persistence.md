@@ -569,34 +569,131 @@ What each operation of the Campaign service does to the files:
 
 | Operation | Files |
 |---|---|
-| Create | A new folder with its store (the campaign record, state `suspended`, or `active` when the call activates it, and an empty world) and its events file. A call that activates a campaign whose theater has no template is refused before the folder is made. |
-| Activate | A finished campaign is refused (`FAILED_PRECONDITION`) before anything is opened or migrated. The campaign's shell is written first (see "Mission shells"); a theater with no template, a template that does not parse, a shell that does not render, or an airport the template lacks is refused before anything is created, suspended, opened or sent: the active campaign stays active. A shell that cannot be saved is refused after the active campaign's groups are captured; nothing is suspended, opened or sent. The active campaign, if any, is suspended first. Then the target's store is opened (and migrated), its state set to `active`, and its mission loaded: the load is owed in `meta.world` from the activation's commit, before the call answers, and the `MISSION_LOAD` is sent once the agent is attached and knows the campaign. The commit that folds in its result clears it: `APPLIED` clears it; `NOT_SENT` keeps it owed and it is sent again with the same file; any other outcome is logged and clears it. If the open fails, no campaign is active. Exactly one campaign is active per DCS instance. |
-| Reload | `Reload` on the active campaign. Refused before the capture: no active campaign, an owed load, a theater with no template, a template that does not parse, a shell that does not render, and an airport the template lacks. A shell that cannot be saved is refused after the capture: the groups are captured, and nothing is suspended, opened or sent. So is a `SetNextMission` or `SetCampaignTemplate` that lands during the capture and makes the shell fail. The driver captures every group DCS holds, as Suspend does; then writes the shell for the next mission's theater (the loaded one when it names none; the campaign's own theater when the loaded one is not one of the campaign's, as after a DCS restart into a foreign mission), and commits a checkpoint and the owed load together. The call answers `PENDING`; the load then runs as an activation's does, with the same spawning hold. A theater change is a reload whose shell is on another theater: entities on a theater that is not loaded stay `virtual` and return when it is loaded again. |
+| Create | `CreateCampaign` names the campaign's mission file by its file name in `[missions] dir` ("The campaign's mission"). The sidecar reads the file and checks it ("The last good copy"): a name that is not a plain `.miz` file name, a file that is missing or cannot be read, a file that fails a check, and a file name that a campaign that is not finished names are refused before the folder is made, and so is a call that activates while a load the sidecar sent awaits its generation (spec/errors.md). Then a new folder with its store (the campaign record with its file name and the file's theater, state `suspended`, or `active` when the call activates it, the file's bytes as the last good copy, and an empty world) and its events file. With no clock given, the campaign's clock is the file's date and start time. |
+| Activate | A finished campaign is refused (`FAILED_PRECONDITION`) before anything is opened or migrated, and so is a campaign that names no mission file, as one an older sidecar made, and so is an activation while a load the sidecar sent awaits its generation (in flight, or `APPLIED` with its generation not begun; an owed load not yet sent, one waiting under `copy_held` included, does not refuse it: the suspend clears it). The campaign's play copy is built and written first ("The campaign's mission"), from the target's last good copy, parameters, files and clock, which the build reads from a read copy as in "Reading a campaign that is not open" (migrated if older); a play copy that does not build (with `[missions] dir` or `dcs_dir` empty it does not build, and the message names the key) is refused before anything is created, suspended, opened or sent: the active campaign stays active. A play copy that cannot be written for a reason other than a refused rename (disk full, permission) is refused after the active campaign's groups are captured; nothing is suspended, opened or sent. A refused rename of both copies means something holds them (DCS holds the one it runs) and refuses nothing: the call commits the owed load with the build kept in memory and answers, and the write is tried each second under `copy_held` ("Writing a play copy"). The active campaign, if any, is suspended first. Then the target's store is opened (and migrated), and its state is set to `active` with the clock the build read written into the record, in the same commit as the owed load, and its mission loaded: the load is owed in `meta.world` from the activation's commit, before the call answers, and the `MISSION_LOAD` is sent once the agent is attached and knows the campaign. The commit that folds in its result clears it: `APPLIED` clears it; `NOT_SENT` keeps it owed and it is sent again with the same file; any other outcome is logged and clears it and sets `load_failed`. The store records the load's agent boot when it is sent and its generation when the generation begins ("The load at every DCS start"). The status reason `load_owed` holds until the load's generation begins or the load fails. If the open fails, no campaign is active. Exactly one campaign is active per DCS instance. |
+| Reload | `Reload` on the active campaign. Refused before the capture: no active campaign, `load_owed` holding (a load is owed, in flight, waiting under `copy_held`, or applied with its generation not yet begun), and a play copy that does not build (with `[missions] dir` or `dcs_dir` empty it does not build, and the message names the key). A play copy that cannot be written for a reason other than a refused rename (disk full, permission) is refused after the capture: the groups are captured, and nothing is suspended, opened or sent. A build that an `UpdateMission` landing during the capture makes fail is refused the same way, after the capture. A refused rename of both copies means something holds them (DCS holds the one it runs) and refuses nothing: the call commits the checkpoint and the owed load with the build kept in memory, and the write is tried each second under `copy_held` ("Writing a play copy"). The driver captures every group DCS holds, as Suspend does; then builds and writes the play copy, and commits a checkpoint and the owed load together. The call answers `PENDING`; the load then runs as an activation's does, with the same hold on work. A `Reload` is also how a controller brings the campaign's mission back after someone else loaded another mission. |
 | Suspend | The driver captures every managed group and static DCS holds (`CAPTURE`; never an adopted group, spec/world.md "Adopted entities") and waits up to `result_wait_s` for the results, which the store takes as they arrive. Then it tells the agent there is no active campaign (`CAMPAIGN` 0), writes the campaign clock into the record, takes a final checkpoint, sets the state to `suspended`, clears an owed mission load, and closes the store cleanly. DCS keeps running whatever it has, unmanaged. A repeat of the call under its answered key captures nothing. |
-| Finish | As suspend, with state `finished` and the outcome record. A finished store is read-only: it is never activated or migrated again, only read. |
-| Set a template | `SetCampaignTemplate` names a `.miz` file by its path as the sidecar opens it, or no path to remove the template. The sidecar reads the file once, checks it, and writes its bytes to the campaign's row of the `template` table in one store commit; with no path it removes the row. The copy is the campaign's template from then on: an activation, a reload, a backup, a restore, an export and a restarted sidecar use the row and never open the path, and a change to the file takes effect when the template is set again. Refused, each with the campaign's template left as it was (spec/errors.md): a theater that is not one of the campaign's; a path that is not absolute, or that does not resolve, after symbolic links and `..`, to a file in a folder that `[missions] template_dirs` lists (spec/config.md); a file that cannot be read; a file over 16 MiB; one whose `theatre` member does not name the theater exactly; one whose `mission` or `warehouses` does not parse with the fields the shell writer changes; one that places a group, unit or static whose name reads as a platform name (spec/world.md, "Names"); and, under "Free space", one the file system has no room for. A repeat of an answered call gets its first answer, whatever has become of the file. |
+| Finish | As suspend, with state `finished` and the outcome record. A finished store is read-only: it is never activated or migrated again, only read. A finished campaign releases its mission file name: a new campaign may name the file. |
 | Backup | A backup with reason `manual` (`BackupCampaign`), refused under "Free space". `ListCampaignBackups` reads the folder without opening the store. |
 | Export | `ExportCampaign` streams the campaign's store and event history as JSON lines (see "Export"). It reads the files and makes no copy. |
-| Delete | `DeleteCampaign` (admin), with the campaign's name to confirm, on a campaign that is not active and has no backup running: its store is closed and its folder and shells removed. Never automatic. |
+| Delete | `DeleteCampaign` (admin), with the campaign's name to confirm, on a campaign that is not active and has no backup running: its store is closed and its folder removed. Its play copies are removed too when no other campaign that is not finished names its file name. The copy the server store's record names as the one DCS may hold for that file name ("Writing a play copy") is never removed; the other is. The removal does not depend on the operating system refusing a delete. A copy whose removal fails is logged and left. The operator's file is never removed. Never automatic. |
 
 A switch of the active campaign (`ActivateCampaign`, or `CreateCampaign` that
 activates) captures and suspends the active one as Suspend does.
 
 ### Sidecar start and stop
 
-At start the sidecar takes the lock, opens the server store, and lists the folders. It removes the read copies under each campaign's `.read/` and the temporary files in `[missions] dir`'s `shells/` that a stopped sidecar left. It
+At start the sidecar takes the lock, opens the server store, and lists the folders. It
+removes the read copies under each campaign's `.read/` and the temporary files in
+`[missions] dir`'s `.nanoprobe/a/` and `.nanoprobe/b/` that a stopped sidecar left. It
 reads each campaign's record and checkpoint without opening its store, and opens its
 events file, applying the retention. A folder whose store or events file cannot be read
-is skipped; its ID is never given to a new campaign. A campaign whose record is
-`active` was active when the sidecar stopped: its store is opened and it is the active
-campaign again. If its `meta.world` owes a mission load that was never sent (no command
-named), it is sent once the agent is ready. If the owed load names its command and that
-command is in `inflight`, the sidecar waits for its result and never sends it twice. If
-the command is not in `inflight`, the load is logged and cleared. A clean stop keeps an
-owed load. With no owed load there is no mission load. While a load
-is owed, and after its `APPLIED` until the store records a mission other than the one
-the load was sent in, no group of the campaign is spawned (the rest of the reconciler's work goes on), so a campaign never spawns into the mission before
-its own. More than one such campaign stops the start.
+is skipped; its ID is never given to a new campaign, and its mission file name counts as
+named until the folder is deleted or reads again. A campaign whose record is `active`
+was active when the sidecar stopped: its store is opened and it is the active campaign
+again. If its `meta.world` owes a mission load that was never sent (no command named),
+it is sent once the agent is ready. If the owed load names its command and that command
+is in `inflight`, the sidecar waits for its result and never sends it twice. If the
+command is not in `inflight`, the load is logged, ends `load_owed` and sets `load_failed`.
+A clean stop keeps an owed
+load. More than one such campaign stops the start.
+
+**The load at every DCS start.** With a campaign active, the sidecar's first attach to an
+agent boot that has no recorded load of the campaign's mission owes a load of it,
+whatever mission DCS started and whether or not players have connected. The store
+records the agent boot of every load of the campaign's mission the sidecar starts for
+that boot (an activation, a `Reload` or a start load: sent, or failed to build or be
+written), whatever its outcome, with the agent's `mission_gen` when the load is sent. It
+records each load's outcome (applied, or failed with its cause) beside them, and at the
+sidecar's start the status reasons (`load_owed`, `load_failed`) are derived from these
+records. The
+load's generation is the next generation in the same agent boot after that one, whether
+the sidecar sees its `LIFECYCLE` `LOADING` after the load's `APPLIED` or first attaches
+while it runs. A first attach to a boot that already
+has a recorded load owes none, so a sidecar restart inside one DCS process owes none. If
+DCS has no mission at start (no boot mission and no generation), the start load is still
+sent at the first attach once the agent is ready. Whether a dedicated server with no
+mission running takes a `net.load_mission` is UNVERIFIED; after `net.stop_game` it did
+not (LIVE, Wine, docs/results/2026-12-02-mission-file-rewrite.md). Such a load ends
+`load_failed` by the 60 s rule. With `[missions] dir` or `dcs_dir` empty, the start load
+does not build: it ends as `load_failed`, which names the empty key. A
+load owed and never sent when a new boot is attached becomes that boot's start load, and
+a load whose agent boot ended before it applied (DCS died with it in flight, so its
+outcome is `UNKNOWN`, spec/commands.md "After DCS dies") is replaced by the new boot's.
+A load whose agent boot ends after its `APPLIED` and before its generation begins ends
+`load_owed` without `load_failed`, and the new boot's start load replaces it.
+The load is built and written as an activation's is ("The campaign's mission"),
+and the `MISSION_LOAD` is sent once the agent is ready. It is the only load the sidecar
+makes on its own. With no campaign active the sidecar loads nothing, and it never starts,
+stops or restarts DCS.
+
+`load_owed` holds until the load's generation begins or the load fails. Every load the
+sidecar sends (an activation's, a `Reload`'s, the start load) ends the same way: one that
+does not build, cannot be written, is refused or rejected, or brings no `LOADING` within
+60 s of its `APPLIED` (the time DCS takes to start a load, not to finish one; the
+sidecar's own choice, to be confirmed live in the code step; the 60 s restarts at the
+sidecar's attach for a load applied whose generation has not begun), or is owed with its command
+not in `inflight` at the sidecar's start, is logged and ends `load_owed`, and the status
+reason `load_failed` (spec/errors.md) names the cause. While another mission or none
+runs, the clock is the record's, and `NextMission.start` stays set. A generation that a
+failed load's `MISSION_LOAD` began (the next in the same agent boot after its
+`mission_gen`) is still the campaign's mission: it clears `load_failed`, and the clock
+and `NextMission.start` behave as for a load whose generation began in time.
+`load_failed` clears when a new
+load of the campaign's mission is owed, or when the campaign stops being active.
+`copy_held` clears when the write lands or when the owed load ends. The
+load is tried again only at a `Reload`, an activation or the next DCS start. An `active`
+campaign that names no mission file is opened, owes no load, and reports `file_rejected`
+(`names no mission file`).
+
+**No work outside the campaign's mission.** A generation is the campaign's mission when
+`LIFECYCLE.mission`, without its folder, is the campaign's file name, and either a load
+the sidecar sent began it, or it began in the same agent boot directly after a generation
+of the campaign's mission with no other mission between (an administrator's restart of the
+running play copy). A generation that is the first of its agent boot and that no load the
+sidecar sent began, the boot mission, is never the campaign's mission, even with a
+matching name. The store records the agent boot and generation of each generation that
+counted as the campaign's mission. "Directly after" means exactly one more than a
+generation the store recorded as the campaign's mission in the same agent boot
+(generations count up by one at each load within an agent boot, spec/world.md). A
+generation whose predecessor the store did not record as the campaign's mission (the
+sidecar was down for it, for example) is another mission: `other_mission` and its
+`OTHER_MISSION` event; the reason holds until the generation of a load of the campaign's
+mission begins (a `Reload`, an activation or the next DCS start). At a new agent boot's
+first attach, `other_mission` from the previous boot clears; while the new boot's start
+load is owed, only `load_owed` holds. The record carries no folder (ADR 0057),
+so an administrator who loads the operator's own file right after the campaign's mission
+is read as a restart of it. When a load sent while a generation of the campaign's mission
+runs fails, that generation is the campaign's mission again: work resumes, and the clock
+is its start plus its model time.
+
+While the campaign's mission does not run (a load is owed, between its `APPLIED` and the
+new generation, and after anyone else loads a mission, such as an administrator in the
+web GUI) the reconciler spawns, destroys and sets nothing: no entity materializes; a
+live entity stays live until the generation changes, and then follows spec/world.md,
+"Lifecycle": `virtual` when the new generation is not the campaign's mission,
+`materializing` when it is; and no
+spawn, destroy, order, capture, owner, stock, marker or menu item is sent. Samples taken
+then are not play: they change no last known value and no desired value, and are not
+journalled as facts. `Capture`, `Materialize`, `DoEffect`, `InvokeLua` and `EvalLua` are
+refused with `MISSION_NOT_LOADED` (spec/errors.md). Every other call is stored and takes
+effect once the campaign's mission runs; calls on players and the server work. The
+sidecar still reads players, events and health. The status reports the reason
+(spec/errors.md, "The campaign's mission"). It loads the campaign's mission again only
+at a `Reload`, an activation or the next DCS start.
+
+**The mission event.** A `MissionEvent` has kind `OTHER_MISSION` (the file name DCS runs
+and the generation), emitted when a generation of a mission that is not the campaign's
+begins (the boot mission emits none while its start load is owed or in flight, and a
+sidecar that attaches after a generation began emits the event for it if it has not been
+emitted for that agent boot and generation), or `CLOCK_REWOUND` (the clock reached and
+the start the generation runs with), emitted when a restart of the campaign's mission
+begins with a start that differs from the clock reached ("A clock that went back"). When a
+start load fails while the boot mission runs, the boot mission then sets `other_mission`
+and emits its `OTHER_MISSION` event, once. When an activation's load fails, the
+generation that runs (not the new campaign's mission) does the same. The sidecar emits at most one per agent boot
+and generation. It is recorded in the active
+campaign's history, and it passes every event filter as gap and lifecycle events do.
 
 A store is opened when a call first names its campaign, to read or to change it, and
 when it is activated. It stays open until the campaign is suspended or finished. Every
@@ -605,26 +702,80 @@ a close counts as an unclean stop. A clean stop of the sidecar closes every open
 the active one takes a checkpoint first and keeps its state `active`. A stop after a
 panic closes nothing. A read opens no store (see "Reading a campaign that is not open").
 
-### Mission shells
+### The campaign's mission
 
-A campaign's mission is a shell the sidecar writes from a template (plan 4.4): the
-campaign's own template for the theater (the `template` table), else the shared one,
-`<theater>.miz` in `[missions] dir` (spec/config.md). The shell is a copy of the
-template with only these values changed, every other byte of every member kept:
+The operator makes the campaign's mission in the Mission Editor and saves it in
+`[missions] dir` (spec/config.md); `CreateCampaign` names it by its file name. The
+operator's file is the campaign's source, and the sidecar never writes it: the operator
+may edit and save it at any time, while the campaign runs included. The campaign's
+theater is the file's `theatre`, for the campaign's whole life (ADR 0057).
+
+DCS holds the `.miz` it runs open for the whole mission and refuses every writer on
+Windows, and every Wine process under Wine; it lets go of the file when another mission
+loads or the mission stops, and reads the file from disk at every load (LIVE, Windows
+and Wine, DCS 2.9.32.30490, docs/results/2026-12-02-mission-file-rewrite.md). So play
+runs on two play copies with the campaign's file name, `[missions] dir/.nanoprobe/a/<name>`
+and `.nanoprobe/b/<name>`, never on the operator's file.
+
+**The build.** Each load (an activation, a `Reload`, the load at a DCS start) reads the
+operator's file just before and checks it ("The last good copy"). A file that passes
+becomes the last good copy; one that fails a check, or cannot be read, is not used: the
+build uses the last good copy, and the status names the failed check. Whether another
+process can read the `.miz` DCS runs is UNVERIFIED (the results tested writes, deletes
+and renames, not a read); a read that fails is a file that cannot be read, so the build
+uses the last good copy and the status reports `file_rejected`. Only a load replaces the
+last good copy. The play copy is
+the source with only these values changed, every other byte of every member kept, so a
+value the campaign has not set keeps the operator's, and the operator's edits take
+effect at the next load. "The mission's parameters" are the `NextMission` that
+`UpdateMission` sets:
 
 | Member | Value | From |
 |---|---|---|
-| `mission` | `date` (`Day`, `Month`, `Year`) and `start_time` | `NextMission.start` when set, else the campaign clock, else the template's own |
-| `mission` | `weather` | `NextMission.conditions` merged over the template's ("Weather"), or `NextMission.weather` in place of it, else the template's |
+| `mission` | `date` (`Day`, `Month`, `Year`) and `start_time` | `NextMission.start` when set, else the campaign clock |
+| `mission` | `weather` | `NextMission.conditions` merged over the source's ("Weather"), or `NextMission.weather` in place of it, else the source's |
 | `mission` | `sortie`, `descriptionText`, `descriptionBlueTask`, `descriptionRedTask`, `descriptionNeutralsTask`, `maxDictId` | A key for each text `NextMission.briefing` sets ("Briefing text") |
 | `mission` | `pictureFileNameB`, `pictureFileNameR`, `pictureFileNameN`, `pictureFileNameServer` | `NextMission.briefing_images` ("Briefing images") |
-| `l10n/<locale>/dictionary` | The text under each key | `NextMission.briefing`, in every locale the template holds and in `DEFAULT` |
+| `mission` | `forcedOptions` | `NextMission.forced_options` merged over the source's ("Forced options and coalitions") |
+| `mission` | `coalitions`, and `coalition.<side>.country` | `NextMission.coalitions` ("Forced options and coalitions") |
+| `l10n/<locale>/dictionary` | The text under each key | `NextMission.briefing`, in every locale the source holds and in `DEFAULT` |
 | `l10n/DEFAULT/mapResource` | A key for each file and image that has none | The campaign's files and `NextMission.briefing_images` |
-| `l10n/DEFAULT/<name>`, `l10n/<locale>/<name>`, `KNEEBOARD/IMAGES/<name>`, `KNEEBOARD/<type>/IMAGES/<name>` | The file's bytes, in place of the template's or added after its members | The campaign's files ("Mission files") |
-| `warehouses` | `airports[<id>].dynamicSpawn`, `allowHotStart`; `unlimitedAircrafts` false, and `aircrafts = {}` when the airport has no `aircrafts`, where `dynamicSpawn` is true | `NextMission.dynamic_spawn`, by the airport ID in the template's `warehouses`; airports not named, and airports named with `enabled` false, keep the template's `unlimitedAircrafts`; airports not named keep every flag. An ID the template does not hold is `INVALID_FIELD` |
+| `l10n/DEFAULT/<name>`, `l10n/<locale>/<name>`, `KNEEBOARD/IMAGES/<name>`, `KNEEBOARD/<type>/IMAGES/<name>` | The file's bytes, in place of the source's or added after its members | The campaign's files ("Mission files") |
+| `warehouses` | `airports[<id>].dynamicSpawn`, `allowHotStart`; `unlimitedAircrafts` false, and `aircrafts = {}` when the airport has no `aircrafts`, where `dynamicSpawn` is true | `NextMission.dynamic_spawn`, by the airport ID in the source's `warehouses`; airports not named, and airports named with `enabled` false, keep the source's `unlimitedAircrafts`; airports not named keep every flag |
 
-Airbase owners and warehouse stocks are not written into the file: the reconciler sets
-them after the new mission starts, as after any generation change.
+**The last good copy.** The store keeps the last version of the operator's file that
+passed these checks, with when it was read and its SHA-256:
+
+- it is a `.miz` (a zip archive) of at most 16 MiB with a `theatre` member, whose
+  `mission` and `warehouses` parse with the members the build changes;
+- its `theatre` is the campaign's theater;
+- it places no group, unit or static whose name reads as a platform name (spec/world.md,
+  "Names");
+- every mission parameter still applies to it: each airport `dynamic_spawn` names is in
+  its `warehouses`, each briefing image is a campaign file or in its `l10n/DEFAULT/`, and
+  each country `coalitions` names is a DCS country.
+
+`CreateCampaign` refuses a file that fails a check. A backup, a restore and an export
+carry the last good copy with the campaign's parameters; a read of a campaign that is
+not active never opens the operator's file.
+
+**Writing a play copy.** A load writes the play copy DCS does not run: the server store
+records, for each file name, the copy (`a` or `b`) DCS may hold, which is the last one
+loaded, or one sent whose outcome is unknown, left in flight, or dropped by a suspend.
+The copy is written to a temporary file in its folder, flushed and renamed over the
+copy. The owed load names its copy, and a resend after `NOT_SENT` loads the file already
+written. Under Wine a native Linux sidecar's rename is not refused while DCS runs the
+file (LIVE, docs/results/2026-12-02-mission-file-rewrite.md), so the per-file-name
+record is what keeps the copy DCS runs from being written; writing over it is harmless
+there because DCS reads the file again at each load. On Windows a rename DCS refuses
+means it still holds that copy: the other copy is tried, and with both refused the load
+waits and tries again each second, and the status says so with the operating system's
+error. Two campaigns that are not finished never name one file name, so they never share
+copies. The sidecar writes nothing in `[missions] dir` outside `.nanoprobe/`.
+
+**Airbase owners and stocks** are not written into the file: the reconciler sets them
+after the new mission starts, to their last known values (spec/world.md, "Airbase owner
+and stock").
 
 Dynamic spawn offers an airport only to a player of the coalition
 `DCS.getAirdromesCoalition()` gives it, and offers the aircraft in its stock (ED-CODE,
@@ -636,39 +787,80 @@ limited, and the controller sets its aircraft stock (`SetWarehouseStock`) and it
 (`SetAirbaseOwner`). The owner `SetAirbaseOwner` sets is the coalition
 `getAirdromesCoalition` gives (LIVE, docs/results/2026-11-17-person-fixes.md).
 Limited aircraft also limit what AI spawned
-at that airport by the mission can use. Munitions and fuel keep the template's flags.
-Units placed in a template stay unmanaged (spec/world.md, "Managed and unmanaged").
+at that airport by the mission can use. Munitions and fuel keep the source's flags.
+Units placed in the operator's file stay unmanaged (spec/world.md, "Managed and
+unmanaged").
 
-Each campaign has two shell slots, `shells/<campaign ID>.a.miz` and `.b.miz`. A shell
-goes to the slot the owed load, else the last applied load, did not name, through a
-temporary file that is flushed and renamed, so a file DCS may still hold is never
-rewritten. The owed load names its slot, and a resend after `NOT_SENT` loads the file
-already written.
+**The mission's parameters.** `NextMission` is kept in `meta.world`. `UpdateMission`
+sets the fields its field mask names, each whole: a path named with its field absent
+clears the field, so it keeps the source's value again; an empty mask replaces the whole
+`NextMission` with the one given. The paths are the field names of `NextMission`
+(`start`, `weather`, `conditions`, `briefing`, `briefing_images`, `dynamic_spawn`,
+`forced_options`, `coalitions`); any other is `INVALID_FIELD` (`update_mask`).
+`GetMission` reads the stored `NextMission`, of any campaign, with no lease. Each takes
+effect at the next load ("When the content takes effect").
 
-`NextMission` is kept in `meta.world` until `SetNextMission` replaces it whole. It
-applies to a shell for its theater, or for any theater when it names none; a shell for
-another theater is written with the template's weather and flags and the campaign clock.
-Its `start` is used once: the commit that owes the load clears it, and the clock takes it
-when the load is applied (below); a load refused or rejected leaves the clock where it
-was. The campaign clock is the start written into the running mission's shell
-plus the model time since that generation's first sample; with no mission of its own
-running it is the clock in the campaign record, which suspend, finish, checkpoints and
-every shell write update. A load's start takes over at its `APPLIED`, counted from the
-next generation's first sample; a load refused or rejected keeps the running mission's
-start, or with none the record's clock. A DCS restart runs a mission the campaign did not load: the clock reached before
-it is written to the record, and the clock stays there until the campaign's next load.
-A load whose outcome is `UNKNOWN`, or that left the commands in flight, and one a suspend
-dropped after it was sent, count as holding their slot. Dates and times are the mission's own calendar time, carried
-in Timestamp fields with no time-zone conversion.
+**The campaign clock is DCS's.** The clock is the start written into the play copy DCS
+runs plus the model time since the first sample of that copy's generation, counted from
+each new generation, not from each agent boot. While the campaign's mission does not run
+(a load owed or in flight, between its `APPLIED` and its generation, and while another
+mission or none runs, after a failed load included) the clock is the one in the campaign
+record and does not advance. Suspend, finish, checkpoints and every play copy build
+update the record. Every load carries the clock as its start, unless
+`NextMission.start` is set: that start is used once, it stays set until a generation of
+the load begins, and the clock takes it then; a load that does not begin a generation
+leaves it set for the next load. A load's build puts the clock reached into the record,
+and the play copy carries that clock as its start, or `NextMission.start` when it is
+set. When the load's generation begins,
+the clock is the copy's start plus the generation's model time, counted from that
+generation's first sample. A write retried under `copy_held` keeps the build's start.
+Samples in the window before the generation are not play, so no play time is lost. When
+DCS starts another mission, the clock reached before it is written to the record, and
+stays there until the campaign's next load.
+
+**A clock that went back.** When a generation of the campaign's mission that is a restart
+of the running play copy begins ("No work outside the campaign's mission": an
+administrator restarts the running mission, and DCS loads the same play copy again, or
+loads the operator's own file right after it), its start can differ from the clock
+reached: earlier for the same play copy, and earlier or later for the operator's own
+file, which carries its own date and start time. The sidecar accepts it as it is: the
+clock is that start plus the generation's model time. It emits a `CLOCK_REWOUND` mission
+event with the clock reached and the start the generation runs with, for a later start
+as for an earlier one, and the status carries the reason until the generation of the
+next load of the campaign's mission begins. That load carries the clock as it is then, counted from
+the restarted generation; the time a restart set back is not recovered. The sidecar makes
+no load of its own to correct it. Work goes on in the restarted generation.
+
+Dates and times are the mission's own calendar time, carried in Timestamp fields with no
+time-zone conversion.
+
+### Forced options and coalitions
+
+`NextMission.forced_options` sets the mission's `forcedOptions`: the options a client
+cannot change, such as labels or external views, by the key the Mission Editor writes
+(UNVERIFIED: the key names; checked before the code step relies on them). Each key given
+replaces the source's value for it, and a key not given keeps the source's. A value is a
+boolean, a number or a string. A key is 1 to 64 characters of `A`-`Z`, `a`-`z`, `0`-`9`
+and `_`, at most 64 keys.
+
+`NextMission.coalitions` sets the side of countries: each entry names a DCS country
+number and a coalition (`RED`, `BLUE` or `NEUTRAL`). The build moves the country's number
+to the side's list in `coalitions` (`red`, `blue`, `neutrals`), and the country's entry,
+with every unit the operator placed in it, from `coalition.<old side>.country` to the new
+side's list. A country not named keeps the source's side. A country named twice, a number
+that is not a DCS country, or an unspecified coalition is `INVALID_FIELD`. Groups the
+store spawns carry their country, so their side follows it at the next load. Whether DCS
+spawns a group of a country in no coalition, and whether a country can change side
+without a load, are UNVERIFIED; the platform changes a side only at a load.
 
 ### Weather
 
 `NextMission.conditions` is the weather in the Mission Editor's terms. Each field left
-unset keeps the template's value: the sidecar reads the template's `weather` table, sets
+unset keeps the source's value: the sidecar reads the source's `weather` table, sets
 the fields given, checks the result as a whole, and writes the table back. Any field set
-also writes `atmosphere_type` 0, so a template with dynamic weather becomes static, and
+also writes `atmosphere_type` 0, so a source with dynamic weather becomes static, and
 `enable_fog` false, so the legacy fog never applies; `cyclones`, `type_weather`, `name`
-and `modifiedTime` stay the template's. The keys, units and ranges are the editor's
+and `modifiedTime` stay the source's. The keys, units and ranges are the editor's
 (ED-CODE, DCS 2.9.31.29434, `MissionEditor/modules/me_weather.lua`, `me_mission.lua`,
 `me_utilities.lua`, `dialogs/me_weather_panel.dlg`):
 
@@ -711,7 +903,7 @@ of bases each allows (ED-CODE, `Config/Effects/clouds.lua`, `presetAltMin` and
 | `Preset11` | 2520-5460 | `Preset23` | 840-3360 | | |
 | `Preset12` | 1680-3360 | `Preset24` | 420-2520 | | |
 
-`NextMission.weather`, the deprecated whole table, replaces the template's as it is; it
+`NextMission.weather`, the deprecated whole table, replaces the source's as it is; it
 must hold `clouds` and `season` tables, without which the editor's loader raises
 (ED-CODE, `me_weather.lua` `setData`). Setting it together with `conditions` is
 `INVALID_FIELD`.
@@ -723,11 +915,11 @@ The mission's sortie name and texts are keys into the dictionaries: `mission.sor
 `descriptionNeutralsTask` each hold `DictKey_<field>_<N>`, and
 `l10n/<locale>/dictionary` maps the key to the text (ED-CODE, `Scripts/dictionary.lua`,
 `me_mission.lua`). For each text `NextMission.briefing` sets, the sidecar writes the
-text under the key the template's field names, in `l10n/DEFAULT/dictionary` and in every
-other locale's dictionary the template holds, so every client reads the controller's
+text under the key the source's field names, in `l10n/DEFAULT/dictionary` and in every
+other locale's dictionary the source holds, so every client reads the controller's
 text. It removes no key. A field that holds no `DictKey_` string gets a new key,
 `DictKey_<field>_<N>` with `N` above `mission.maxDictId`, which is raised; the sidecar
-never writes plain text into `mission`. A dictionary the template lacks for `DEFAULT` is
+never writes plain text into `mission`. A dictionary the source lacks for `DEFAULT` is
 added. Text is UTF-8, at most 65,536 bytes, with no NUL; it is written as a Lua string
 with byte escapes.
 
@@ -738,19 +930,21 @@ with byte escapes.
 `l10n/DEFAULT/mapResource` maps a key to a file name in `l10n/DEFAULT/` (ED-CODE,
 `me_mission.lua`, `me_setImage.lua`, `Scripts/dictionary.lua`).
 `NextMission.briefing_images` sets a list in order, 0 to 16 images, from `blue`, `red`,
-`neutral` and `coalition_selection`; a list not set keeps the template's.
-Each name is a campaign file of kind `MISSION` or a file in the template's
+`neutral` and `coalition_selection`; a list not set keeps the source's.
+Each name is a campaign file of kind `MISSION` or a file in the source's
 `l10n/DEFAULT/`, and a PNG or JPEG by its name. A file `mapResource` already maps keeps
 its key; one it does not gets `ResKey_np_<N>`, numbered with the dictionary keys above
-`maxDictId`. A name neither the campaign nor the template holds is `INVALID_FIELD`
-(`next`) at `SetNextMission`, and the shell write refuses it again.
+`maxDictId`. The source is the operator's file when it passes the checks with the
+parameters as the call would leave them, else the last good copy. A name neither the
+campaign nor the source holds is `INVALID_FIELD` (`mission`) at `UpdateMission`, and the
+build uses the last good copy when the operator's file drops it later.
 
 ### Mission files
 
 `SetMissionFile` names an image or sound file by its path as the sidecar opens it,
-under `[missions] template_dirs`, as `SetCampaignTemplate` does (ADR 0006). The sidecar
+under the path rules of "Paths under template_dirs" (ADR 0006). The sidecar
 reads the file once, checks it, and keeps its bytes in the `mission_file` table; every
-shell written from then on carries it, and the path is never read again. A backup and a
+play copy built from then on carries it, and the path is never read again. A backup and a
 restore carry the files; an export lists each as a `mission_file` line with its kind,
 type, name, size and SHA-256. No path removes the file. `ListMissionFiles` lists them.
 
@@ -763,7 +957,7 @@ type, name, size and SHA-256. No path removes the file. `ListMissionFiles` lists
 - A campaign holds at most 64 files and 64 MiB of them (`RESOURCE_EXHAUSTED`,
   `FILES_FULL`), and the free space check of "Free space" adds the file's size.
 - Kind `MISSION` goes to `l10n/DEFAULT/<name>` with a key in `mapResource`. The `Sound`
-  and `Picture` effects, a broadcast and the template's triggers name it. Kind `KNEEBOARD` goes to
+  and `Picture` effects, a broadcast and the source's triggers name it. Kind `KNEEBOARD` goes to
   `KNEEBOARD/IMAGES/<name>`, kind `KNEEBOARD_TYPE` to `KNEEBOARD/<type>/IMAGES/<name>`;
   a kneeboard file is an image. The editor keeps `KNEEBOARD` members of a mission it
   saves (ED-CODE, `Scripts/dictionary.lua`), and a UH-1H cockpit shows a page from each
@@ -772,31 +966,40 @@ type, name, size and SHA-256. No path removes the file. `ListMissionFiles` lists
   two paths in the mission differ only in case: two `KNEEBOARD_TYPE` types that differ
   only in case are `INVALID_FIELD` (`aircraft_type`), whatever the names, and two names
   of one kind and type that differ only in case are `INVALID_FIELD` (`name`). A file the
-  template holds under the same folder and exact name is replaced: its bytes in the
-  shell are the campaign's, and a file of the same name in an `l10n/<locale>/` folder is
-  replaced too. Such a name may be outside the rule, if it holds no `/`, `\`, `..` or
-  NUL and a template of the campaign holds it. The same holds against a template of the
-  campaign at `SetMissionFile`: a type whose folder differs only in case from one the
-  template holds is `INVALID_FIELD` (`aircraft_type`), and a name that differs only in
-  case from a file in the kind's folder is `INVALID_FIELD` (`name`); the shell write
-  refuses such a name again for a template set later.
+  source holds under the same folder and exact name is replaced: its bytes in the
+  play copy are the campaign's, and a file of the same name in an `l10n/<locale>/` folder
+  is replaced too. Such a name may be outside the rule, if it holds no `/`, `\`, `..` or
+  NUL and the last good copy holds it. The same holds against the last good copy at
+  `SetMissionFile`: a type whose folder differs only in case from one it holds is
+  `INVALID_FIELD` (`aircraft_type`), and a name that differs only in case from a file in
+  the kind's folder is `INVALID_FIELD` (`name`). An operator's file saved later with such
+  a folder or name fails the parameter check, and the build uses the last good copy.
 - A file a stored `NextMission.briefing_images` names cannot be removed
   (`FAILED_PRECONDITION`, `field` `name`).
 
-A file set while a mission runs is in the next shell, not in the running mission's
+A file set while a mission runs is in the next play copy, not in the running mission's
 `.miz`: it plays or shows after the next load.
 
 ### When the content takes effect
 
-Everything in "Weather", "Briefing text", "Briefing images" and "Mission files" is
-written into the shell, so it takes effect at the next mission load: a `Reload`, an
-activation, or a load of the next mission's theater. `Reload` writes the shell from the
-stored next mission and the campaign's files, and loads it. `SetNextMission` renders the
-shell for its theater (the campaign's when it names none) when the template is at hand
-and refuses what would not render, so a reload does not find the fault; dynamic-spawn
-airports keep their check at the load. Typed weather, the deprecated weather, briefing
-text and images follow `NextMission`'s theater rule above; the campaign's files go into
-every theater's shell.
+Everything in "Weather", "Briefing text", "Briefing images", "Forced options and
+coalitions" and "Mission files", and every edit the operator saves in the file, is
+built into the play copy, so it takes effect at the next mission load: a `Reload`, an
+activation, or the load at the next DCS start. `Reload` builds the play copy from the
+operator's file, the stored parameters and the campaign's files, and loads it.
+`UpdateMission` reads the operator's file and checks it against the parameters as the
+call would leave them. It builds the play copy in memory from the file when it passes,
+else from the last good copy, and refuses what does not build, with nothing stored, so a
+reload does not find the fault. It never replaces the last good copy: only a load does.
+
+### Paths under template_dirs
+
+`SetMissionFile`, `PutGroupFromTemplate`, `PutFromStaticTemplate` and a `PutGroup` unit's
+payload preset name a file by its path as the sidecar opens it. The path must be
+absolute for the sidecar's system and resolve, after symbolic links and `..`, to a file
+in a folder that `[missions] template_dirs` lists (spec/config.md). The sidecar reads the
+file once, when the call is made: a repeat of an answered call gets its first answer,
+whatever has become of the file.
 
 ### Reading a campaign that is not open
 
@@ -830,16 +1033,21 @@ campaign in any state.
 
 The status reports the free bytes on the file system that holds `[store] dir`. A
 campaign holds its store, the store's WAL and its events file there. A backup, a read
-copy, `SetCampaignTemplate` (with the template's size added) and `SetMissionFile` (with
-the file's) are refused with
+copy, a `CreateCampaign` (with the operator's file's size added) and
+`SetMissionFile` (with the file's) are refused with
 `SPACE_LOW` when the free bytes are fewer than that; a scheduled backup is then skipped,
-logged, and tried one interval later. A failed store write still stops the sidecar.
+logged, and tried one interval later. A load is never refused with `SPACE_LOW`: when the
+store has no room for the operator's file, the build uses the last good copy, keeps it,
+and the status names the cause. A play copy that cannot be written to `[missions] dir`
+(disk full) is refused as `could not be written`. A failed store write still stops the sidecar.
 
 ### Restore a backup
 
 `nanoprobe restore --store <dir> --campaign <id> --backup <n>`, with the sidecar
 stopped, restores backup `n` over a campaign's store. It takes the store dir's lock, so
-it refuses while a sidecar runs. It copies the current store, with its WAL applied, to
+it refuses while a sidecar runs. It also refuses, and changes nothing, when the backup's
+record is not finished and another campaign that is not finished names its file name; the
+message names that campaign. It copies the current store, with its WAL applied, to
 `restore-<unix ms>/store.sqlite` in the campaign's folder before it removes anything;
 removes the store's WAL files; copies the backup in under a temporary name and renames
 it over the store. A crash after the WAL files go and before the rename leaves the store
@@ -847,8 +1055,9 @@ without its last commits; the copy aside holds them. Then
 the restored store's next `EntityId` is the larger of the two copies', and its revision
 the larger of the two plus 2^32, so no ID or revision handed out before is given again;
 it is marked closed, its record is `suspended` unless the backup is `finished`, and its
-commands in flight, its owed mission load and a start set for the next shell are
-cleared; its shell slot is the replaced store's, since DCS may hold that file. The event
+commands in flight, its owed mission load and a start set for the next play copy are
+cleared. The play copy DCS may hold is in the server store, so a restore does not
+change it. The event
 history is not rolled back: `events.sqlite` keeps the events after the backup.
 
 An entity made after the backup has no row in the restored store and an `EntityId`
@@ -867,8 +1076,9 @@ later.
 ### Restore
 
 Activation and the return of DCS after a restart take the same path: the reconciler
-reads the store and every entity it should hold in DCS is `materializing` once the new
-mission generation is seen (spec/world.md, "Lifecycle"). Each group is spawned from
+reads the store and every entity it should hold in DCS is `materializing` once a new
+generation of the campaign's mission is seen ("No work outside the campaign's mission";
+spec/world.md, "Lifecycle"). Each group is spawned from
 its last captured or checkpointed state, and its order is compiled for what remains of
 it (`compile(intent, status)`), so a convoy continues to its destination and an order
 is not issued twice in one generation.
@@ -883,8 +1093,8 @@ tell a member a script removed from one whose death event is late, so neither co
 back. A kill whose `OBJECT_GONE` was lost with DCS (a crash before the sidecar read it)
 leaves no reported mark, and that member is spawned again.
 
-A static in state `dead` is restored as a ruin: under DCS authority and on the loaded
-theater, the reconciler spawns it with `dead = true` in the new generation, never alive
+A static in state `dead` is restored as a ruin: under DCS authority and while the campaign's
+mission runs, the reconciler spawns it with `dead = true` in the new generation, never alive
 (spec/world.md, "Ruins"). The store's two ruin marks name an agent boot and a
 generation, so a new generation or a new DCS process owes the spawn again. A sidecar
 restart within a generation owes nothing for a ruin whose spawn was answered or whose

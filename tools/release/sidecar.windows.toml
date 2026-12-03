@@ -26,11 +26,12 @@ token_path = '<DCS profile>\nanoprobe\token'
 listen = "127.0.0.1:47311"
 
 [missions]
-# The mission folder: the template `<theater>.miz` of each map a campaign
-# uses, which you save in the Mission Editor. The sidecar writes each
-# campaign's mission under `shells\` there, and DCS loads it by `dcs_dir`.
+# The mission folder: the `.miz` file of each campaign, which you save in the
+# Mission Editor. The sidecar never writes them. It writes each campaign's
+# play copies under `.nanoprobe\` there, and DCS loads them by `dcs_dir`.
 # On Windows both keys name the same folder.
-dir = '<DCS profile>\nanoprobe\missions'
-dcs_dir = '<DCS profile>\nanoprobe\missions'
-# The folders a controller may name a template file in. None by default.
+dir = '<DCS profile>\Missions\nanoprobe'
+dcs_dir = '<DCS profile>\Missions\nanoprobe'
+# The folders a controller may name a template, image or sound file in. None by
+# default.
 #   template_dirs = ['<templates folder>']

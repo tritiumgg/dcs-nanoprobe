@@ -40,10 +40,10 @@ services:
       - ./nanoprobe/sidecar.toml:/etc/nanoprobe/sidecar.toml:ro
       # The agent's token, from the DCS profile's nanoprobe folder on the host.
       - "<host path of the DCS profile>/nanoprobe/token:/etc/nanoprobe/agent-token:ro"
-      # The mission folder: `<theater>.miz` for each theater, and `shells/`,
+      # The mission folder: the campaigns' `.miz` files, and `.nanoprobe/`,
       # which the sidecar writes.
-      - "<host path of the DCS profile>/nanoprobe/missions:/missions"
-      # For campaigns with their own template: a folder sidecar.toml lists in
+      - "<host path of the DCS profile>/Missions/nanoprobe:/missions"
+      # For template files a controller names: a folder sidecar.toml lists in
       # `[missions] template_dirs`, read-only.
       # - "<host path of the templates folder>:/templates:ro"
       # The campaign stores: a folder on the host owned by the DCS user.

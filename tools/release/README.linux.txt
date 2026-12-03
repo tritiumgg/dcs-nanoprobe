@@ -45,7 +45,7 @@ Uninstall
 
   Stop DCS and run ./uninstall.sh --wine-prefix <prefix>. It removes
   everything install added, and the whole "nanoprobe" folder in the profile:
-  copy out any mission template you keep there first. The sidecar's files
+  copy out any mission file you keep there first. The sidecar's files
   stay.
 
 The full documents are in this folder: start at docs/install.md, then

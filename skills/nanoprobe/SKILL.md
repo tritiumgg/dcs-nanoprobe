@@ -107,12 +107,25 @@ server's version.
      `seat`, in the same unit. `SendChat` with a `ucid` reaches a connected
      player who holds no slot.
    - A group or static takes the coalition the mission gives its country. Place a
-     neutral object with a country the mission template lists as neutral.
-   - Weather, briefing text, briefing images and mission files take effect at the next
-     load. Add files with `SetMissionFile` first, then `SetNextMission`, then `Reload`.
-     Set only the weather fields you change in `conditions`; the template keeps the
-     rest. Play or show a file after the load by its name (`DoEffect` `sound`,
-     `picture`, `broadcast`).
+     neutral object with a country the campaign's mission file lists as neutral, or set a
+     country's side with `UpdateMission` `coalitions`.
+   - A campaign runs on one mission file, named by `CreateCampaign` `mission_file`, in
+     the operator's mission folder. Its `theatre` is the campaign's only theater. The
+     sidecar never writes the file; it loads play copies built from it, at an
+     activation, a `Reload` and every DCS start.
+   - Weather, briefing text, briefing images, forced options, coalitions and mission
+     files take effect at the next load. Add files with `SetMissionFile` first, then
+     `UpdateMission` (field mask over `NextMission`; `GetMission` reads it), then
+     `Reload`. Set only the weather fields you change in `conditions`; the mission
+     file keeps the rest. Play or show a file after the load by its name (`DoEffect`
+     `sound`, `picture`, `broadcast`).
+   - While the campaign's mission does not run (a load is owed, or someone loaded
+     another mission), the sidecar spawns, destroys and sets nothing. `DoEffect`,
+     `Capture`, `Materialize`, `InvokeLua` and `EvalLua` return `MISSION_NOT_LOADED`;
+     every other call is stored and takes effect once the campaign's mission runs.
+     Read the reasons in `GetServerStatus`. With `load_owed`, wait for the load. With
+     `load_failed`, fix the cause the status names, then call `Reload`. With
+     `other_mission`, call `Reload` to bring the campaign's mission back.
 4. Test against the fake sidecar before a real server:
    `nanoprobe-fake-sidecar --listen 127.0.0.1:47311` from a release folder (on macOS,
    the `macos-universal` archive; `docs/install.md`, "macOS"), or
@@ -132,7 +145,7 @@ Read the operator guide, then `docs/install.md` for the steps.
 - Never read or copy `serverSettings.lua`, `network.vault`, token files, or
   `autoexec.cfg` beyond its two `net.*` keys.
 - Uninstall deletes the profile's `nanoprobe/` folder, a mission folder there
-  included. Move templates out first.
+  included. Move the campaigns' mission files and template files out first.
 - Back up every campaign before an upgrade. A newer sidecar migrates the store, and
   there is no downgrade.
 

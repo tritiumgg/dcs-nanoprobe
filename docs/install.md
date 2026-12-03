@@ -205,27 +205,29 @@ The API is plain gRPC without TLS: the sidecar refuses to start with `tls_cert` 
 `tls_key` set. A token sent to a listener on another address crosses the network in the
 clear, so reach it only over a network or a tunnel you trust.
 
-### Mission templates
+### Campaign missions
 
-A campaign's mission is written from a template you save in the Mission Editor, one per
-map, in the mission folder. The project ships none.
-[mission-templates.md](mission-templates.md) explains how to save them and how a
-campaign uses its own. A controller may name a file by path, a campaign's own mission
-template, a group template file, a static template file or a payload preset file, only
-inside a folder listed in `[missions] template_dirs`, which is empty by default.
+A campaign runs on a mission you save in the Mission Editor as a `.miz` file in the
+mission folder. A controller names the file when it creates the campaign. The project
+ships none. [campaign-missions.md](campaign-missions.md) explains how to make one. A
+controller may name a group template file, a static template file, a payload preset
+file, or an image or sound file by path, only inside a folder listed in
+`[missions] template_dirs`, which is empty by default.
 
 ## 5. Check the whole setup
 
 Give doctor the sidecar's settings to check both sides together:
 
 ```
-nanoprobe doctor --sidecar-config sidecar.toml --theater Caucasus
+nanoprobe doctor --sidecar-config sidecar.toml --mission MyCampaign.miz
 ```
 
 Doctor then checks that the sidecar accepts the file, that the token it names is the
-profile's, that the mission folder holds a template for each `--theater`, and that each
-folder in `template_dirs` is a folder. On Linux and macOS it also fails a template
-folder that every user can write in; it does not read Windows access lists.
+profile's, that the mission folder holds each `--mission` file, that no `.miz` there
+fails the file checks ([campaign-missions.md](campaign-missions.md), "Check the mission
+files"), and that each folder in `template_dirs` is a folder. On Linux and macOS it also
+fails a template folder that every user can write in; it does not read Windows access
+lists.
 
 A sidecar serves one DCS. With more than one installed profile, name the sidecar's with
 `--profile`; otherwise doctor checks nothing and exits 2.
@@ -235,7 +237,7 @@ Name the folders as the host sees them instead:
 
 ```sh
 ./nanoprobe doctor --wine-prefix <prefix> --missions <mission folder> \
-    --template-dir <templates folder> --theater Caucasus
+    --template-dir <templates folder> --mission MyCampaign.miz
 ```
 
 ## The kill switch
@@ -248,17 +250,17 @@ turn the agent back on.
 ## Uninstall
 
 > **Uninstall deletes the profile's `nanoprobe` folder and everything in it,
-> `nanoprobe/missions/` included.** If your mission folder is there, as the examples
-> suggest, the templates you saved in the Mission Editor and the campaigns' missions are
-> deleted with it. The per-map templates (`<theater>.miz`) must be in the mission
-> folder: to keep them through an uninstall, make the mission folder (`[missions] dir`
-> and `dcs_dir`) a folder in the profile outside `nanoprobe/`, or copy them out first.
-> Keep a campaign's own templates, group and static template files and payload preset
-> files in a folder outside the profile, listed in the sidecar's
+> `nanoprobe/missions/` included.** If your mission folder is there, the mission
+> files you saved in the Mission Editor and the play copies are deleted with it. The
+> sample settings use `<profile>/Missions/nanoprobe`, which uninstall does not touch. The campaigns' mission files must be in the mission folder: to keep
+> them through an uninstall, make the mission folder (`[missions] dir` and `dcs_dir`) a
+> folder in the profile outside `nanoprobe/`, or copy them out first. Keep group and
+> static template files and payload preset files in a folder outside the profile, listed
+> in the sidecar's
 > `[missions] template_dirs`. Payload preset files may also stay in the profile's
 > folder where the Mission Editor saves them, `MissionEditor/UnitPayloads`
 > (UNVERIFIED), which uninstall does not touch
-> ([mission-templates.md](mission-templates.md), "Payload presets").
+> ([campaign-missions.md](campaign-missions.md), "Payload presets").
 
 Quit DCS, then double-click `uninstall.cmd` on Windows, or on Linux run:
 

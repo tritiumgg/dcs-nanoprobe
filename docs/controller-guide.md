@@ -20,11 +20,15 @@ stores the world, and serves the API on `127.0.0.1:47311` by default. A controll
 only to the sidecar.
 
 **Campaign.** A campaign is one persistent world with its own store. Several can exist
-on a server; at most one is active. A campaign is `ACTIVE`, `SUSPENDED` or `FINISHED`.
-Activating one writes its mission from the map's template, loads it in DCS, restores
-the campaign's groups, and suspends the one that was active. Suspending one captures
-its groups, checkpoints and closes its store; DCS keeps running, unmanaged. A finished
-campaign is read-only.
+on a server; at most one is active. A campaign is `ACTIVE`, `SUSPENDED` or `FINISHED`. A
+campaign runs on one mission file, which the operator saves in the mission folder and
+`CreateCampaign` names (`mission_file`). The file's `theatre` is the campaign's only
+theater. Activating the campaign builds a play copy of the file, loads it in DCS,
+restores the campaign's groups, and suspends the one that was active. The sidecar loads
+the active campaign's mission again at every DCS start, whatever mission DCS booted
+([spec/persistence.md](../spec/persistence.md), "Sidecar start and stop"). Suspending
+one captures its groups, checkpoints and closes its store; DCS keeps running, unmanaged.
+A finished campaign is read-only.
 
 **Entities.** The world holds groups and their units, statics, airbases with their
 warehouses, marks, drawings, menu items and extensions. The sidecar gives each
@@ -110,8 +114,8 @@ in one DCS process. The agent boot names one DCS process. A `Stamp` carries both
 together they name one mission run. `frame` and `model_time` order stamps only within
 one run. `agent_boot` is opaque: compare it for equality only. A stamp whose
 `agent_boot` is 0 is never the same run as another stamp. After a reload or a DCS
-restart, the reconciler spawns again every live group on the loaded map, and every
-order is sent again.
+restart, the reconciler spawns again every live group once the campaign's mission runs,
+and every order is sent again.
 
 `Stamp.wall` is an estimate. The sidecar measures its offset from DCS real time again
 at each live `FRAME` (one not replayed), so `wall` can go backward from one stamp to
@@ -127,8 +131,12 @@ controller releases it with `ResolveMember` (`DEAD` or `RESTORE`) or removes the
 A group whose every remaining member is held is `LOST`.
 
 **Positions.** Every `Position` names its theater (map): `north` is DCS `x`, `east` is
-DCS `z`, `alt` is meters above sea level (DCS `y`). An entity on a theater that is not
-loaded stays virtual until that theater is loaded again.
+DCS `z`, `alt` is meters above sea level (DCS `y`). A campaign has one theater, its
+mission file's `theatre`, and a position on another theater is `INVALID_FIELD`. While the
+campaign's mission does not run, no entity materializes. A live entity stays live until
+the generation changes, then follows Lifecycle: `VIRTUAL` when the new generation is not
+the campaign's mission, `MATERIALIZING` when it is ([spec/world.md](../spec/world.md),
+"Positions and theaters").
 
 ## Sessions, roles and the lease
 
@@ -223,13 +231,14 @@ when it comes.
 | `INVALID_FIELD`, `UNMANAGED_ENTITY`, `CONFIRMATION_REQUIRED`, `CAMPAIGN_EXISTS` | Fix the request. Do not retry it as is. |
 | `IDEMPOTENCY_MISMATCH` | The key was used for another change. Use a new key. |
 | `TOKEN_REQUIRED`, `ROLE_REQUIRED` | Send a valid token with a role that allows the call. Do not retry as is. |
-| none (`UNSPECIFIED`), gRPC `FAILED_PRECONDITION` | Read `field` and the message. [spec/errors.md](../spec/errors.md) lists each case, such as a theater with no template. |
+| none (`UNSPECIFIED`), gRPC `FAILED_PRECONDITION` | Read `field` and the message. [spec/errors.md](../spec/errors.md) lists each case, such as a play copy that does not build. |
 | `ENTITY_NOT_FOUND` and the other `*_NOT_FOUND` | The thing does not exist, or was removed and purged. A `NOT_FOUND` from `RemoveEntity` means done. |
 | `LEASE_LOST`, `NOT_CONTROLLER` | Take the lease again, then send the call again with the same key. |
 | `LEASE_HELD` | Another controller is running. Wait, or stop. |
 | `NO_ACTIVE_CAMPAIGN`, `CAMPAIGN_NOT_ACTIVE` | Activate the campaign, or name the active one. |
 | `CAMPAIGN_READ_ONLY` | The campaign is finished. |
-| `THEATER_NOT_LOADED` | Load the entity's theater first. |
+| `MISSION_NOT_LOADED` | `DoEffect`, `Capture`, `Materialize`, `InvokeLua` or `EvalLua` while the campaign's mission does not run: a load is owed or has not begun, or someone loaded another mission. The sidecar sends nothing to DCS. Every other call is stored and takes effect once the campaign's mission runs. Read the reasons in `GetServerStatus`. With `load_owed`, wait for the load. With `load_failed`, fix the cause the status names, then call `Reload`. With `other_mission`, call `Reload`. |
+| `MISSION_FILE_NOT_FOUND`, `MISSION_FILE_REJECTED`, `MISSION_FILE_IN_USE` | `CreateCampaign` named a file the mission folder lacks, a file that fails a check (`field` `mission_file`; the message names the check), or a file another unfinished campaign names; `MISSION_FILE_REJECTED` also comes from `ActivateCampaign` on a campaign that names no mission file (made by an older sidecar). Ask the operator, or name another file. |
 | `QUEUE_FULL` | The command queue to DCS is full. Back off, then send again with the same key. |
 | `DCS_NOT_READY` | No DCS is attached, it is loading, or it is hung. Wait for a healthy `GetServerStatus`, then send again. |
 | `CONSUMER_TOO_SLOW` | Your stream fell behind and ended. Open it again from your last revision or sequence number. |
@@ -260,30 +269,58 @@ Each service is one file in [proto/nanoprobe/v1alpha1/](../proto/nanoprobe/v1alp
 
 | Call | Purpose |
 |---|---|
-| `CreateCampaign` | Make a campaign, with its theaters and clock; optionally activate it |
+| `CreateCampaign` | Make a campaign on a mission file (`mission_file`, a file name in the operator's mission folder), with its clock; optionally activate it |
 | `ListCampaigns`, `GetCampaign` | Read campaigns |
-| `ActivateCampaign` | Load the campaign's mission and restore it; suspends the active one |
+| `ActivateCampaign` | Build the campaign's play copy, load it and restore the campaign; suspends the active one |
 | `SuspendCampaign` | Capture, checkpoint and close; DCS keeps running unmanaged |
 | `FinishCampaign` | Suspend, then make the store read-only with an outcome |
 | `ExportCampaign` | The store as line-per-record text |
 | `DeleteCampaign` | Delete one that is not active; needs `confirm_name` |
 | `BackupCampaign`, `ListCampaignBackups` | Take and list backups. Restoring is offline (operator guide) |
-| `SetCampaignTemplate` | Give the campaign its own mission template for one theater |
 
-`Campaign.clock` is the campaign's date and time. For the active campaign it is the
-date and start time its running mission was written with, plus the model time since.
-For any other campaign, and for the active one while no mission of its own runs (after
-a DCS restart), it is the clock its record holds. The record takes the clock at
-creation, and again at each checkpoint, reload, suspend, finish, switch to another
-campaign, DCS restart and sidecar stop. The weather of the running mission cannot be
-read.
+`Campaign.clock` is the campaign's date and time. For the active campaign it is the date
+and start time its running mission was written with, plus the model time since. For any
+other campaign, and for the active one while its mission does not run, it is the clock
+its record holds. The record takes the clock at creation, at each checkpoint, at each
+play copy build (activation, `Reload`, the load at a DCS start), at suspend, at finish,
+at the start of another mission and at sidecar stop. The clock follows DCS's model time,
+counted from each new generation of the campaign's mission. When an administrator
+restarts the running mission in DCS, it starts earlier than the clock reached; when the
+operator's own file is loaded right after it, its start can be earlier or later. The sidecar reports that in a `CLOCK_REWOUND`
+mission event and a status reason (`clock_rewound`), and the next load carries the clock
+as it is then, counted from the restarted generation; the time the restart set back is
+not recovered. A load's build records the clock reached and writes it into the copy as
+its start, or `NextMission.start` when it is set. Until the load's generation begins, and
+while another mission or none runs after a failed load, the clock is the
+record's and does not advance; a write retried under `copy_held` keeps the build's start.
+A start you set with `UpdateMission` (`NextMission.start`) stays set
+until a generation of the load that uses it begins; a load that does not begin a
+generation leaves it set for the next load. A generation of another mission is reported
+as an `OTHER_MISSION` mission event and the status reason `other_mission`; the boot mission
+while its start load is owed reports only `load_owed`. With no clock
+given at creation, the clock is the file's date and start time. The weather of the
+running mission cannot be read.
 
-An activation, a `CreateCampaign` that activates, or a `Reload` fails with
-`FAILED_PRECONDITION` and the field `theater` when the theater has no template, the
-template does not parse, or the mission does not render. Nothing changes then. A
-mission that renders but cannot be saved fails the same way, after the groups are
-captured. An airport in the next-mission settings that the template lacks fails with
-`INVALID_FIELD` on `next.dynamic_spawn`.
+`CreateCampaign` reads the file and checks it. It fails with `INVALID_FIELD`,
+`MISSION_FILE_NOT_FOUND`, `MISSION_FILE_REJECTED` or `MISSION_FILE_IN_USE`, all on the
+field `mission_file`, and creates nothing. An activation, a `CreateCampaign` that
+activates, or a `Reload` fails with `FAILED_PRECONDITION` when the play copy does not
+build (with `[missions] dir` or `dcs_dir` empty it does not), and changes nothing before
+the capture. An activation, or a `CreateCampaign` that activates, also fails with it while
+a load the sidecar sent awaits its generation (in flight, or applied with its generation
+not yet begun); an owed load not yet sent does not refuse it. A play copy that builds but cannot be written for a reason
+other than a refused rename (disk full, permission) fails the same way, after the groups
+are captured. A build that an `UpdateMission` sent during a `Reload`'s capture makes fail
+is refused after the groups are captured. A refused rename means something holds that
+copy (DCS holds the one it runs): the sidecar writes the other one. When both are refused, the call still succeeds, and the status reports `copy_held`
+until the write lands. A file that later fails a check or
+cannot be read refuses nothing: the load uses the last good copy of the file, and the
+status reports `file_rejected`. An operator's file that drops a name a stored mission
+setting needs, such as an airport for `dynamic_spawn`, fails the check the same way. An
+`UpdateMission` that names something neither the file nor the last good copy holds fails
+with `INVALID_FIELD` on `mission` and stores nothing. One the file lacks but the last
+good copy holds is stored; the next load uses the last good copy and reports
+`file_rejected`.
 
 ### CommandsService (`commands.proto`)
 
@@ -331,10 +368,11 @@ Other parts of an order or a spec are not built either, and fail with `INVALID_F
 
 **Coalitions.** A `GroupSpec` or `StaticSpec` names a country, not a coalition. DCS
 takes the coalition from the country, and the mission says which coalition holds each
-country (PRIOR, [ADR 0028](adr/0028-coalitions-from-objects-and-countries.md)). To
-place a neutral object, give it a country that the theater's mission template lists
-under the neutral coalition. The World service shows the coalition the mission gives
-the country.
+country (PRIOR, [ADR 0028](adr/0028-coalitions-from-objects-and-countries.md)). To place
+a neutral object, give it a country that the campaign's mission file lists under the
+neutral coalition, or set the side of a country with `UpdateMission` (`coalitions`),
+which takes effect at the next load. The World service shows the coalition the mission
+gives the country.
 
 `ClearDebris` removes wrecks, craters and debris in a volume. A `Column` is a square on
 the map that clears at every height and needs no terrain height. A `Sphere` and a
@@ -380,10 +418,10 @@ the last state of a unit the store holds ("What the sidecar adds to DCS's events
 
 | Call | Purpose |
 |---|---|
-| `GetServerStatus` | Health verdict, sim state, loaded theater, achieved sampling periods, overhead, queues, store size, backups, DCS IDs left |
-| `SetNextMission` | Theater, start time, typed weather, briefing text, briefing images and airports with dynamic spawn for the next load |
-| `SetMissionFile`, `ListMissionFiles` | Images and sounds the campaign packs into its missions: briefing images, sounds for `DoEffect` `sound`, pictures, broadcasts and the template's triggers, and kneeboard pages |
-| `Reload` | Write the campaign's mission and load it; the campaign is restored after the load |
+| `GetServerStatus` | Health verdict, sim state, loaded mission, the active campaign's mission reasons, achieved sampling periods, overhead, queues, store size, backups, DCS IDs left |
+| `UpdateMission`, `GetMission` | Set, with a field mask, or read the campaign mission's parameters for the next load (`NextMission`): start time, typed weather, briefing text, briefing images, airports with dynamic spawn, forced options and coalitions |
+| `SetMissionFile`, `ListMissionFiles` | Images and sounds the campaign packs into its missions: briefing images, sounds for `DoEffect` `sound`, pictures, broadcasts and the mission file's triggers, and kneeboard pages |
+| `Reload` | Build the campaign's play copy from the operator's file and the stored parameters, and load it; the campaign is restored after the load. It also brings the campaign's mission back after someone else loaded another mission |
 
 ### PlayersService (`players.proto`)
 
@@ -558,16 +596,16 @@ what a client draws (LIVE on DCS 2.9.31.29434).
 
 A call that names a file may name one only in a folder the operator lists in
 `[missions] template_dirs`. The sidecar reads that file once, at the call, and stores
-the result. The shared per-map templates are in `[missions] dir`, and each activation
-or reload writes the mission from the theater's template there.
-[mission-templates.md](mission-templates.md) explains each kind:
+the result. The campaign's own mission is not one of them: it is a file in
+`[missions] dir`, named by `CreateCampaign`, and the sidecar never changes it.
+[campaign-missions.md](campaign-missions.md) explains each kind:
 
-- **Mission templates.** One per map, saved in the Mission Editor. The sidecar writes
-  each campaign's mission from it, changing the date, start time, weather, briefing
-  text and images, the campaign's files, and the dynamic-spawn and hot-start settings
-  of the airports the controller names.
-  `SetCampaignTemplate` gives a campaign its own. Units placed in the template stay
-  unmanaged.
+- **The campaign's mission.** A `.miz` the operator saves in the Mission Editor. Each
+  load builds a play copy from the file as read just before, with only the values the
+  campaign sets changed: the date, start time, weather, briefing text and images, the
+  campaign's files, the dynamic-spawn and hot-start settings of the airports the
+  controller names, forced options and coalitions. The operator's edits to everything
+  else take effect at the next load. Units placed in the file stay unmanaged.
 - **Group templates.** `PutGroupFromTemplate` makes a ground group from one entry of a
   `templates.lua` file, at an anchor and heading.
 - **Static templates.** `PutFromStaticTemplate` makes every vehicle group and static of
@@ -668,10 +706,14 @@ cites them.
   sends one when ground crew rearm a player's aircraft is UNVERIFIED. A player's
   ammunition is read again at the next takeoff. Flares and chaff cannot be read.
 - **Restarts.** The sidecar saves positions and life every 5 s, and stock as each change
-  is read. After a DCS restart, each group on the loaded map is spawned from its last
-  stored state, and its order continues. After a crash the restored values are up to one
-  checkpoint old. Ammunition is not stored. After a restart, DCS runs the mission its
-  own settings name. The campaign's next `Reload` loads the campaign's mission.
+  is read. After a DCS restart, DCS boots into the mission its own settings name (LIVE
+  under Wine, [results](results/2026-12-02-mission-file-rewrite.md); PRIOR on Windows).
+  At its first attach, the sidecar loads the active campaign's mission. Once that
+  mission runs, each group is spawned from its last stored state, its order continues,
+  and airbase owners and stocks are set to their last known values. Until then the
+  sidecar spawns, destroys and sets nothing. After a crash the restored values are up to
+  one checkpoint old. Ammunition is not stored. If someone loads another mission, the
+  sidecar does no work in it until a `Reload`, an activation or the next DCS start.
 - **Ruins.** A destroyed campaign static stays dead and stays in the world. After a
   reload or restart, DCS shows a dead static in its place. How a restored ruin looks
   depends on its type ([spec/world.md](../spec/world.md), "Ruins").
@@ -838,7 +880,8 @@ runs them against the fake sidecar, with no DCS.
 `NOT_CONTROLLER`, acquire again and resend in-flight calls with their keys.
 `ReleaseLease` on exit.
 
-**2. Start a campaign and spawn a group.** `CreateCampaign` with `activate`. `PutGroup`
+**2. Start a campaign and spawn a group.** `CreateCampaign` with the `mission_file` name
+and `activate`. `PutGroup`
 with ID 0, a `GroupSpec` and a route order; keep the returned `group_id` and
 `spec_revision`. `ListWorld`, then `WatchWorld` from its revision, until the group's
 state is `LIVE` and `applied_spec_revision` reaches the returned `spec_revision`.
@@ -877,24 +920,26 @@ Hide the layer with `PutMarkupGroup` and `visible` false.
 `UNIT_LEFT_REMOVED`. Decide: `ResolveMember` with `DEAD` to record a death, or
 `RESTORE` to let its group's next spawn include it.
 
-**8. Change the weather and reload.** `SetNextMission` with theater, start, typed
-weather (`conditions`) and dynamic-spawn airports, then `Reload`. Set only the weather
-fields you change: the others keep the template's. The sim keeps the temperature within
-the map's range for the mission's date, so set a date that fits it (LIVE,
-`docs/results/2026-11-26-mission-content.md`, runs 1, 3 and 4). Give dynamic-spawn
-airports their aircraft with `SetWarehouseStock`.
-`Reload` is refused with `FAILED_PRECONDITION` while a mission load is owed: right after
-an activation, a `CreateCampaign` that activates, or another `Reload`, until DCS loads
-that mission. Wait until `GetServerStatus` shows the next `mission_generation` in `now`,
-then send `Reload` again with a new idempotency key.
+**8. Change the weather and reload.** `UpdateMission` with `start`, typed weather
+(`conditions`) and dynamic-spawn airports in the field mask, then `Reload`. Set only the
+weather fields you change: the others keep the mission file's. The sim keeps the
+temperature within the map's range for the mission's date, so set a date that fits it
+(LIVE, `docs/results/2026-11-26-mission-content.md`, runs 1, 3 and 4). Give
+dynamic-spawn airports their aircraft with `SetWarehouseStock`. `Reload` is refused with
+`FAILED_PRECONDITION` while `load_owed` holds: a load is owed, in flight, waiting under
+`copy_held`, or applied with its generation not yet begun (right after an activation, a
+`CreateCampaign` that activates, another `Reload`, or a DCS start). Wait until
+`GetServerStatus` no longer reports `load_owed`: the next `mission_generation` shows in
+`now`, or the status reports `load_failed` with its cause. Then send `Reload` again with
+a new idempotency key.
 
 **8a. Brief the next mission.** `SetMissionFile` for each image and sound, by its path
-in a folder of `[missions] template_dirs`. Then `SetNextMission` with `briefing` (the
+in a folder of `[missions] template_dirs`. Then `UpdateMission` with `briefing` (the
 sortie name, the situation and each coalition's task) and `briefing_images` (file names,
 in order, per coalition, and `coalition_selection` for the screen where a player picks
 a coalition), and `Reload`. The name and description in the server list are server
 settings (`serverSettings.lua`), which nanoprobe does not change. A sound with the name
-of one the template's triggers play replaces its bytes, so the trigger plays the new
+of one the mission file's triggers play replaces its bytes, so the trigger plays the new
 sound (ED-CODE: a trigger names the file by its key; that a client hears it is
 UNVERIFIED). After the load, `DoEffect` plays a file by its name with `sound` and shows
 one with `picture` (LIVE, `docs/results/2026-11-26-mission-content.md`, runs 3 and 4),

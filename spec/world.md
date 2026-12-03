@@ -65,6 +65,33 @@ the new value is not one an `AIRBASE_OWNER` or `WAREHOUSE_SET` the sidecar appli
 An applied `WAREHOUSE_ADJUST` changes the desired counts of the items it names, clamped
 at 0, and is never sent again.
 
+### Airbase owner and stock
+
+The store keeps the last known owner and inventory of every airbase the campaign's
+mission holds, mission and spawned FARPs alike, by name: the last sample of its owner and
+of every item and liquid, written at the checkpoint as positions are. A controller's set
+value and a change DCS made (a capture, a draw) both become the last known value once
+sampled. A crash of DCS loses what changed since the last checkpoint. Samples taken
+while the campaign's mission does not run are not play: they change no last known value
+and no desired value, and are not journalled as facts (spec/persistence.md, "No work
+outside the campaign's mission").
+
+After a new generation of the campaign's mission (a load, or a restart of the running
+mission, as that section defines them), the airbases start with the owners and stocks of
+the play copy DCS loaded (the operator's file, with the dynamic-spawn changes of
+spec/persistence.md, "The campaign's mission"). Once an airbase's first sample of the
+generation arrives, the reconciler sends its target owner and the target count of every
+item and liquid, each only where the first sample differs, once (`AIRBASE_OWNER`,
+`WAREHOUSE_SET`). The target is the desired value where the controller set one, else the
+last known value. Those first samples are not read as play: they replace no desired
+value and no last known value. A command that does not apply for now (unknown, not sent,
+or `NOT_READY`) is sent again, as a desired one is. From the first sample after its
+commands were answered, samples are play again. An airbase the play copy does not hold
+is skipped, and keeps its last known value. An item of a warehouse category DCS keeps
+unlimited is skipped: an unlimited warehouse ignores a set (LIVE, E6). A spawned FARP's
+airbase is restored the same way once its static is spawned again and sampled. The carry
+of a revised heliport ("Revising a static") applies the same rule within one generation.
+
 ## Names
 
 Every group, unit and static the platform creates has a DCS name that encodes its
@@ -155,7 +182,8 @@ E21c):
 
 Rules:
 
-- The shell writer never puts a name in this form into a mission.
+- The play copy builder never puts a name in this form into a mission, and the last
+  good copy holds none (spec/persistence.md, "The last good copy").
 - An object found in the world whose name parses with a tag other than the active
   campaign's is never bound to an entity of the active campaign. It is reported as
   unmanaged with the warning `foreign_name`. This happens after a campaign is
@@ -288,9 +316,12 @@ theater of the mission that produced them. The public API names the axes:
 | `east` | `z` | Meters, map-local |
 | `alt` | `y` | Meters above sea level |
 
-An entity on a theater that is not loaded stays under campaign authority (virtual)
-until its theater is loaded again. Moving an entity to another theater is a spec change
-by the author.
+A campaign has one theater: its mission file's `theatre` (spec/persistence.md, "The
+campaign's mission"). Every entity, mark and drawing of the campaign is on it; a request
+that names another theater is `INVALID_FIELD`. While the campaign's mission does not
+run, no entity materializes; a live entity stays live until the generation changes, and
+then follows "Lifecycle": `virtual` when the new generation is not the campaign's
+mission, `materializing` when it is.
 
 **Speed and the sample stamp.** `Unit.sampled` is the stamp of the frame the unit's
 last position was read in. `Unit.speed` is the distance between the unit's last two
@@ -469,21 +500,21 @@ and removed when its adoption ends ("Adopted entities").
 
 | From | To | When |
 |---|---|---|
-| `virtual` | `materializing` | The authority is DCS and the entity's theater is loaded. A level condition, checked on every plan. |
+| `virtual` | `materializing` | The authority is DCS and the campaign's mission runs (spec/persistence.md, "No work outside the campaign's mission"). A level condition, checked on every plan. |
 | `materializing` | `live` | The spawn's outcome is `applied` |
 | `materializing` | `unspawnable` | The spawn's outcome is `refused` (spec/errors.md) |
-| `materializing` | `materializing` | The spawn's outcome is `unknown` or `not_sent`, or the mission generation changes: the spawn is sent again |
+| `materializing` | `materializing` | The spawn's outcome is `unknown` or `not_sent`, or the mission generation changes and the new generation is the campaign's mission (spec/persistence.md, "No work outside the campaign's mission") and the authority is DCS: the spawn is sent again once that mission runs |
 | `materializing` | `lost` | Every member without a death fact is held (see "Respawn gate"), so no member may be spawned. Never `dead`: only death facts, or the author's lost policy `dead`, make a group `dead`. |
-| `materializing` | `virtual` | The authority is the campaign, or the entity's theater is not loaded, no spawn of it is unanswered, and none was `unknown` in this generation (DCS may hold it; the spawn is sent again, answered `AT_REVISION`, and the group leaves through `live`) |
+| `materializing` | `virtual` | The authority is the campaign, or the campaign's mission does not run, no spawn of it is unanswered, and none was `unknown` in this generation (DCS may hold it; the spawn is sent again, answered `AT_REVISION`, and the group leaves through `live`) |
 | `live`, `materializing`, `dematerializing`, `lost`, `virtual` | `dead` | The last member's death fact arrives (see the conditions below) |
 | `live` | `dematerializing` | The authority moves to the campaign |
 | `dematerializing` | `virtual` | The destroy is applied (the agent's `APPLIED`, which while paused comes before DCS lets go), or the agent answers `NOT_BOUND`: a capture-and-destroy that ran in full, or the `GROUP_DESTROY` or `STATIC_DESTROY` sent after a capture, or after a capture-and-destroy that was `refused`, `unknown` or `TOO_LARGE`. The entity keeps the captured state, or else its last checkpointed state. Also when the mission generation changes first. |
 | `dematerializing` | `lost` | The destroy was `refused` or `unknown` `destroy_retries` times (spec/config.md). The error is kept as the entity's last error. |
-| `live`, `materializing` | `virtual` | The mission generation changes and the new mission's theater is not the entity's, or the authority is the campaign |
+| `live`, `materializing` | `virtual` | The mission generation changes and the new generation is not the campaign's mission, or the authority is the campaign |
 | `live` | `lost` | A full enumeration finds no member of the group, and no death fact explains it |
-| `live` | `materializing` | The mission generation changes (a reload or a DCS restart), the theater is still the entity's and the authority is DCS |
+| `live` | `materializing` | The mission generation changes (a reload, or a restart of the running play copy), the new generation is the campaign's mission (the rule of spec/persistence.md, "No work outside the campaign's mission") and the authority is DCS |
 | `lost` | `live` | A later full enumeration finds the group |
-| `lost` | `materializing` or `virtual` | The mission generation changes: `materializing` if the new mission's theater is the entity's and the authority is DCS, else `virtual` |
+| `lost` | `materializing` or `virtual` | The mission generation changes: `materializing` if the new generation is the campaign's mission and the authority is DCS, else `virtual` |
 | `lost` | `materializing` | The author's policy is respawn, the authority is DCS, a full enumeration used since the sidecar started, since the last `HELLO`, since the last `GAP` of events finds no object of the entity (for an entity that went `lost` after its destroys failed, one that began after it went `lost`), and the respawn gate is open (see "Respawn gate"). Until the enumeration the binding mirror may lack objects DCS holds, such as those of an entity that went `lost` after its destroys failed. The spawn carries a new spec revision: the agent still holds the old one for this generation and would answer `AT_REVISION`. |
 | `lost` | `dead` | The author's policy is mark dead |
 | `unspawnable` | `virtual` | The author changes the spec; its last error is cleared. It materializes from `virtual` by the level condition above. |
@@ -549,8 +580,8 @@ only a `RemoveEntity` does, after which its ruin is destroyed and its rows purge
 a removal (`Unit.left`).
 
 The reconciler keeps DCS holding the static's dead object wherever DCS would hold a live
-static: the static is not removed, its authority is DCS, and the loaded mission's
-theater is its own.
+static: the static is not removed, its authority is DCS, and the campaign's mission
+runs.
 
 | Case | The reconciler sends |
 |---|---|
@@ -902,7 +933,7 @@ templates in a file of the same form is UNVERIFIED. The administrator provides t
 file; the
 call names it by its path as the sidecar opens it, in a folder that
 `[missions] template_dirs` lists (spec/config.md), under the path rules of
-`SetCampaignTemplate` (spec/persistence.md, "Set a template").
+spec/persistence.md, "Paths under template_dirs".
 
 The sidecar reads the file once, converts the named template to a group spec, and
 journals the group as `PutGroup` journals one of that spec. The store keeps the spec
@@ -911,7 +942,7 @@ and the group is changed afterwards with `PutGroup`. The path and the template's
 are written to the sidecar's standard error. A repeat under an answered idempotency key
 returns the first answer whatever has become of the file.
 
-The file is read as data, by the reader that reads a mission template's members. No
+The file is read as data, by the reader that reads the campaign mission file's members. No
 code from it runs. The reader takes one assignment of a name to a value and nothing
 after it. A value is a table constructor, with `[key] = v`, `name = v` and positional
 fields separated by `,` or `;`; a double-quoted, single-quoted or long-bracket string;
@@ -1086,7 +1117,8 @@ The old airbase's state is carried to it:
   after an unknown outcome, carries the first airbase's state to the newest one. A
   spawn's result from an earlier generation changes nothing of the airbase.
 - What DCS changed between the last sample and the replace is lost: a draw or a capture
-  since then is not carried. A new mission generation carries nothing.
+  since then is not carried. A new mission generation carries nothing of this kind: it
+  restores the last known values ("Airbase owner and stock").
 
 Whether players on the old airbase's pads keep their aircraft is UNVERIFIED.
 
@@ -1191,7 +1223,7 @@ optional `displayName`, `pylons` (each `{CLSID, num, settings?}`) and `tasks`
 docs/results/2026-11-24-payload-presets.md). The sidecar does not merge: a request
 names one file, by its path as the sidecar opens it, in a folder that
 `[missions] template_dirs` lists (spec/config.md), under the path rules of
-`SetCampaignTemplate` (spec/persistence.md, "Set a template"). The sidecar never lists
+spec/persistence.md, "Paths under template_dirs". The sidecar never lists
 a folder of the DCS install; an administrator copies the files to use, or lists the
 profile's `MissionEditor/UnitPayloads` folder.
 
@@ -1462,7 +1494,7 @@ rounded to 1 mm. `spec/drawing.golden` holds one lowering of each kind.
 
 **Checks.** A put is `INVALID_ARGUMENT`, naming the field, when:
 
-- the theater is empty or not one of the campaign's;
+- the theater is empty or not the campaign's;
 - a coordinate is not finite, or a point is more than 10,000 km from 0;
 - a radius, half-axis, length, width or corner radius is not from 1 m to 10,000 km, or a
   heading is not finite;
@@ -1490,8 +1522,8 @@ circle's radius, and the audience is the same: DCS keeps the drawing's ID and pl
 emits no event (LIVE). Any other change to the call (a point, a size, a heading, read only,
 another kind's text, the call's shape) or to the audience adds the drawing again under a new
 ID, on top ("Redraw order"). So does a put whose call is unchanged but whose typed form
-changed, such as a new theater or a quad given again as a rectangle with the same corners.
-A theater or kind change that comes with a style change is applied in place: DCS draws
+changed, such as a quad given again as a rectangle with the same corners.
+A kind change that comes with a style change is applied in place: DCS draws
 neither. The platform does not move single points in place:
 `setMarkupPositionStart` re-fills through the moved first point only, and
 `setMarkupPositionEnd` adds an outline segment and leaves the fill (LIVE), so neither moves

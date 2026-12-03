@@ -26,10 +26,10 @@ DCS. It reports DCS's health; restarting DCS is the host's job.
    one with `--profile DIR`.
 4. Write `sidecar.toml` from the example in the archive. On Wine, also write
    `nanoprobe/agent.toml` in the profile with `[transport] map_path` (below).
-5. Save a mission template for each map in the mission folder
-   ([mission-templates.md](mission-templates.md)).
+5. Save the mission each campaign runs on, as a `.miz` file in the mission folder
+   ([campaign-missions.md](campaign-missions.md)).
 6. Start DCS. Start the sidecar: `nanoprobe-sidecar run --config sidecar.toml`.
-7. Check: `nanoprobe doctor --sidecar-config sidecar.toml --theater <map>`.
+7. Check: `nanoprobe doctor --sidecar-config sidecar.toml --mission <file>.miz`.
 
 Install writes only into the profile: the loader `Scripts/Hooks/nanoprobe-hook.lua`, the
 `nanoprobe/` folder, and one marked block in `Config/autoexec.cfg` that adds
@@ -90,6 +90,28 @@ attach. Low disk space (`store_space_low`), failed backups (`backup_error`) and 
 mark IDs left (`dcs_ids_low`) are reported apart and never change the verdict or the
 exit code. Do not restart DCS for them.
 
+The status also reports the active campaign's mission apart from the verdict: whether it
+runs, the file name DCS reports, and the reasons that hold now (`load_owed`,
+`load_failed`, `other_mission`, `copy_held`, `file_rejected`, `clock_rewound`). They
+never change the verdict or the exit code ([spec/errors.md](../spec/errors.md), "The
+campaign's mission"). While the campaign's mission does not run, the sidecar spawns,
+destroys and sets nothing in DCS.
+
+- `load_owed`: the load is on its way. Wait.
+- `load_failed`: read the cause, fix it, and ask the controller for a `Reload`, or
+  restart DCS.
+- `other_mission`: someone loaded another mission. A `Reload`, an activation or the
+  next DCS start brings the campaign back.
+- `copy_held`: close whatever holds the `.nanoprobe/` copy, such as a Mission Editor
+  that opened it. The write retries each second.
+- `file_rejected`: fix the file and save it ([campaign-missions.md](campaign-missions.md)).
+  For `names no mission file`, or a file that would not fit in the store, finish the
+  campaign and create one that names a file that fits.
+- `clock_rewound`: the campaign's mission was restarted in DCS, or your own file was
+  loaded right after it, with a start that differs from the campaign clock; the clock
+  now follows that start. Nothing to fix; the next `Reload` carries the clock as it is
+  then.
+
 A watchdog may restart DCS on `hung` or `gone`. That policy is yours.
 
 ## When DCS is hung
@@ -125,9 +147,15 @@ started again by hand after each DCS restart. That the compose overlay's restart
 policy brings it back after the DCS container restarts is UNVERIFIED
 ([acceptance.md](acceptance.md), criterion 3).
 
-Once the sidecar is back, it restores the active campaign. Each group on the loaded map
-is spawned from its last stored state. DCS runs the mission its own settings name. The
-campaign's next `Reload` loads the campaign's mission.
+Once the sidecar is back, it attaches to the new DCS and loads the active campaign's
+mission, whatever mission DCS started. Then it spawns each group from its last stored
+state and sets airbase owners and warehouse stocks to their last known values. DCS's own
+server settings only choose the boot mission (LIVE under Wine,
+[results](results/2026-12-02-mission-file-rewrite.md); PRIOR on Windows), so a restart
+runs the boot mission first and the campaign's mission after it. A player who joins
+between the two goes through the second load. With no campaign active, the sidecar loads
+nothing. If an administrator loads another mission in DCS, the sidecar does no work
+until the next `Reload`, activation or DCS start.
 
 ## When the agent is disabled
 
@@ -196,7 +224,9 @@ nanoprobe restore --store <store dir> --campaign <id> --backup <n>
 
 It keeps the store it replaces as `restore-<time>/store.sqlite` in the campaign's
 folder, suspends the campaign unless the backup is finished, and keeps entity IDs and
-revisions above both copies'. The event history is not rolled back.
+revisions above both copies'. It refuses a backup of an unfinished campaign when another
+unfinished campaign names the same mission file, and names that campaign. The event
+history is not rolled back.
 `ListCampaignBackups` lists the backups ([spec/persistence.md](../spec/persistence.md),
 "Backups" and "Restore a backup").
 
@@ -258,11 +288,17 @@ Controllers built for 0.3 need changes too (the controller guide and
   `ListWorld` and `WatchWorld` show them. The sidecar keeps them in the store, and a
   campaign backup carries them.
 
+**Campaign mission files.** A campaign made before campaigns named a mission file names
+none. It cannot be activated (`MISSION_FILE_REJECTED`), and an active one runs with no
+load and reports `file_rejected` (`names no mission file`). To go on, finish or suspend
+it and create a new campaign that names a `.miz` in the mission folder
+([campaign-missions.md](campaign-missions.md)).
+
 ## Uninstall
 
 Uninstall deletes the profile's `nanoprobe` folder and everything in it, a mission
-folder kept there included. Move per-map templates to a mission folder outside
-`nanoprobe/`, and other template files to a folder `[missions] template_dirs` lists,
+folder kept there included. Move the campaigns' mission files to a mission folder
+outside `nanoprobe/`, and template files to a folder `[missions] template_dirs` lists,
 before you uninstall ([install.md](install.md), "Uninstall").
 
 Quit DCS, then run `uninstall.cmd` on Windows or `./uninstall.sh --wine-prefix

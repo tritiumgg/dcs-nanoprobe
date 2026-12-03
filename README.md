@@ -174,8 +174,11 @@ keeps working as long as the DCS functions it calls are still there. After an up
 - **Map drawings that stay put.** Marks and drawings have names and layers, keep their
   drawing order, and come back after a reload. Shapes known to crash DCS cannot be
   sent.
-- **Warehouses and airbase owners.** They are read on a schedule. What your controller
-  sets is applied again after each reload.
+- **The campaign's mission at every DCS start.** With a campaign active, the sidecar
+  loads its mission each time DCS starts, whichever mission DCS booted. DCS's own server
+  settings only choose the boot mission.
+- **Warehouses and airbase owners.** They are read on a schedule. The last values come
+  back after each reload and restart, and what your controller sets is applied again.
 
 ## What a controller can do
 
@@ -205,14 +208,15 @@ start.
    [releases page](https://github.com/tritiumgg/dcs-nanoprobe/releases).
 2. Install the agent into the server's DCS profile, and write the sidecar's settings.
    [docs/install.md](docs/install.md) has each step for Windows and Linux.
-3. In the Mission Editor, save one mission for each map you will use. The sidecar
-   builds each campaign's mission from it.
-   [docs/mission-templates.md](docs/mission-templates.md) says how.
+3. In the Mission Editor, save the mission a campaign runs on, as a `.miz` file in the
+   mission folder. A campaign names that file when you create it. The sidecar never
+   changes your file; it runs play copies built from it.
+   [docs/campaign-missions.md](docs/campaign-missions.md) says how.
 4. Start DCS. Then start the sidecar, and check the setup:
 
    ```sh
    nanoprobe-sidecar run --config sidecar.toml
-   nanoprobe doctor --sidecar-config sidecar.toml --theater Caucasus
+   nanoprobe doctor --sidecar-config sidecar.toml --mission MyCampaign.miz
    ```
 
 5. Run the hello example in [Rust](examples/hello-rust),
@@ -229,7 +233,7 @@ Each release archive also carries the documents and the
 ## Configuration
 
 - **`sidecar.toml`** is the sidecar's settings file; its `--config` argument names it.
-  It names the mapped file, the agent's token, the folder of mission templates, and
+  It names the mapped file, the agent's token, the folder of campaign missions, and
   where campaigns are stored. It also sets the API's address and access tokens.
 - **`agent.toml`**, in the profile's `nanoprobe` folder, sets up the agent. Windows
   needs none when the sidecar runs as the same user as DCS. Under Wine it names the
@@ -304,7 +308,8 @@ read slice. The figures span the runs in three test reports:
   trust.
 - **No client libraries are published.** You generate one from the release's API
   schema with your language's gRPC tools ([docs/api-clients.md](docs/api-clients.md)).
-- **No missions are included.** You save the mission templates yourself.
+- **No missions are included.** You save each campaign's mission yourself. A campaign
+  has one mission file and one theater.
 - **Mission Editor group and static templates make ground groups and statics
   only.** Aircraft and ships are placed directly.
 

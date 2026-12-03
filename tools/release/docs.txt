@@ -4,11 +4,11 @@
 # from one of them to a file not listed here names the release's tag on GitHub.
 README.md
 docs/api-clients.md
+docs/campaign-missions.md
 docs/configuration.md
 docs/controller-guide.md
 docs/first-campaign.md
 docs/install.md
-docs/mission-templates.md
 docs/operator-guide.md
 docs/release-notes.md
 skills/nanoprobe/README.md

@@ -2,8 +2,8 @@
 
 Empty missions saved from the DCS Mission Editor, one per map, for the tests and for
 `cargo xtask`. They are test fixtures: no release archive, image or installer carries
-them. A server's administrator saves their own per-map templates
-(docs/mission-templates.md).
+them. A server's administrator saves their own campaign missions
+(docs/campaign-missions.md).
 
 | File | Map |
 |---|---|

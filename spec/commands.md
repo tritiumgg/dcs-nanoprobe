@@ -145,15 +145,21 @@ commands after the last `in_head` the sidecar read. Every unanswered command of 
 a new `agent_boot`, and then resolves `unknown`, whatever its position, whether or not
 the sidecar was running when DCS died. The breadcrumb (`crumb_arg`) names the command
 that was running when DCS died; it is in `crash.log` (spec/install.md) and in the
-status block, which the command-line inspector shows.
+status block, which the command-line inspector shows. A mission load that was `APPLIED`
+in that boot, with its generation not begun, ends `load_owed` without `load_failed`, and
+the new boot's start load replaces it (spec/persistence.md, "The load at every DCS
+start").
 
 **After the kill switch** the agent writes no further `HELLO` until the process exits,
 so the sidecar resolves its commands as after DCS dies. `CONTROL_LOST` stays set in
 the status block if a control record was lost.
 
 What the sidecar does about `unknown` is in spec/errors.md. After a DCS restart the
-agent's memory is empty, and the sidecar starts a new epoch and materializes from the
-store (spec/world.md).
+agent's memory is empty, and the sidecar starts a new epoch. With a campaign active it
+loads the campaign's mission, and materializes from the store once that load's
+generation begins (spec/persistence.md, "The load at every DCS start"). A
+`MISSION_LOAD` that the old process left `unknown` is not sent again: the load at the
+new start replaces it.
 
 ## Budget
 
@@ -1019,7 +1025,7 @@ on a client, and whether a file outside the mission plays, is UNVERIFIED.
 | 0x0024 | u32 | vertical | The Mission Editor's vertical alignment value |
 | 0x0028 | u32 | size_units | The Mission Editor's size-units value |
 | 0x002C | pad[4] | reserved | |
-| + | str | file | The picture's resource key in the mission, or its file name. The sidecar sends a file name that `l10n/DEFAULT/mapResource` of the shell DCS last applied keys as its key: DCS showed a picture by its key and not by its bare file name (LIVE, docs/results/2026-11-26-mission-content.md) |
+| + | str | file | The picture's resource key in the mission, or its file name. The sidecar sends a file name that `l10n/DEFAULT/mapResource` of the play copy DCS last applied keys as its key: DCS showed a picture by its key and not by its bare file name (LIVE, docs/results/2026-11-26-mission-content.md) |
 
 `PICTURE` and `PICTURE_STOP` run in the hook's state, because `a_out_picture` and its
 scoped forms exist only in the `mission` state (LIVE, step S15), and are native, with no
@@ -1060,7 +1066,7 @@ The handler calls `trigger.action.radioTransmission(file, {x, y, z}, modulation,
 frequency, power, name)`. DCS takes the frequency in Hz, AM as 0 and FM as 1, and the
 file by its path in the mission, `l10n/DEFAULT/<name>`; given by its bare name, the file
 is not heard (LIVE, `docs/results/2026-11-26-mission-content.md`). The sidecar sends a
-file name the applied shell holds in `l10n/DEFAULT/` as that path, and any other value
+file name the applied play copy holds in `l10n/DEFAULT/` as that path, and any other value
 as the API request gives it; a path that breaks the `file` rule below is `INVALID_FIELD`
 `effect.broadcast.file` at the API. A host test checks the mapping; that a client hears
 a broadcast sent through `DoEffect` is UNVERIFIED. What a repeated name does is
@@ -1281,6 +1287,11 @@ once and DCS loads on a later frame (LIVE, docs/results/2026-11-11-server-gate.m
 load DCS cannot do is not in the result: it shows as no `LOADING`, and as the hook's
 log line with what `net.load_mission` returned. The command is an effect and is never
 sent again.
+
+A load DCS takes sets the mission the agent reports (`LIFECYCLE.mission`,
+spec/records.md: the file name without its folder), and the sidecar compares it with the campaign's file name (spec/persistence.md, "No
+work outside the campaign's mission"). Whether a server browser shows the folder of the
+loaded mission (`.nanoprobe/a/`) is UNVERIFIED.
 
 ### Layout: EXTENSION_INVOKE
 

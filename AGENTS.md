@@ -94,7 +94,7 @@ Writing a controller: read `docs/controller-guide.md`. Running a server: read
 | After a change to `proto/` | `mise run proto`: Buf lint, the breaking check, generated code current |
 | After a change to the transport tables in `spec/transport.md` | `mise run spec`: rewrites `spec/transport.golden` |
 | After an intended change to a store encoding or a drawing's DCS call | `NANOPROBE_BLESS=1 cargo test -p nanoprobe-sidecar -p nanoprobe-api --no-default-features`: rewrites the `store.*` and `event.*` lines of `spec/persistence.golden`, and `spec/drawing.golden`. Review the diff. |
-| After an intended change to what the shell writer writes | `NANOPROBE_BLESS=1 cargo test -p nanoprobe-sidecar --lib shell`: rewrites `spec/shell.golden`. Review the diff. |
+| After an intended change to what the play copy builder writes | `NANOPROBE_BLESS=1 cargo test -p nanoprobe-sidecar --lib shell`: rewrites `spec/shell.golden`. Review the diff. |
 | When `target/` grows large, and after `rustup toolchain uninstall` of an old toolchain | `mise run sweep`: removes build output no build used in 14 days, and output of toolchains rustup no longer lists |
 | After a change to a `[profile]` in `Cargo.toml` | `cargo clean`: the old profile's output stays beside the new one until the sweep's 14 days pass |
 | When the work in a git worktree is merged or dropped | `git worktree remove <path>`: each worktree builds its own `target/`, which only removing the worktree deletes |
@@ -141,7 +141,8 @@ On Linux, install `libreadline-dev` and `libncurses-dev` before `mise install`.
 | Agent commands and opcodes | `spec/commands.md` |
 | Settings | `spec/config.md` |
 | Stores, backups, migrations | `spec/persistence.md` |
-| Mission shells: weather, briefing, files | `spec/persistence.md`, "Mission shells" to "When the content takes effect" |
+| The campaign's mission: play copies, last good copy, weather, briefing, files | `spec/persistence.md`, "Campaign operations", "Sidecar start and stop", and "The campaign's mission" to "When the content takes effect" |
+| Airbase owner and stock restore, positions and theaters | `spec/world.md`, "Airbase owner and stock" and "Positions and theaters" |
 | Install layout, doctor, kill switch | `spec/install.md` |
 | Design decisions | `docs/adr/` |
 | Live evidence | `docs/results/` |

@@ -22,14 +22,14 @@ listen = "127.0.0.1:47311"
 dir = "/var/lib/nanoprobe/campaigns"
 
 [missions]
-# The mission folder: the template `<theater>.miz` of each theater a campaign
-# uses. The sidecar writes each campaign's shell under `shells/` there; DCS
-# loads the shells by this path.
+# The mission folder: the `.miz` file of each campaign, which you save in the
+# Mission Editor. The sidecar never writes them. It writes each campaign's play
+# copies under `.nanoprobe/` there; DCS loads the copies by this path.
 dir = "/missions"
-dcs_dir = '<Windows path of the DCS profile>\nanoprobe\missions'
+dcs_dir = '<Windows path of the DCS profile>\Missions\nanoprobe'
 # The folders a controller may name a template file in, as the container sees
-# them: a campaign's own mission template (SetCampaignTemplate), a group
-# template file (PutGroupFromTemplate) and a static template file
-# (PutFromStaticTemplate). None by default: mount a folder read-only into the
+# them: a group template file (PutGroupFromTemplate), a static template file
+# (PutFromStaticTemplate), a payload preset file and an image or sound file
+# (SetMissionFile). None by default: mount a folder read-only into the
 # container and list it here.
 #   template_dirs = ["/templates"]
