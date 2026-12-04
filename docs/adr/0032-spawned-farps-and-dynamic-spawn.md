@@ -73,6 +73,8 @@ Rejected:
   player can spawn.
 - Whether `allowHotStart` and `dynamicCargo` are needed for a spawn is UNVERIFIED.
   Whether a FARP added dead makes its airbase is UNVERIFIED.
-- Whether the editor's airport ID equals `Airbase:getID()` is UNVERIFIED.
+- The editor's airport ID equals `Airbase:getID()` (LIVE,
+  [docs/results/2026-12-03-airport-ids-live.md](../results/2026-12-03-airport-ids-live.md));
+  three FOBs of Afghanistan have no airport ID.
 - The rules are in [spec/world.md](../../spec/world.md) ("Kinds") and
   [spec/sampling.md](../../spec/sampling.md).

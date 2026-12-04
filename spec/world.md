@@ -87,12 +87,26 @@ last known value. Those first samples are not read as play: they replace no desi
 value and no last known value. A command that does not apply for now (unknown, not sent,
 or `NOT_READY`) is sent again, as a desired one is. From the first sample after its
 commands were answered, samples are play again. An airbase the play copy does not hold
-is skipped, and keeps its last known value. An item of a warehouse category DCS keeps
-unlimited is skipped: an unlimited warehouse ignores a set (LIVE, E6). The reconciler
+is skipped, and keeps its last known value. An item of unlimited fuel or munitions is
+skipped: an unlimited warehouse ignores a set (LIVE, E6). The reconciler
 tells it by the first sample: a liquid at 100,000 is unlimited fuel (LIVE,
-docs/results/2026-11-17-person-fixes.md), and a weapon or aircraft is of an unlimited kind
-when the sample of an airbase that is not a spawned FARP lists none of that category
-(UNVERIFIED beyond the airdromes of that result; a FARP's new warehouse is empty). A limited airdrome whose play copy lists no aircraft (an airport `dynamic_spawn` enabled, spec/persistence.md "The campaign's mission") reads as unlimited for aircraft too, so its last known aircraft are not restored: the reconciler reads only the samples, not the play copy's flags. A spawned FARP's
+docs/results/2026-11-17-person-fixes.md), and a weapon is of an unlimited kind when the
+sample of an airbase that is not a spawned FARP lists no weapon (UNVERIFIED beyond the
+airdromes of that result; a FARP's new warehouse is empty). Aircraft are never read as
+unlimited: the restore sets each aircraft kind the last known stock lists. An unlimited
+warehouse lists no aircraft (LIVE, docs/results/2026-11-17-person-fixes.md and
+docs/results/2026-12-03-airport-ids-live.md) unless a script or a `WAREHOUSE_ADJUST` added
+a kind (LIVE for munitions, docs/results/2026-11-17-person-fixes.md; UNVERIFIED for
+aircraft). So a kind the last known stock lists was sampled while the airbase's aircraft
+were limited, or was added that way. An airport whose play copy lists no aircraft (an
+airport `dynamic_spawn` enabled, spec/persistence.md "The campaign's mission") gets its
+last known aircraft back. An airport whose aircraft are unlimited since ignores the set
+(LIVE, E6). Whether its first play sample then lists the kind is UNVERIFIED (`setItem` on
+an unlimited warehouse, spec/commands.md, "Layout: WAREHOUSE_SET"): if it lists none, the
+sample clears the last known aircraft; if it lists the kind, the last known stock keeps
+it, and each generation sends one set that DCS ignores. A kind the last known stock does
+not list is not set: whether DCS lists an aircraft kind at a count of 0 is UNVERIFIED, so
+a kind drained to 0 may keep the play copy's count. A spawned FARP's
 airbase is restored the same way once its static is spawned again and sampled. The carry
 of a revised heliport ("Revising a static") applies the same rule within one generation.
 

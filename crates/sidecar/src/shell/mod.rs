@@ -103,8 +103,9 @@ use nanoprobe_transport::records::days_from_civil;
 /// The dynamic-spawn flags of one airport.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DynamicSpawn {
-    /// The airport's key in the `warehouses` member's `airports` (that it
-    /// equals DCS `Airbase:getID()` is UNVERIFIED).
+    /// The airport's key in the `warehouses` member's `airports`: DCS's
+    /// `Airbase:getID()` of the airdrome (LIVE,
+    /// docs/results/2026-12-03-airport-ids-live.md).
     pub airbase: u64,
     /// `dynamicSpawn`. When true the shell also writes `unlimitedAircrafts`
     /// false.

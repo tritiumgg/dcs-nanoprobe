@@ -3711,15 +3711,23 @@ const UNLIMITED_LIQUID: f64 = 100_000.0;
 
 /// Whether DCS keeps the category of `item` unlimited in a warehouse, by its
 /// sample: unlimited fuel reads 100,000, and an unlimited airdrome lists no
-/// weapon or aircraft (LIVE, docs/results/2026-11-17-person-fixes.md; the
-/// listing of an unlimited kind is UNVERIFIED beyond those). A spawned FARP's
-/// warehouse is new and empty, so an empty listing says nothing there. An
-/// unlimited warehouse ignores a set (LIVE, E6).
+/// weapon (LIVE, docs/results/2026-11-17-person-fixes.md; the listing of an
+/// unlimited kind is UNVERIFIED beyond those). A spawned FARP's warehouse is
+/// new and empty, so an empty listing says nothing there. Aircraft are never
+/// unlimited here: an unlimited warehouse lists none (LIVE,
+/// docs/results/2026-12-03-airport-ids-live.md) unless a script or an
+/// adjustment added a kind (LIVE for munitions,
+/// docs/results/2026-11-17-person-fixes.md; UNVERIFIED for aircraft), so a
+/// kind the last known stock lists was sampled while limited or added that
+/// way, and an airport whose play copy lists none (dynamic spawn) gets
+/// it back. An airport unlimited since ignores the set (LIVE, E6); whether
+/// its next sample lists the kind is UNVERIFIED (spec/world.md, "Airbase
+/// owner and stock").
 fn unlimited(seen: &Stock, item: &Item, farp: bool) -> bool {
     match item {
         Item::Liquid(_) => seen.get(item) == Some(UNLIMITED_LIQUID),
         Item::Weapon(_) => !farp && seen.weapon.is_empty(),
-        Item::Aircraft(_) => !farp && seen.aircraft.is_empty(),
+        Item::Aircraft(_) => false,
     }
 }
 

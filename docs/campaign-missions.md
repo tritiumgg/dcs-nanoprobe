@@ -51,9 +51,11 @@ The values the campaign can set are the parameters of `UpdateMission`:
 - the side of each country (`coalitions`), with the country's placed units.
 
 An airport with dynamic spawn turned on gets a limited aircraft stock, which the
-controller sets with `SetWarehouseStock`. The sidecar does not restore that stock after a
-load: its first sample lists no aircraft, which reads as unlimited, so the controller sets
-it again.
+controller sets with `SetWarehouseStock`. After a load the sidecar restores the aircraft
+stock last seen there, as it restores every stock. An aircraft kind the last sample did
+not list is not set; whether DCS still lists a kind used up to 0 is UNVERIFIED, so such a
+kind may come back at the mission file's count (spec/world.md, "Airbase owner and
+stock").
 
 Play runs on two play copies, `.nanoprobe/a/<name>` and `.nanoprobe/b/<name>` in the
 mission folder. DCS holds the `.miz` it runs open for the whole mission and refuses every
@@ -65,7 +67,8 @@ writes nothing else in the folder.
 
 Airbase owners and warehouse stocks are not written into the file. After a mission
 starts, the sidecar sets each airbase's owner and stock to the last known values, and
-skips a warehouse DCS keeps unlimited (spec/world.md, "Airbase owner and stock").
+skips the fuel and munitions of a warehouse DCS keeps unlimited (spec/world.md, "Airbase
+owner and stock").
 
 ### Weather, briefing and files
 

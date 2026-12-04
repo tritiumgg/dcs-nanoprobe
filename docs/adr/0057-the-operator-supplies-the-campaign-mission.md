@@ -103,8 +103,9 @@ sampled owner and inventory of every airbase, written at the checkpoint as posit
 are. After a new generation of the campaign's mission the reconciler sets the owner and
 the stock once where the first sample differs from the last known value, and does not
 read those first samples as play. A controller's set value and a change DCS made both
-become the last known value. Unlimited warehouses are skipped (an unlimited warehouse
-ignores a set, LIVE, E6).
+become the last known value. The fuel and munitions of an unlimited warehouse are
+skipped (an unlimited warehouse ignores a set, LIVE, E6); aircraft are judged by the last
+known stock (spec/world.md, "Airbase owner and stock").
 
 **`UpdateMission` and `GetMission`** replace `SetNextMission`: an update with a field
 mask of the campaign mission's parameters, and a read of them. `NextMission` loses its
@@ -151,12 +152,9 @@ Rejected:
 - `CreateCampaign` changes, `SetCampaignTemplate` goes, and `SetNextMission` becomes
   `UpdateMission`: a schema break, logged in `proto/BREAKING.md`. The store encoding
   changes for the last good copy and the airbase states.
-- The restore of an airbase's stock skips an aircraft kind whose sample lists no aircraft,
-  because that reads as unlimited. An airport whose `dynamic_spawn` is on has a limited,
-  empty aircraft stock in the play copy, so its last known aircraft are not restored;
-  the controller sets them with `SetWarehouseStock` after a load. The reconciler reads
-  only samples, and the airport number the build writes is not known to equal the name a
-  sample carries (UNVERIFIED).
+- After a load the restore sets each aircraft kind an airport's last known stock lists,
+  an airport whose `dynamic_spawn` is on included; aircraft are never read as unlimited
+  (spec/world.md, "Airbase owner and stock").
 - ED-CODE: the `forcedOptions` key names the Mission Editor writes (`spec/persistence.md`).
   LIVE under Wine: another process can read the `.miz` DCS runs
   (`docs/results/2026-12-03-campaign-mission-live.md`, section 6); Windows is UNVERIFIED.

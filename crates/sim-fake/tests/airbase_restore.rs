@@ -169,6 +169,63 @@ fn an_item_of_an_unlimited_category_is_skipped() {
     assert_eq!(sent(&w, opcode::WAREHOUSE_SET), 1);
 }
 
+fn f15() -> Item {
+    Item::Aircraft("F-15C".into())
+}
+
+/// An airport whose play copy lists no aircraft (dynamic spawn) and whose
+/// stock DCS keeps limited: its aircraft were sampled during play, so the
+/// restore sets them, though its first sample lists none (spec/world.md,
+/// "Airbase owner and stock").
+#[test]
+fn a_dynamic_spawn_airports_last_known_aircraft_are_restored() {
+    let mut w = world();
+    w.sim.add_airbase(BASE, 2, weapon("Mk-82", 10.0));
+    ticks(&mut w, 12);
+    w.sim.use_stock(BASE, f15(), 3.0);
+    ticks(&mut w, 12);
+    let last = w.store.airbase_last(BASE).expect("last known");
+    assert_eq!(last.stock.as_ref().and_then(|s| s.get(&f15())), Some(3.0));
+    load(&mut w);
+    w.settle().expect("settles");
+    ticks(&mut w, 30);
+    assert_eq!(w.sim.airbase_stock(BASE).unwrap().get(&f15()), Some(3.0));
+    assert_eq!(sent(&w, opcode::WAREHOUSE_SET), 1);
+    let last = w.store.airbase_last(BASE).unwrap();
+    assert_eq!(last.stock.as_ref().and_then(|s| s.get(&f15())), Some(3.0));
+}
+
+/// An airport whose aircraft are unlimited since its last known stock was
+/// sampled: the set is sent and changes no count (LIVE, E6). If the first
+/// play sample lists no aircraft (UNVERIFIED), it clears the last known
+/// aircraft.
+#[test]
+fn an_airport_unlimited_since_gets_the_set_and_its_first_play_sample_clears_the_aircraft() {
+    let mut w = world();
+    let mut stock = weapon("Mk-82", 10.0);
+    stock.set(f15(), 5.0);
+    w.sim.add_airbase(BASE, 2, stock);
+    ticks(&mut w, 12);
+    w.sim.use_stock(BASE, f15(), 3.0);
+    ticks(&mut w, 12);
+    w.sim.unlimit_aircraft(BASE);
+    load(&mut w);
+    w.settle().expect("settles");
+    ticks(&mut w, 30);
+    assert_eq!(sent(&w, opcode::WAREHOUSE_SET), 1, "the set is sent once");
+    assert!(w.sim.airbase_stock(BASE).unwrap().aircraft.is_empty());
+    let last = w.store.airbase_last(BASE).unwrap();
+    assert!(
+        last.stock.as_ref().is_some_and(|s| s.aircraft.is_empty()),
+        "{last:?}"
+    );
+    // The next generation sends no aircraft.
+    load(&mut w);
+    w.settle().expect("settles");
+    ticks(&mut w, 30);
+    assert_eq!(sent(&w, opcode::WAREHOUSE_SET), 1, "nothing to restore");
+}
+
 #[test]
 fn an_airbase_the_mission_does_not_hold_is_skipped_and_kept() {
     let mut w = played();
@@ -289,4 +346,33 @@ fn the_row_of_a_removed_farps_airbase_goes_once_the_static_is_destroyed() {
     w.settle().expect("settles");
     ticks(&mut w, 40);
     assert!(w.store.airbase_last(&name).is_none());
+}
+
+/// The other answer to the same UNVERIFIED question: a set of aircraft at an
+/// airport whose aircraft are unlimited lists the kind. The last known stock
+/// keeps it, and each generation sends one set (spec/world.md, "Airbase
+/// owner and stock").
+#[test]
+fn an_airport_unlimited_since_whose_set_lists_the_kind_gets_one_set_each_generation() {
+    let mut w = world();
+    let mut stock = weapon("Mk-82", 10.0);
+    stock.set(f15(), 5.0);
+    w.sim.add_airbase(BASE, 2, stock);
+    ticks(&mut w, 12);
+    w.sim.use_stock(BASE, f15(), 3.0);
+    ticks(&mut w, 12);
+    w.sim.unlimit_aircraft(BASE);
+    w.sim.unlimited_set_lists(true);
+    for generation in 1..=2 {
+        load(&mut w);
+        w.settle().expect("settles");
+        ticks(&mut w, 30);
+        assert_eq!(
+            sent(&w, opcode::WAREHOUSE_SET),
+            generation,
+            "one set per generation"
+        );
+        let last = w.store.airbase_last(BASE).unwrap();
+        assert_eq!(last.stock.as_ref().and_then(|s| s.get(&f15())), Some(3.0));
+    }
 }

@@ -930,7 +930,8 @@ Hide the layer with `PutMarkupGroup` and `visible` false.
 weather fields you change: the others keep the mission file's. The sim keeps the
 temperature within the map's range for the mission's date, so set a date that fits it
 (LIVE, `docs/results/2026-11-26-mission-content.md`, runs 1, 3 and 4). Give
-dynamic-spawn airports their aircraft with `SetWarehouseStock`. `Reload` is refused with
+dynamic-spawn airports their aircraft with `SetWarehouseStock`; after later loads the
+sidecar restores the aircraft stock last seen there. `Reload` is refused with
 `FAILED_PRECONDITION` while `load_owed` holds: a load is owed, in flight, waiting under
 `copy_held`, or applied with its generation not yet begun (right after an activation, a
 `CreateCampaign` that activates, another `Reload`, or a DCS start). Wait until

@@ -833,10 +833,9 @@ stocked FARP, docs/results/2026-11-16-person-tests-2.md). The editor writes an e
 aircraft list, or none, for an unlimited airport (ED-CODE, `MissionEditor/modules/me_mission.lua`), and an
 unlimited warehouse ignores a set (LIVE, E6). So an enabled airport's aircraft are
 limited, and the controller sets its aircraft stock (`SetWarehouseStock`) and its owner
-(`SetAirbaseOwner`). The restore of stocks does not set its aircraft after a load (the
-sample lists none and reads as unlimited, spec/world.md, "Airbase owner and stock"): the
-controller sets them again. The owner `SetAirbaseOwner` sets is the coalition
-`getAirdromesCoalition` gives (LIVE, docs/results/2026-11-17-person-fixes.md).
+(`SetAirbaseOwner`). After a load, the restore of stocks sets its aircraft to the last
+known stock (spec/world.md, "Airbase owner and stock"). The owner `SetAirbaseOwner` sets
+is the coalition `getAirdromesCoalition` gives (LIVE, docs/results/2026-11-17-person-fixes.md).
 Limited aircraft also limit what AI spawned
 at that airport by the mission can use. Munitions and fuel keep the source's flags.
 Units placed in the operator's file stay unmanaged (spec/world.md, "Managed and

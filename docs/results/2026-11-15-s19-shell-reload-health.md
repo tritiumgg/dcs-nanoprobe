@@ -62,7 +62,7 @@ skipped scheduled backup and `store_space_low`).
 | A finished campaign readable, refusing changes | PASS (runs 2, 3): its group reads `VIRTUAL`; a change is refused `CAMPAIGN_READ_ONLY`. |
 | A crashed DCS reported hung within the limit | PASS (runs 2, 3): with `heartbeat_stale_s = 10` and a limit of 25 s, the health verdict went to hung 10.8 s after the deliberate fault, with a lifecycle event. E22: after the fault the `DCS_server.exe` process stays alive under Wine (no exit), so the verdict, not the process, shows the crash. No dialog was looked for; which prompts block an unattended start stays open. |
 | A killed DCS, restarted by the host, restored unattended | Open. In runs 3 and 4 the kill worked and the image started DCS again. Run 3's kill command failed on its own shell. In run 4 the sidecar, which exits when DCS restarts, came back with an empty store: the driver kept the store on the container's tmpfs, which a container restart clears. The driver now keeps it in a profile folder; it has not run live. |
-| E7: `Airbase.id` from the warehouses keys | Not equal on Afghanistan: 29 airdromes, 26 warehouse airports; FOB Thunder (26), FOB Camp Dubs (27) and FOB Clark (28) have no warehouse entry. `Airbase.id` stays out of `world.proto` (ruling item 3). |
+| E7: `Airbase.id` from the warehouses keys | Counts not equal on Afghanistan: 29 airdromes, 26 warehouse airports; FOB Thunder (26), FOB Camp Dubs (27) and FOB Clark (28) have no warehouse entry. `Airbase.id` stays out of `world.proto` (ruling item 3). docs/results/2026-12-03-airport-ids-live.md matched each key: every key equals one airdrome's `getID()`. |
 
 ## Open
 
@@ -74,7 +74,9 @@ skipped scheduled backup and `store_space_low`).
 - A killed DCS restored unattended: a live run of the shell part with the store kept
   across sidecar restarts.
 - E22: which dialogs block an unattended start, and whether each has a setting.
-- E7: `Airbase.id`, since the airdrome IDs and the warehouses keys differ.
+- E7: `Airbase.id` stays out of `world.proto` (ruling item 3). The airdrome IDs equal the
+  warehouse keys, and three FOBs of Afghanistan have no key
+  (docs/results/2026-12-03-airport-ids-live.md).
 - A test left a temporary folder twice in `mise run check` under load; which one is not
   known.
 - Whether DCS keeps a loaded `.miz` open on Windows, so a rename over it fails: a

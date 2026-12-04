@@ -3741,9 +3741,10 @@ pub struct NextMission {
     #[prost(message, optional, tag = "3")]
     pub weather: ::core::option::Option<::prost_types::Struct>,
     /// Dynamic-spawn flags of airports, by their key in the mission file's
-    /// `warehouses.airports` (that it equals DCS `Airbase:getID()` is
-    /// UNVERIFIED). Airports not named keep the file's flags. An ID the
-    /// file does not hold is INVALID_FIELD.
+    /// `warehouses.airports`, which is DCS's `Airbase:getID()` of the airdrome
+    /// (LIVE, docs/results/2026-12-03-airport-ids-live.md; some airdromes,
+    /// such as three FOBs of Afghanistan, have no key). Airports not named
+    /// keep the file's flags. An ID the file does not hold is INVALID_FIELD.
     #[prost(message, repeated, tag = "4")]
     pub dynamic_spawn: ::prost::alloc::vec::Vec<DynamicSpawn>,
     /// The weather, typed. Each field left unset keeps the file's value;

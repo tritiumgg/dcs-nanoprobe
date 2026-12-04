@@ -223,9 +223,10 @@ message NextMission {
   // together with `conditions` is INVALID_FIELD.
   google.protobuf.Struct weather = 3 [deprecated = true];
   // Dynamic-spawn flags of airports, by their key in the mission file's
-  // `warehouses.airports` (that it equals DCS `Airbase:getID()` is
-  // UNVERIFIED). Airports not named keep the file's flags. An ID the
-  // file does not hold is INVALID_FIELD.
+  // `warehouses.airports`, which is DCS's `Airbase:getID()` of the airdrome
+  // (LIVE, docs/results/2026-12-03-airport-ids-live.md; some airdromes,
+  // such as three FOBs of Afghanistan, have no key). Airports not named
+  // keep the file's flags. An ID the file does not hold is INVALID_FIELD.
   repeated DynamicSpawn dynamic_spawn = 4;
   // The weather, typed. Each field left unset keeps the file's value;
   // the checks run on the file's weather with these fields set. Any

@@ -706,6 +706,13 @@ pub struct FakeSim {
     full: bool,
     /// The mission's airbases as the mission file has them, by name.
     airbase_seed: BTreeMap<String, FAirbase>,
+    /// Airbases whose aircraft DCS keeps unlimited: the warehouse lists no
+    /// aircraft and a set leaves the count as it is (LIVE, E6).
+    unlimited_aircraft: BTreeSet<String>,
+    /// Whether a set of aircraft at such an airbase lists the kind, as an
+    /// `addItem` does for munitions (UNVERIFIED for `setItem`,
+    /// spec/commands.md, "Layout: WAREHOUSE_SET").
+    unlimited_set_lists: bool,
     /// The next airbase object ID. It never goes down, so an airbase added
     /// after a destroy never takes the destroyed one's ID.
     next_airbase_object: u64,
@@ -862,6 +869,8 @@ impl FakeSim {
             sent: BTreeSet::new(),
             full: true,
             airbase_seed: BTreeMap::new(),
+            unlimited_aircraft: BTreeSet::new(),
+            unlimited_set_lists: false,
             next_airbase_object: 1_000_000,
             airbases: BTreeMap::new(),
             options: BTreeMap::new(),
@@ -886,6 +895,10 @@ impl FakeSim {
     /// Add an airbase to the mission, as the mission file has it. It is in
     /// DCS now and after each mission load.
     pub fn add_airbase(&mut self, name: &str, coalition: u32, stock: Stock) {
+        let mut stock = stock;
+        if self.unlimited_aircraft.contains(name) {
+            stock.aircraft.clear();
+        }
         let object = self.next_airbase_object;
         self.next_airbase_object += 1;
         let a = FAirbase {
@@ -913,6 +926,27 @@ impl FakeSim {
         }
     }
 
+    /// The mission file makes an airbase's aircraft unlimited, from now on
+    /// and after each mission load: its warehouse lists no aircraft (LIVE,
+    /// docs/results/2026-12-03-airport-ids-live.md), and a set of aircraft
+    /// lists nothing, unless `unlimited_set_lists` says it lists the kind
+    /// (which of the two DCS does is UNVERIFIED).
+    pub fn unlimit_aircraft(&mut self, name: &str) {
+        self.unlimited_aircraft.insert(name.to_owned());
+        for a in [self.airbases.get_mut(name), self.airbase_seed.get_mut(name)]
+            .into_iter()
+            .flatten()
+        {
+            a.stock.aircraft.clear();
+        }
+    }
+
+    /// A set of aircraft at an airbase whose aircraft are unlimited lists the
+    /// kind with the count set, from now on.
+    pub fn unlimited_set_lists(&mut self, on: bool) {
+        self.unlimited_set_lists = on;
+    }
+
     /// DCS captures an airbase: its owner changes without a command.
     pub fn capture_airbase(&mut self, name: &str, coalition: u32) {
         if let Some(a) = self.airbases.get_mut(name) {
@@ -922,6 +956,9 @@ impl FakeSim {
 
     /// DCS uses stock: an item's count changes without a command.
     pub fn use_stock(&mut self, name: &str, item: Item, count: f64) {
+        if matches!(item, Item::Aircraft(_)) && self.unlimited_aircraft.contains(name) {
+            return;
+        }
         if let Some(a) = self.airbases.get_mut(name) {
             a.stock.set(item, count);
         }
@@ -3558,6 +3595,10 @@ impl FakeSim {
                 let set = Stock::from_lv(stock);
                 if set.items().iter().any(|(_, c)| *c < 0.0) {
                     return self.result(&cmd, rc::DCS_REFUSED, 0, "a negative count", Lv::Nil);
+                }
+                let mut set = set;
+                if self.unlimited_aircraft.contains(airbase) && !self.unlimited_set_lists {
+                    set.aircraft.clear();
                 }
                 a.stock.merge(&set);
                 self.result(&cmd, rc::APPLIED, 0, "", Lv::Nil);
