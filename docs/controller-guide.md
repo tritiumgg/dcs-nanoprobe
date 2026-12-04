@@ -715,9 +715,10 @@ cites them.
   under Wine, [results](results/2026-12-02-mission-file-rewrite.md); PRIOR on Windows).
   At its first attach, the sidecar loads the active campaign's mission. Once that
   mission runs, each group is spawned from its last stored state, its order continues,
-  and airbase owners and stocks are set to their last known values. Until then the
-  sidecar spawns, destroys and sets nothing. After a crash the restored values are up to
-  one checkpoint old. Ammunition is not stored. If someone loads another mission, the
+  and airbase owners and stocks are set to their last known values; an airbase whose
+  warehouse never samples gets its owner set and keeps its last known stock. Until then
+  the sidecar spawns, destroys and sets nothing. After a crash the restored values are up
+  to one checkpoint old. Ammunition is not stored. If someone loads another mission, the
   sidecar does no work in it until a `Reload`, an activation or the next DCS start.
 - **Ruins.** A destroyed campaign static stays dead and stays in the world. After a
   reload or restart, DCS shows a dead static in its place. How a restored ruin looks

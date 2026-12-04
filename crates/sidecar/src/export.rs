@@ -417,6 +417,8 @@ mod tests {
                     stock: None,
                     agent_boot: 4,
                     mission_gen: 2,
+                    stock_agent_boot: 4,
+                    stock_mission_gen: 2,
                 }),
             );
         }

@@ -234,6 +234,8 @@ fn an_airbase_the_mission_does_not_hold_is_skipped_and_kept() {
         stock: Some(weapon("Mk-82", 1.0)),
         agent_boot: 1,
         mission_gen: 1,
+        stock_agent_boot: 1,
+        stock_mission_gen: 1,
     };
     w.store.set_airbase_last("Ghost", Some(ghost.clone()));
     load(&mut w);
@@ -375,4 +377,193 @@ fn an_airport_unlimited_since_whose_set_lists_the_kind_gets_one_set_each_generat
         let last = w.store.airbase_last(BASE).unwrap();
         assert_eq!(last.stock.as_ref().and_then(|s| s.get(&f15())), Some(3.0));
     }
+}
+
+/// An airbase whose warehouse does not read: its owner part restores and
+/// becomes play on its own, a capture follows into the last known owner and
+/// the desired owner, and its last known stock is kept (spec/world.md,
+/// "Airbase owner and stock").
+#[test]
+fn an_airbase_with_no_warehouse_sample_has_its_owner_restored_and_its_capture_observed() {
+    let mut w = played();
+    w.sim.unread_warehouse(BASE);
+    load(&mut w);
+    w.settle().expect("settles");
+    ticks(&mut w, 30);
+    assert_eq!(w.sim.airbase_owner(BASE), Some(1), "the owner is restored");
+    assert_eq!(sent(&w, opcode::AIRBASE_OWNER), 1);
+    assert_eq!(sent(&w, opcode::WAREHOUSE_SET), 0);
+    // The owner part is play: a capture becomes the last known owner.
+    w.sim.capture_airbase(BASE, 2);
+    ticks(&mut w, 12);
+    let last = w.store.airbase_last(BASE).unwrap();
+    assert_eq!(last.coalition, Some(2));
+    assert_eq!(
+        last.stock.as_ref().and_then(|s| s.get(&mk82())),
+        Some(4.0),
+        "the last known stock is kept"
+    );
+    // A capture away from a desired owner in effect replaces it.
+    w.store.set_airbase_owner(THEATER, BASE, 2);
+    ticks(&mut w, 12);
+    w.sim.capture_airbase(BASE, 1);
+    ticks(&mut w, 12);
+    assert_eq!(
+        w.store.desired_owner(THEATER, BASE).map(|d| d.coalition),
+        Some(1),
+        "the capture is observed"
+    );
+}
+
+/// `WAREHOUSE` rows lost to the ring delay only the stock part: the owner
+/// is restored and play, and the stock is restored once its first sample
+/// comes.
+#[test]
+fn a_dropped_warehouse_row_delays_only_the_stock_part() {
+    let mut w = played();
+    w.sim.drop_warehouse_rows(true);
+    load(&mut w);
+    w.settle().expect("settles");
+    ticks(&mut w, 30);
+    assert_eq!(w.sim.airbase_owner(BASE), Some(1));
+    assert_eq!(sent(&w, opcode::AIRBASE_OWNER), 1);
+    assert_eq!(sent(&w, opcode::WAREHOUSE_SET), 0);
+    assert_eq!(w.sim.airbase_stock(BASE).unwrap().get(&mk82()), Some(10.0));
+    w.sim.capture_airbase(BASE, 2);
+    ticks(&mut w, 12);
+    let last = w.store.airbase_last(BASE).unwrap();
+    assert_eq!(last.coalition, Some(2), "the owner part is play");
+    assert_eq!(last.stock.as_ref().and_then(|s| s.get(&mk82())), Some(4.0));
+    w.sim.drop_warehouse_rows(false);
+    ticks(&mut w, 30);
+    assert_eq!(sent(&w, opcode::WAREHOUSE_SET), 1);
+    assert_eq!(w.sim.airbase_stock(BASE).unwrap().get(&mk82()), Some(4.0));
+    assert_eq!(
+        w.sim.airbase_owner(BASE),
+        Some(2),
+        "the owner is not restored again"
+    );
+}
+
+/// A sidecar restart after the owner part played and before the stock was
+/// sampled: the owner's stamp is this generation's, so the owner is play,
+/// and the stock's is the last one's, so the stock is still restored.
+#[test]
+fn a_sidecar_restart_after_the_owner_part_played_still_restores_the_stock() {
+    let mut w = played();
+    w.sim.drop_warehouse_rows(true);
+    load(&mut w);
+    w.settle().expect("settles");
+    ticks(&mut w, 30);
+    assert_eq!(sent(&w, opcode::AIRBASE_OWNER), 1);
+    // DCS captures it in play; the last known owner follows.
+    w.sim.capture_airbase(BASE, 2);
+    ticks(&mut w, 12);
+    assert_eq!(w.store.airbase_last(BASE).unwrap().coalition, Some(2));
+    w.apply(&Op::SidecarRestart).expect("restart");
+    w.settle().expect("settles");
+    // Captured again before the restarted sidecar's first sample: an owner
+    // part read as a past generation's would set 2 back.
+    w.sim.capture_airbase(BASE, 1);
+    w.sim.drop_warehouse_rows(false);
+    ticks(&mut w, 30);
+    assert_eq!(sent(&w, opcode::AIRBASE_OWNER), 1, "the owner is play");
+    assert_eq!(w.sim.airbase_owner(BASE), Some(1));
+    assert_eq!(sent(&w, opcode::WAREHOUSE_SET), 1);
+    assert_eq!(w.sim.airbase_stock(BASE).unwrap().get(&mk82()), Some(4.0));
+}
+
+/// `AIRBASE` rows lost to the ring delay only the owner part: the stock is
+/// restored and play, and the owner is restored once its first sample comes.
+#[test]
+fn a_dropped_airbase_row_delays_only_the_owner_part() {
+    let mut w = played();
+    w.sim.drop_airbase_rows(true);
+    load(&mut w);
+    w.settle().expect("settles");
+    ticks(&mut w, 30);
+    assert_eq!(sent(&w, opcode::WAREHOUSE_SET), 1);
+    assert_eq!(w.sim.airbase_stock(BASE).unwrap().get(&mk82()), Some(4.0));
+    assert_eq!(sent(&w, opcode::AIRBASE_OWNER), 0);
+    w.sim.use_stock(BASE, mk82(), 3.0);
+    ticks(&mut w, 12);
+    let last = w.store.airbase_last(BASE).unwrap();
+    assert_eq!(
+        last.stock.as_ref().and_then(|s| s.get(&mk82())),
+        Some(3.0),
+        "the stock part is play"
+    );
+    assert_eq!(last.coalition, Some(1));
+    w.sim.drop_airbase_rows(false);
+    ticks(&mut w, 30);
+    assert_eq!(sent(&w, opcode::AIRBASE_OWNER), 1);
+    assert_eq!(w.sim.airbase_owner(BASE), Some(1));
+}
+
+/// Each part settles on its own command: while the stock's restore is
+/// answered `NOT_READY`, the owner part is play, and a capture becomes the
+/// last known owner and is not undone.
+#[test]
+fn the_owner_part_is_play_while_the_stock_restore_is_not_ready() {
+    let mut w = played();
+    w.sim.stock_not_ready(1_000);
+    load(&mut w);
+    w.settle().expect("settles");
+    ticks(&mut w, 30);
+    assert_eq!(sent(&w, opcode::AIRBASE_OWNER), 1);
+    assert!(sent(&w, opcode::WAREHOUSE_SET) >= 1);
+    assert_eq!(w.sim.airbase_stock(BASE).unwrap().get(&mk82()), Some(10.0));
+    w.sim.capture_airbase(BASE, 2);
+    ticks(&mut w, 12);
+    assert_eq!(
+        w.sim.airbase_stock(BASE).unwrap().get(&mk82()),
+        Some(10.0),
+        "still not ready"
+    );
+    assert_eq!(w.store.airbase_last(BASE).unwrap().coalition, Some(2));
+    assert_eq!(
+        sent(&w, opcode::AIRBASE_OWNER),
+        1,
+        "the capture is not undone"
+    );
+    w.sim.stock_not_ready(0);
+    for _ in 0..600 {
+        w.tick().expect("tick");
+        if w.sim.airbase_stock(BASE).unwrap().get(&mk82()) == Some(4.0) {
+            break;
+        }
+    }
+    assert_eq!(w.sim.airbase_stock(BASE).unwrap().get(&mk82()), Some(4.0));
+    assert_eq!(w.sim.airbase_owner(BASE), Some(2));
+}
+
+/// The mirror of the restart test: the stock part played and the owner was
+/// not sampled. The owner's stamp stays the last generation's, so a
+/// restarted sidecar still restores the owner.
+#[test]
+fn a_sidecar_restart_after_the_stock_part_played_still_restores_the_owner() {
+    let mut w = played();
+    let owner_stamp = w
+        .store
+        .airbase_last(BASE)
+        .map(|l| (l.agent_boot, l.mission_gen));
+    w.sim.drop_airbase_rows(true);
+    load(&mut w);
+    w.settle().expect("settles");
+    ticks(&mut w, 30);
+    let last = w.store.airbase_last(BASE).unwrap();
+    let now = w.store.loaded().map(|l| (l.agent_boot, l.mission_gen));
+    assert_eq!(
+        Some((last.agent_boot, last.mission_gen)),
+        owner_stamp,
+        "owner stamp kept"
+    );
+    assert_eq!(Some((last.stock_agent_boot, last.stock_mission_gen)), now);
+    w.apply(&Op::SidecarRestart).expect("restart");
+    w.settle().expect("settles");
+    w.sim.drop_airbase_rows(false);
+    ticks(&mut w, 30);
+    assert_eq!(sent(&w, opcode::AIRBASE_OWNER), 1);
+    assert_eq!(w.sim.airbase_owner(BASE), Some(1));
+    assert_eq!(sent(&w, opcode::WAREHOUSE_SET), 1, "the stock is play");
 }

@@ -573,10 +573,14 @@ pub struct AirbaseLast {
     pub coalition: Option<u32>,
     /// Its inventory, when a sample gave one.
     pub stock: Option<Stock>,
-    /// The agent boot of the sample.
+    /// The agent boot of the owner's sample.
     pub agent_boot: u64,
-    /// The mission generation of the sample.
+    /// The mission generation of the owner's sample.
     pub mission_gen: u32,
+    /// The agent boot of the stock's sample.
+    pub stock_agent_boot: u64,
+    /// The mission generation of the stock's sample.
+    pub stock_mission_gen: u32,
 }
 
 /// How a load of the campaign's mission ended.

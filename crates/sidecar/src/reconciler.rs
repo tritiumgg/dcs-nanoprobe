@@ -39,8 +39,8 @@ mod players;
 mod ruins;
 
 use crate::store::{
-    AirbaseLast, Authority, CapturedMore, Entry, Flight, Group, Journalled, Kind, LeftAs, Loaded,
-    LostPolicy, Outcome, Point, ReadStamp, Store, Unit, UnitState,
+    Authority, CapturedMore, Entry, Flight, Group, Journalled, Kind, LeftAs, Loaded, LostPolicy,
+    Outcome, Point, ReadStamp, Store, Unit, UnitState,
 };
 
 /// `S_EVENT_TAKEOFF` and `S_EVENT_LAND`, which set a unit's flight state at
@@ -225,14 +225,40 @@ impl Counters {
     }
 }
 
-/// The owner and stock an airbase is owed once, by name: a revised FARP's old
-/// airbase's, or the last known values after a new generation (spec/world.md,
-/// "Revising a static", "Airbase owner and stock"). The airbase's samples are
-/// not play until its commands were answered.
+/// One part of an airbase's state: its owner or its stock. Each part
+/// restores and becomes play on its own (spec/world.md, "Airbase owner and
+/// stock").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Part {
+    /// The owner, sampled by `AIRBASE`.
+    Owner,
+    /// The stock, sampled by `WAREHOUSE`.
+    Stock,
+}
+
+impl Part {
+    /// The part an `AIRBASE_OWNER` (true) or `WAREHOUSE_SET` (false) sets.
+    fn of(owner: bool) -> Part {
+        if owner { Part::Owner } else { Part::Stock }
+    }
+
+    /// Whether the samples gave a value of this part.
+    fn sampled(self, b: &BaseSeen) -> bool {
+        match self {
+            Part::Owner => b.coalition.is_some(),
+            Part::Stock => b.stock.is_some(),
+        }
+    }
+}
+
+/// The owner or the stock an airbase is owed once, by name and part: a
+/// revised FARP's old airbase's, or the last known value after a new
+/// generation (spec/world.md, "Revising a static", "Airbase owner and
+/// stock"). The part's samples are not play until its command was answered.
 #[derive(Clone, Debug)]
 struct Restore {
-    /// The owner and stock to restore: what the samples last said of the old
-    /// airbase, or the store's last known values.
+    /// The value to restore, in the field of its part: what the samples last
+    /// said of the old airbase, or the store's last known value.
     target: BaseSeen,
     /// A revised FARP's carry, counted apart.
     carried: bool,
@@ -407,9 +433,10 @@ pub struct Reconciler {
     /// What the latest samples say, by airbase name, in the loaded
     /// generation.
     bases: BTreeMap<String, BaseSeen>,
-    /// The airbases whose samples are play in this generation: the store's
-    /// last known value follows them, and the desired value may follow them.
-    play: HashSet<String>,
+    /// The airbase parts whose samples are play in this generation: the
+    /// store's last known value follows them, and the desired value may
+    /// follow them.
+    play: HashSet<(String, Part)>,
     /// The desired-owner revision sent per airbase in this generation.
     owner_sent: HashMap<String, u64>,
     /// The desired-stock revision sent per airbase in this generation.
@@ -426,11 +453,14 @@ pub struct Reconciler {
     /// (`base_gone`), kept until a heliport's spawn of the name resolves or
     /// the generation ends: the old FARP's owner and stock, for the carry.
     gone_seen: HashMap<String, BaseSeen>,
-    /// The owner and stock owed once to an airbase where no desired value is
-    /// set: the last known values after a new generation, or a revised
-    /// FARP's old airbase's (spec/world.md, "Airbase owner and stock",
-    /// "Revising a static").
-    restores: HashMap<String, Restore>,
+    /// The parts of such an airbase that were play when its object went:
+    /// only a part that was play or restoring is carried.
+    gone_play: HashSet<(String, Part)>,
+    /// The owner or stock owed once to an airbase where no desired value is
+    /// set, by name and part: the last known values after a new generation,
+    /// or a revised FARP's old airbase's (spec/world.md, "Airbase owner and
+    /// stock", "Revising a static").
+    restores: HashMap<(String, Part), Restore>,
     /// The `AIRBASE_OWNER` and `WAREHOUSE_SET` in flight that restore an
     /// airbase: one that does not apply for now goes back into `restores`.
     restore_sent: HashSet<(u64, u64)>,
@@ -642,6 +672,7 @@ impl Reconciler {
             own_owner: HashMap::new(),
             own_stock: HashMap::new(),
             gone_seen: HashMap::new(),
+            gone_play: HashSet::new(),
             restores: HashMap::new(),
             restore_sent: HashSet::new(),
             adjust_sent: HashMap::new(),
@@ -1246,6 +1277,7 @@ impl Reconciler {
         self.own_owner.clear();
         self.own_stock.clear();
         self.gone_seen.clear();
+        self.gone_play.clear();
         self.restores.clear();
         self.restore_sent.clear();
         self.adjust_sent.clear();
@@ -2811,11 +2843,10 @@ impl Reconciler {
             && old.object != a.object
         {
             let old = old.clone();
-            self.gone_seen.insert(a.airbase.clone(), old);
-            self.forget_base(&a.airbase);
+            self.keep_gone(&a.airbase, old);
         }
-        self.settle(store, &theater, &a.airbase);
-        let play = self.play.contains(&a.airbase);
+        self.settle(store, &theater, &a.airbase, Part::Owner);
+        let play = self.is_play(&a.airbase, Part::Owner);
         let unresolved = self.base_unresolved(true, &a.airbase);
         let seen = self.bases.entry(a.airbase.clone()).or_default();
         seen.object = a.object;
@@ -2835,45 +2866,57 @@ impl Reconciler {
         self.record_last(store, &a.airbase);
     }
 
-    /// The sample after an airbase's restore was answered, and its desired
-    /// values sent: its samples are play again (spec/world.md, "Airbase
-    /// owner and stock").
-    fn settle(&mut self, store: &Store, theater: &str, name: &str) {
-        let Some(r) = self.restores.get(name) else {
+    /// Whether the part's samples of the airbase are play.
+    fn is_play(&self, name: &str, part: Part) -> bool {
+        self.play.contains(&(name.to_owned(), part))
+    }
+
+    /// The sample of a part after its restore was answered, and its desired
+    /// value sent: the part's samples are play again (spec/world.md,
+    /// "Airbase owner and stock").
+    fn settle(&mut self, store: &Store, theater: &str, name: &str, part: Part) {
+        let key = (name.to_owned(), part);
+        let Some(r) = self.restores.get(&key) else {
             return;
         };
         let busy = !r.sent
             || r.inflight > 0
-            || self.base_sent.values().any(|(_, n, ..)| n == name)
-            || self.desired_due(store, theater, name);
+            || self
+                .base_sent
+                .values()
+                .any(|(o, n, ..)| Part::of(*o) == part && n == name)
+            || self.desired_due(store, theater, name, part);
         if !busy {
-            self.restores.remove(name);
-            self.play.insert(name.to_owned());
+            self.restores.remove(&key);
+            self.play.insert(key);
         }
     }
 
-    /// Whether a desired owner or count of the airbase differs from its
-    /// sample and has not been sent at its revision: `bases_plan` sends it.
-    fn desired_due(&self, store: &Store, theater: &str, name: &str) -> bool {
+    /// Whether a desired owner or count of the airbase's part differs from
+    /// its sample and has not been sent at its revision: `bases_plan` sends
+    /// it.
+    fn desired_due(&self, store: &Store, theater: &str, name: &str, part: Part) -> bool {
         let Some(seen) = self.bases.get(name) else {
             return false;
         };
-        let owner = store.desired_owner(theater, name).is_some_and(|d| {
-            seen.coalition.is_some_and(|c| c != d.coalition)
-                && self.owner_sent.get(name) != Some(&d.rev)
-        });
-        let stock = store.desired_stock(theater, name).is_some_and(|d| {
-            self.stock_sent.get(name) != Some(&d.rev)
-                && seen
-                    .stock
-                    .as_ref()
-                    .is_some_and(|s| d.stock.items().iter().any(|(i, c)| s.get(i) != Some(*c)))
-        });
-        owner || stock
+        match part {
+            Part::Owner => store.desired_owner(theater, name).is_some_and(|d| {
+                seen.coalition.is_some_and(|c| c != d.coalition)
+                    && self.owner_sent.get(name) != Some(&d.rev)
+            }),
+            Part::Stock => store.desired_stock(theater, name).is_some_and(|d| {
+                self.stock_sent.get(name) != Some(&d.rev)
+                    && seen
+                        .stock
+                        .as_ref()
+                        .is_some_and(|s| d.stock.items().iter().any(|(i, c)| s.get(i) != Some(*c)))
+            }),
+        }
     }
 
-    /// Keep an airbase's latest sample as its last known owner and stock in
-    /// the store, once its samples are play.
+    /// Keep an airbase's latest samples as its last known owner and stock in
+    /// the store, each part once its samples are play, with the generation
+    /// of that part's sample.
     fn record_last(&mut self, store: &mut Store, name: &str) {
         if removed_farp(store, name) {
             // A removed FARP's airbase is not restored again: its row goes.
@@ -2882,19 +2925,25 @@ impl Reconciler {
             }
             return;
         }
-        if !self.play.contains(name) {
+        let owner = self.is_play(name, Part::Owner);
+        let stock = self.is_play(name, Part::Stock);
+        if !owner && !stock {
             return;
         }
         let Some(seen) = self.bases.get(name) else {
             return;
         };
         let prev = store.airbase_last(name).cloned().unwrap_or_default();
-        let last = AirbaseLast {
-            coalition: seen.coalition.or(prev.coalition),
-            stock: seen.stock.clone().or_else(|| prev.stock.clone()),
-            agent_boot: self.agent_boot,
-            mission_gen: store.loaded().map_or(0, |l| l.mission_gen),
-        };
+        let now = (self.agent_boot, store.loaded().map_or(0, |l| l.mission_gen));
+        let mut last = prev.clone();
+        if owner && seen.coalition.is_some() {
+            last.coalition = seen.coalition;
+            (last.agent_boot, last.mission_gen) = now;
+        }
+        if stock && seen.stock.is_some() {
+            last.stock = seen.stock.clone();
+            (last.stock_agent_boot, last.stock_mission_gen) = now;
+        }
         if last != prev {
             store.set_airbase_last(name, Some(last));
         }
@@ -2915,11 +2964,23 @@ impl Reconciler {
             .map(|(n, _)| n.clone())
             .collect();
         for name in names {
-            if let Some(seen) = self.bases.get(&name).cloned() {
-                self.gone_seen.insert(name.clone(), seen);
+            match self.bases.get(&name).cloned() {
+                Some(seen) => self.keep_gone(&name, seen),
+                None => self.forget_base(&name),
             }
-            self.forget_base(&name);
         }
+    }
+
+    /// Keep what the samples said of an airbase whose object went, and
+    /// which of its parts were play, for a revision's carry; then forget it.
+    fn keep_gone(&mut self, name: &str, seen: BaseSeen) {
+        self.gone_seen.insert(name.to_owned(), seen);
+        for part in [Part::Owner, Part::Stock] {
+            if self.is_play(name, part) {
+                self.gone_play.insert((name.to_owned(), part));
+            }
+        }
+        self.forget_base(name);
     }
 
     /// Forget what was seen and sent of an airbase's owner and stock.
@@ -2929,7 +2990,9 @@ impl Reconciler {
         self.stock_sent.remove(name);
         self.own_owner.remove(name);
         self.own_stock.remove(name);
-        self.play.remove(name);
+        for part in [Part::Owner, Part::Stock] {
+            self.play.remove(&(name.to_owned(), part));
+        }
     }
 
     /// A heliport's `STATIC_SPAWN` resolved, whatever its outcome: DCS may
@@ -2965,96 +3028,117 @@ impl Reconciler {
             if let Some(seed) = seed {
                 self.gone_seen.insert(name.clone(), seed);
             }
-            // The airbase DCS kept stays in play.
-            let play = self.play.contains(&name);
+            // The airbase DCS kept stays in play, part by part.
+            let play: Vec<Part> = [Part::Owner, Part::Stock]
+                .into_iter()
+                .filter(|p| self.is_play(&name, *p))
+                .collect();
             self.forget_base(&name);
-            if play {
-                self.play.insert(name);
+            for part in play {
+                self.play.insert((name.clone(), part));
             }
             return;
         }
         // An entry now may be the new airbase's: only the same object refreshes.
         let gone = refreshed(self.gone_seen.remove(&name), self.bases.get(&name), false);
         if revised && took {
-            if let Some(c) = self.restores.get_mut(&name) {
-                c.sent = false;
-            } else if let Some(target) = gone.or_else(|| self.bases.get(&name).cloned()) {
-                self.restores.insert(
-                    name.clone(),
-                    Restore {
-                        target,
-                        carried: true,
-                        sent: false,
-                        inflight: 0,
-                    },
-                );
+            let target = gone.or_else(|| self.bases.get(&name).cloned());
+            for part in [Part::Owner, Part::Stock] {
+                let key = (name.clone(), part);
+                let was_play = self.play.contains(&key) || self.gone_play.remove(&key);
+                if let Some(c) = self.restores.get_mut(&key) {
+                    c.sent = false;
+                } else if let Some(target) = target.clone().filter(|_| was_play) {
+                    // A part that was neither play nor restoring holds no
+                    // value of the campaign's: the new airbase's first
+                    // sample of it starts a restore from the store.
+                    self.restores.insert(
+                        (name.clone(), part),
+                        Restore {
+                            target,
+                            carried: true,
+                            sent: false,
+                            inflight: 0,
+                        },
+                    );
+                }
             }
+        }
+        for part in [Part::Owner, Part::Stock] {
+            self.gone_play.remove(&(name.clone(), part));
         }
         self.forget_base(&name);
     }
 
-    /// Send an airbase the owner and stock it is owed, once, after its owner
-    /// and stock are sampled: the owner when no desired owner is set, and
+    /// Send an airbase the owner and the stock it is owed, each once, after
+    /// that part is sampled: the owner when no desired owner is set, and
     /// every item without a desired count that the sample does not already
-    /// show and DCS does not keep unlimited. A restore is made from the
-    /// store's last known values for an airbase whose first samples of the
-    /// generation came, and for a revised FARP from its old airbase's samples
-    /// (spec/world.md, "Airbase owner and stock", "Revising a static"). A
-    /// desired value wins where set: `bases_plan` sends it. Returns false
-    /// when a command could not be written.
+    /// show and DCS does not keep unlimited. A part's restore is made from
+    /// the store's last known value for an airbase whose first sample of the
+    /// part in the generation came, and for a revised FARP from its old
+    /// airbase's samples (spec/world.md, "Airbase owner and stock",
+    /// "Revising a static"). A desired value wins where set: `bases_plan`
+    /// sends it. Returns false when a command could not be written.
     fn restore_plan(&mut self, store: &mut Store, sim: &mut dyn SimAdapter, theater: &str) -> bool {
-        let first: Vec<String> = self
+        let first: Vec<(String, Part)> = self
             .bases
             .iter()
-            .filter(|(n, b)| {
-                b.coalition.is_some()
-                    && b.stock.is_some()
-                    && !self.play.contains(*n)
-                    && !self.restores.contains_key(*n)
+            .flat_map(|(n, b)| {
+                [Part::Owner, Part::Stock]
+                    .into_iter()
+                    .filter(|p| p.sampled(b))
+                    .map(|p| (n.clone(), p))
             })
-            .map(|(n, _)| n.clone())
+            .filter(|k| !self.play.contains(k) && !self.restores.contains_key(k))
             .collect();
-        for name in first {
+        for (name, part) in first {
             // An airbase the store holds nothing of has nothing to restore; its
             // next samples are play.
             let last = store.airbase_last(&name).cloned().unwrap_or_default();
             // A value of this very generation is play, not a past one to
             // restore: the sidecar restarted inside the generation.
             let now = store.loaded().map(|l| (l.agent_boot, l.mission_gen));
-            if now.is_some() && now == Some((last.agent_boot, last.mission_gen)) {
-                self.play.insert(name);
+            let stamp = match part {
+                Part::Owner => (last.agent_boot, last.mission_gen),
+                Part::Stock => (last.stock_agent_boot, last.stock_mission_gen),
+            };
+            if now.is_some() && now == Some(stamp) {
+                self.play.insert((name, part));
                 continue;
             }
+            let target = match part {
+                Part::Owner => BaseSeen {
+                    object: 0,
+                    coalition: last.coalition,
+                    stock: None,
+                },
+                Part::Stock => BaseSeen {
+                    object: 0,
+                    coalition: None,
+                    stock: last.stock,
+                },
+            };
             self.restores.insert(
-                name,
+                (name, part),
                 Restore {
-                    target: BaseSeen {
-                        object: 0,
-                        coalition: last.coalition,
-                        stock: last.stock,
-                    },
+                    target,
                     carried: false,
                     sent: false,
                     inflight: 0,
                 },
             );
         }
-        let ready: Vec<String> = self
+        let ready: Vec<(String, Part)> = self
             .restores
             .iter()
-            .filter(|(n, c)| {
-                !c.sent
-                    && self
-                        .bases
-                        .get(*n)
-                        .is_some_and(|b| b.coalition.is_some() && b.stock.is_some())
-            })
-            .map(|(n, _)| n.clone())
+            .filter(|((n, p), c)| !c.sent && self.bases.get(n).is_some_and(|b| p.sampled(b)))
+            .map(|(k, _)| k.clone())
             .collect();
-        for name in ready {
+        for key in ready {
+            let (name, part) = key.clone();
             let now = self.bases.get(&name).expect("ready").clone();
             if removed_farp(store, &name) {
-                self.restores.remove(&name);
+                self.restores.remove(&key);
                 if store.airbase_last(&name).is_some() {
                     store.set_airbase_last(&name, None);
                 }
@@ -3062,52 +3146,59 @@ impl Reconciler {
             }
             // A write that fails leaves the restore unsent, for the next plan.
             let (old, carried) = {
-                let r = self.restores.get(&name).expect("ready");
+                let r = self.restores.get(&key).expect("ready");
                 (r.target.clone(), r.carried)
             };
-            if let Some(c) = old.coalition
-                && store.desired_owner(theater, &name).is_none()
-                && now.coalition != Some(c)
-            {
-                let key = (self.epoch, self.next_seq);
-                let body = Body::AirbaseOwner {
-                    coalition: c,
-                    airbase: name.clone(),
-                };
-                if !self.send(store, sim, EntityId(0), 0, body) {
-                    return false;
+            match part {
+                Part::Owner => {
+                    if let Some(c) = old.coalition
+                        && store.desired_owner(theater, &name).is_none()
+                        && now.coalition != Some(c)
+                    {
+                        let k = (self.epoch, self.next_seq);
+                        let body = Body::AirbaseOwner {
+                            coalition: c,
+                            airbase: name.clone(),
+                        };
+                        if !self.send(store, sim, EntityId(0), 0, body) {
+                            return false;
+                        }
+                        self.counted(carried);
+                        self.restore_sent.insert(k);
+                        self.restores.get_mut(&key).expect("ready").inflight += 1;
+                        self.base_sent
+                            .insert(k, (true, name.clone(), c, Stock::default()));
+                    }
                 }
-                self.counted(carried);
-                self.restore_sent.insert(key);
-                self.restores.get_mut(&name).expect("ready").inflight += 1;
-                self.base_sent
-                    .insert(key, (true, name.clone(), c, Stock::default()));
-            }
-            let desired = store.desired_stock(theater, &name).map(|d| d.stock.clone());
-            let seen = now.stock.unwrap_or_default();
-            let farp = ids::parse(&name).is_some_and(|n| n.kind == NameKind::Static);
-            let mut diff = Stock::default();
-            for (item, count) in old.stock.unwrap_or_default().items() {
-                let set = desired.as_ref().is_some_and(|d| d.get(&item).is_some());
-                if !set && seen.get(&item) != Some(count) && !unlimited(&seen, &item, farp) {
-                    diff.set(item, count);
+                Part::Stock => {
+                    let desired = store.desired_stock(theater, &name).map(|d| d.stock.clone());
+                    let seen = now.stock.unwrap_or_default();
+                    let farp = ids::parse(&name).is_some_and(|n| n.kind == NameKind::Static);
+                    let mut diff = Stock::default();
+                    for (item, count) in old.stock.unwrap_or_default().items() {
+                        let set = desired.as_ref().is_some_and(|d| d.get(&item).is_some());
+                        if !set && seen.get(&item) != Some(count) && !unlimited(&seen, &item, farp)
+                        {
+                            diff.set(item, count);
+                        }
+                    }
+                    if !diff.is_empty() {
+                        let k = (self.epoch, self.next_seq);
+                        let body = Body::WarehouseSet {
+                            airbase: name.clone(),
+                            stock: diff.to_lv(),
+                        };
+                        if !self.send(store, sim, EntityId(0), 0, body) {
+                            return false;
+                        }
+                        self.counted(carried);
+                        self.restore_sent.insert(k);
+                        self.restores.get_mut(&key).expect("ready").inflight += 1;
+                        self.base_sent.insert(k, (false, name.clone(), 0, diff));
+                    }
                 }
             }
-            if !diff.is_empty() {
-                let key = (self.epoch, self.next_seq);
-                let body = Body::WarehouseSet {
-                    airbase: name.clone(),
-                    stock: diff.to_lv(),
-                };
-                if !self.send(store, sim, EntityId(0), 0, body) {
-                    return false;
-                }
-                self.counted(carried);
-                self.restore_sent.insert(key);
-                self.restores.get_mut(&name).expect("ready").inflight += 1;
-                self.base_sent.insert(key, (false, name.clone(), 0, diff));
-            }
-            self.restores.get_mut(&name).expect("ready").sent = true;
+            self.restores.get_mut(&key).expect("ready").sent = true;
         }
         true
     }
@@ -3149,8 +3240,8 @@ impl Reconciler {
         // A sample after every restoring command was answered: the restore
         // stands in DCS, a later revision carries this airbase's state, and
         // the sample is play.
-        self.settle(store, &theater, &w.airbase);
-        let play = self.play.contains(&w.airbase);
+        self.settle(store, &theater, &w.airbase, Part::Stock);
+        let play = self.is_play(&w.airbase, Part::Stock);
         let seen = self.bases.entry(w.airbase.clone()).or_default();
         let prev = seen.stock.replace(stock.clone());
         let own = self.own_stock.remove(&w.airbase).unwrap_or_default();
@@ -3277,7 +3368,7 @@ impl Reconciler {
         if restoring {
             // A restoring command that does not apply for now is not derived
             // again from a desired value: its restore is sent again.
-            if let Some(e) = self.restores.get_mut(&name) {
+            if let Some(e) = self.restores.get_mut(&(name.clone(), Part::of(owner))) {
                 e.inflight = e.inflight.saturating_sub(1);
                 if again {
                     e.sent = false;

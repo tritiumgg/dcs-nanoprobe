@@ -115,8 +115,11 @@ before it. A `Restore` clears both lists, `clock_reached_ms` and `mission_start_
 An `airbase` body holds `coalition` (the last sampled owner, decimal text; absent when
 no sample gave one), `stock` (the last sampled inventory, as the nested encoding of a
 `WAREHOUSE` record's `stock`: `weapon` and `aircraft` by name, `liquids` by number;
-absent when no sample gave one), and `agent_boot` and `mission_gen`, the generation of
-the sample.
+absent when no sample gave one), `agent_boot` and `mission_gen`, the generation of the
+owner's sample, and `stock_agent_boot` and `stock_mission_gen`, the generation of the
+stock's sample (spec/world.md, "Airbase owner and stock": the parts restore separately).
+A body without `stock_agent_boot` reads `agent_boot` and `mission_gen` as both parts'
+generation.
 
 An entity body carries every field of its row in spec/world.md: for a group or static
 its spec, order and revisions, lifecycle state, authority, lost policy, error, whether

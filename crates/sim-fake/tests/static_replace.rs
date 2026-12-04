@@ -843,3 +843,76 @@ fn a_second_refusal_after_a_partial_sample_keeps_the_whole_seed() {
     assert!(live_at(&w, id, 2));
     shows_the_carry(&w, &name);
 }
+
+/// The carry of a revised heliport goes part by part: with `WAREHOUSE` rows
+/// lost, the kept owner is carried and its part is play, and the kept stock
+/// is carried once its first sample comes (spec/world.md, "Revising a
+/// static").
+#[test]
+fn a_revisions_carry_goes_part_by_part_when_warehouse_rows_are_lost() {
+    let mut w = world(0);
+    let (id, name) = captured_farp(&mut w, FarpSpawns::default());
+    let (owners, sets) = (
+        sent(&w, opcode::AIRBASE_OWNER),
+        sent(&w, opcode::WAREHOUSE_SET),
+    );
+    w.sim.drop_warehouse_rows(true);
+    let r = moved(&w, id, 50.0);
+    w.store.revise_static(id, r).expect("revise");
+    ticks(&mut w, 40);
+    assert!(live_at(&w, id, 2));
+    assert_eq!(w.sim.airbase_owner(&name), Some(1), "the owner is carried");
+    assert_eq!(sent(&w, opcode::AIRBASE_OWNER), owners + 1);
+    assert_eq!(sent(&w, opcode::WAREHOUSE_SET), sets, "no stock sample yet");
+    // The owner part is play: a capture becomes the last known owner.
+    w.sim.capture_airbase(&name, 2);
+    ticks(&mut w, 15);
+    assert_eq!(
+        w.store.airbase_last(&name).and_then(|l| l.coalition),
+        Some(2)
+    );
+    w.sim.drop_warehouse_rows(false);
+    ticks(&mut w, 40);
+    shows_stock(&w, &name);
+    assert_eq!(sent(&w, opcode::WAREHOUSE_SET), sets + 1, "carried once");
+    assert_eq!(
+        sent(&w, opcode::AIRBASE_OWNER),
+        owners + 1,
+        "not sent again"
+    );
+    assert_eq!(w.sim.airbase_owner(&name), Some(2));
+}
+
+/// A revision while the FARP's stock part has not started in the generation
+/// carries no stock: the new airbase's first stock sample restores the last
+/// known stock from the store.
+#[test]
+fn a_revision_before_the_stock_part_started_restores_the_last_known_stock() {
+    let mut w = world(0);
+    let (id, name) = captured_farp(&mut w, FarpSpawns::default());
+    w.sim.drop_warehouse_rows(true);
+    w.apply(&nanoprobe_sim_fake::harness::Op::LoadMission)
+        .unwrap();
+    w.settle().unwrap();
+    ticks(&mut w, 30);
+    let r = moved(&w, id, 50.0);
+    w.store.revise_static(id, r).expect("revise");
+    ticks(&mut w, 40);
+    assert!(live_at(&w, id, 2));
+    w.sim.drop_warehouse_rows(false);
+    ticks(&mut w, 40);
+    shows_stock(&w, &name);
+    let last = w.store.airbase_last(&name).expect("last known");
+    assert_eq!(
+        last.stock
+            .as_ref()
+            .and_then(|s| s.get(&Item::Weapon("Mk-82".into()))),
+        Some(10.0),
+        "the last known stock is kept"
+    );
+}
+
+fn shows_stock(w: &World, name: &str) {
+    let stock = w.sim.airbase_stock(name).expect("stock");
+    assert_eq!(stock.get(&Item::Weapon("Mk-82".into())), Some(10.0));
+}

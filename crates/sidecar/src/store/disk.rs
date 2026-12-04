@@ -2580,6 +2580,8 @@ fn enc_airbase(v: &AirbaseLast) -> Lv {
         stock,
         agent_boot,
         mission_gen,
+        stock_agent_boot,
+        stock_mission_gen,
     } = v;
     t(vec![
         (
@@ -2592,11 +2594,21 @@ fn enc_airbase(v: &AirbaseLast) -> Lv {
         ),
         ("agent_boot", u(*agent_boot)),
         ("mission_gen", u(u64::from(*mission_gen))),
+        ("stock_agent_boot", u(*stock_agent_boot)),
+        ("stock_mission_gen", u(u64::from(*stock_mission_gen))),
     ])
 }
 
 fn dec_airbase(v: &Lv) -> Result<AirbaseLast, DiskError> {
     let r = Rd(v);
+    let agent_boot = r.u("agent_boot")?;
+    let mission_gen = r.u32("mission_gen")?;
+    // A body written before the stock had its own stamp holds one stamp,
+    // read as both parts'.
+    let (stock_agent_boot, stock_mission_gen) = match r.get("stock_agent_boot") {
+        Lv::Nil => (agent_boot, mission_gen),
+        _ => (r.u("stock_agent_boot")?, r.u32("stock_mission_gen")?),
+    };
     Ok(AirbaseLast {
         coalition: match r.get("coalition") {
             Lv::Nil => None,
@@ -2609,8 +2621,10 @@ fn dec_airbase(v: &Lv) -> Result<AirbaseLast, DiskError> {
             Lv::Nil => None,
             _ => Some(Stock::from_lv(&r.nested("stock")?)),
         },
-        agent_boot: r.u("agent_boot")?,
-        mission_gen: r.u32("mission_gen")?,
+        agent_boot,
+        mission_gen,
+        stock_agent_boot,
+        stock_mission_gen,
     })
 }
 
@@ -5294,6 +5308,8 @@ mod tests {
                     }),
                     agent_boot: 11,
                     mission_gen: 2,
+                    stock_agent_boot: 12,
+                    stock_mission_gen: 3,
                 })),
             ),
         ];
@@ -5901,12 +5917,16 @@ mod tests {
             }),
             agent_boot: 5,
             mission_gen: 2,
+            stock_agent_boot: 6,
+            stock_mission_gen: 3,
         };
         let neutral = AirbaseLast {
             coalition: Some(0),
             stock: Some(Stock::default()),
             agent_boot: 5,
             mission_gen: 2,
+            stock_agent_boot: 5,
+            stock_mission_gen: 2,
         };
         s.set_airbase_last("Batumi", Some(batumi.clone()));
         s.set_airbase_last("Kobuleti", Some(neutral.clone()));
@@ -5939,7 +5959,40 @@ mod tests {
         assert_eq!(got.len(), 2, "{got:?}");
         assert_eq!(s.airbase_last("Kobuleti"), Some(&neutral));
         assert_eq!(s.airbase_last("Batumi").map(|a| a.coalition), Some(Some(1)));
+        assert_eq!(
+            s.airbase_last("Batumi").map(|a| (
+                a.agent_boot,
+                a.mission_gen,
+                a.stock_agent_boot,
+                a.stock_mission_gen
+            )),
+            Some((5, 2, 6, 3)),
+            "each part keeps its stamp"
+        );
         assert_eq!(s.airbase_last("Anapa"), None);
+    }
+
+    /// A body written before the stock had its own stamp reads its one
+    /// stamp as both parts' (spec/persistence.md).
+    #[test]
+    fn an_airbase_body_with_one_stamp_reads_it_as_both_parts() {
+        let old = t(vec![
+            ("coalition", s("2")),
+            ("stock", Lv::Nil),
+            ("agent_boot", u(9)),
+            ("mission_gen", u(4)),
+        ]);
+        let got = dec_airbase(&old).expect("decode");
+        assert_eq!(
+            (
+                got.agent_boot,
+                got.mission_gen,
+                got.stock_agent_boot,
+                got.stock_mission_gen
+            ),
+            (9, 4, 9, 4)
+        );
+        assert_eq!(got.coalition, Some(2));
     }
 
     #[test]

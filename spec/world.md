@@ -79,16 +79,28 @@ outside the campaign's mission").
 After a new generation of the campaign's mission (a load, or a restart of the running
 mission, as that section defines them), the airbases start with the owners and stocks of
 the play copy DCS loaded (the operator's file, with the dynamic-spawn changes of
-spec/persistence.md, "The campaign's mission"). Once an airbase's first sample of the
-generation arrives, the reconciler sends its target owner and the target count of every
-item and liquid, each only where the first sample differs, once (`AIRBASE_OWNER`,
-`WAREHOUSE_SET`). The target is the desired value where the controller set one, else the
-last known value. Those first samples are not read as play: they replace no desired
-value and no last known value. A command that does not apply for now (unknown, not sent,
-or `NOT_READY`) is sent again, as a desired one is. From the first sample after its
-commands were answered, samples are play again. An airbase the play copy does not hold
-is skipped, and keeps its last known value. An item of unlimited fuel or munitions is
-skipped: an unlimited warehouse ignores a set (LIVE, E6). The reconciler
+spec/persistence.md, "The campaign's mission"). An airbase's owner and its stock are two
+parts that restore and become play separately. The owner part starts at the airbase's
+first `AIRBASE` sample of the generation, the stock part at its first `WAREHOUSE`
+sample. For each part the reconciler sends the target once, only where that first
+sample differs: the owner (`AIRBASE_OWNER`), or the count of every item and liquid
+(`WAREHOUSE_SET`). The target is the desired value where the controller set one, else the
+last known value. A part's first samples are not read as play: they replace no desired
+value and no last known value of that part. A command that does not apply for now
+(unknown, not sent, or `NOT_READY`) is sent again, as a desired one is. From the first
+sample of a part after its command was answered and its desired value sent, that part's
+samples are play again: only then do they change its last known value and its desired
+value, and a capture is observed once the owner part is play. An airbase with owner
+samples and no stock sample in the generation has its owner restored and played, and
+keeps its last known stock: its warehouse may not read (which airbases is UNVERIFIED;
+three FOBs of Afghanistan have no warehouse airport key and their warehouses read, LIVE,
+docs/results/2026-12-03-airport-ids-live.md), or each `WAREHOUSE` record was dropped
+(spec/records.md, "Delivery classes") or was larger than a payload may be
+(spec/records.md, "Oversized records"). Each part's last known value is stored with the
+generation of its sample, so a sidecar that restarts inside a generation reads a part
+already played as play and still restores a part not yet sampled. An airbase the play
+copy does not hold is skipped, and keeps its last known value. An item of unlimited
+fuel or munitions is skipped: an unlimited warehouse ignores a set (LIVE, E6). The reconciler
 tells it by the first sample: a liquid at 100,000 is unlimited fuel (LIVE,
 docs/results/2026-11-17-person-fixes.md), and a weapon is of an unlimited kind when the
 sample of an airbase that is not a spawned FARP lists no weapon (UNVERIFIED beyond the
@@ -1125,14 +1137,18 @@ The old airbase's state is carried to it:
   sent) builds no carry, so play on the airbase DCS kept is not undone; the old airbase's
   last samples stay for the next spawn, and later samples of the kept airbase (the same
   object) replace them.
-- Once the new airbase's owner and stock are sampled, the reconciler sends the kept owner
-  when no desired owner is set, and the kept count of every item that has no desired
-  count, each only where the new airbase's sample does not already show it, once
-  (`AIRBASE_OWNER`, `WAREHOUSE_SET`). A carried command that does not apply for now
-  (unknown, not sent, or `NOT_READY`) is sent again, as a desired one is. A desired value
-  wins where set, and the carry never sets or changes one. The carry is kept until a
-  sample after its commands were answered: a revision before then, or a spawn sent again
-  after an unknown outcome, carries the first airbase's state to the newest one. A
+- The owner and the stock are carried as two parts, as a restore is ("Airbase owner and
+  stock"). Once the new airbase's owner is sampled, the reconciler sends the kept owner
+  when no desired owner is set; once its stock is sampled, the kept count of every item
+  that has no desired count; each only where the new airbase's sample does not already
+  show it, once (`AIRBASE_OWNER`, `WAREHOUSE_SET`). A carried command that does not apply
+  for now (unknown, not sent, or `NOT_READY`) is sent again, as a desired one is. A
+  desired value wins where set, and the carry never sets or changes one. Only a part that
+  was play, or restoring, on the old airbase is carried; a part that had not started in
+  the generation is restored from the last known value at the new airbase's first sample
+  of it. Each part of the carry is kept until a sample of that part after its command
+  was answered: a revision before then, or a spawn sent again after an unknown outcome,
+  carries the first airbase's state to the newest one. A
   spawn's result from an earlier generation changes nothing of the airbase.
 - What DCS changed between the last sample and the replace is lost: a draw or a capture
   since then is not carried. A new mission generation carries nothing of this kind: it

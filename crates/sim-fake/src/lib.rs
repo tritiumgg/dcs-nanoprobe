@@ -686,6 +686,12 @@ pub struct FakeSim {
     /// `AIRBASE` rows the agent drops, as a full ring drops a sample row
     /// alone; their `WAREHOUSE` rows still go.
     drop_airbase_rows: bool,
+    /// `WAREHOUSE` rows the agent drops, as a full ring drops a sample row
+    /// alone; their `AIRBASE` rows still go.
+    drop_warehouse_rows: bool,
+    /// Airbases whose warehouse does not read (`getInventory` fails): the
+    /// agent writes their `AIRBASE` rows and no `WAREHOUSE` row.
+    unread_warehouses: BTreeSet<String>,
     /// The initial life an `OBJECT` record carries, by unit entity; 1 when
     /// absent.
     life0_of: HashMap<u64, f32>,
@@ -859,6 +865,8 @@ impl FakeSim {
             static_not_ready: 0,
             pin_not_ready: 0,
             drop_airbase_rows: false,
+            drop_warehouse_rows: false,
+            unread_warehouses: BTreeSet::new(),
             life0_of: HashMap::new(),
             refuse_loads: 0,
             orphans: BTreeSet::new(),
@@ -2272,6 +2280,17 @@ impl FakeSim {
         self.drop_airbase_rows = on;
     }
 
+    /// From now on, drop every `WAREHOUSE` row, or stop dropping them.
+    pub fn drop_warehouse_rows(&mut self, on: bool) {
+        self.drop_warehouse_rows = on;
+    }
+
+    /// The airbase's warehouse does not read, from now on: no `WAREHOUSE`
+    /// row comes for it.
+    pub fn unread_warehouse(&mut self, name: &str) {
+        self.unread_warehouses.insert(name.to_owned());
+    }
+
     /// The frames run so far.
     pub fn frame_count(&self) -> u64 {
         self.frame
@@ -3022,10 +3041,12 @@ impl FakeSim {
                             airbase: name.clone(),
                         }));
                     }
-                    self.emit(Input::Warehouse(Warehouse {
-                        airbase: name,
-                        stock: a.stock.to_lv(),
-                    }));
+                    if !self.drop_warehouse_rows && !self.unread_warehouses.contains(&name) {
+                        self.emit(Input::Warehouse(Warehouse {
+                            airbase: name,
+                            stock: a.stock.to_lv(),
+                        }));
+                    }
                 }
             }
             if self.frame.is_multiple_of(self.cfg.positions_every) {
