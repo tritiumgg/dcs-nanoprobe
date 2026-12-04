@@ -1,5 +1,57 @@
 # Release notes
 
+## 0.5.0, the operator's campaign mission
+
+This release breaks controllers, the agent link and the stores. The operator's own
+mission file is the campaign's mission ([ADR 0057](adr/0057-the-operator-supplies-the-campaign-mission.md),
+[docs/campaign-missions.md](campaign-missions.md)). Update controllers for the removed
+fields ([proto/BREAKING.md](../proto/BREAKING.md) lists them), upgrade the agent and the
+sidecar together, and recreate each campaign with `CreateCampaign` naming its mission
+file. Tested on DCS 2.9.32.30490 (dedicated server under Wine).
+
+### Added
+
+- `CreateCampaign` names the campaign's mission file in `[missions] dir`
+  (`mission_file`). The campaign's theater is the file's.
+- The operator may edit and save the mission file while the campaign runs. Each load
+  uses the file as saved, or the last good copy when the file fails a check, and the
+  status names the failed check.
+- The active campaign's mission loads at every DCS start, whatever mission DCS starts
+  with.
+- `UpdateMission` (with a field mask) and `GetMission`. `NextMission` gains
+  `forced_options` and `coalitions`.
+- `ServerStatus.campaign_mission` says whether the campaign's mission runs, and why
+  not. `MissionEvent` reports another mission loaded and a restart of the campaign's
+  mission that moved the clock.
+- New error reasons: `MISSION_NOT_LOADED`, `MISSION_FILE_NOT_FOUND`,
+  `MISSION_FILE_REJECTED` and `MISSION_FILE_IN_USE`.
+- Airbase owners and stocks keep their last known values across a mission load or a DCS
+  restart. An airbase whose warehouse is never sampled still has its owner restored and
+  its captures kept.
+
+### Changed
+
+- `theaters`, `first_theater`, `loaded_theater`, `templates`, `SetCampaignTemplate` and
+  `SetNextMission` are gone, and `NextMission` loses `theater`. A campaign runs on one
+  theater.
+- `Capture`, `Materialize`, `DoEffect`, `InvokeLua` and `EvalLua` fail with
+  `MISSION_NOT_LOADED` while the campaign's mission does not run.
+- The campaign clock counts model time per mission generation, from the start DCS runs
+  each mission with, so a mission change inside one DCS process does not make it jump.
+- The agent reports the start each mission runs with. The operator's own mission file,
+  loaded right after the campaign's mission, counts as another mission unless its start
+  is less than a second from the play copy's.
+- `nanoprobe doctor` takes `--mission NAME` in place of `--theater`.
+- The campaign store is schema 5 and the server store schema 3. Older stores are backed
+  up and migrated at start. A campaign made by an older sidecar names no mission file
+  and cannot be activated.
+- Upgrade the agent and the sidecar together: the transport's layout changes, and a
+  0.5.0 sidecar does not attach to a 0.4.0 agent.
+
+### Fixed
+
+- After a load, airports with dynamic spawn get back the aircraft stock last seen there.
+
 ## 0.4.0, players in the world
 
 This release breaks controllers and the agent link. Rename the player fields
