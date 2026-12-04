@@ -279,8 +279,9 @@ message MissionEvent {
   string mission_file = 2;
   // CLOCK_REWOUND: the clock reached before the restart.
   google.protobuf.Timestamp clock_reached = 3;
-  // CLOCK_REWOUND: the start the restarted generation runs with: the
-  // running play copy's start ("A clock that went back").
+  // CLOCK_REWOUND: the start the restarted generation runs with, as the
+  // agent reports it, else the running play copy's start ("A clock that went
+  // back").
   google.protobuf.Timestamp generation_start = 4;
 }
 
@@ -289,7 +290,7 @@ enum MissionEventKind {
   // A generation of a mission that is not the campaign's began.
   MISSION_EVENT_KIND_OTHER_MISSION = 1;
   // A restart of the campaign's mission began at the running play copy's
-  // start, earlier than the clock reached. A later start is not detected.
+  // start, earlier than the clock reached.
   MISSION_EVENT_KIND_CLOCK_REWOUND = 2;
 }
 

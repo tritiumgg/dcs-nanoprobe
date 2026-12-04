@@ -134,7 +134,7 @@ local function main()
   local hello = find(function(e)
     return e.ev == 'hello'
   end)
-  assert(hello and hello.interface == 11, 'the HELLO reads interface ' .. tostring(hello and hello.interface))
+  assert(hello and hello.interface == 12, 'the HELLO reads interface ' .. tostring(hello and hello.interface))
   assert(hello.build == BUILD, 'the HELLO reads build ' .. tostring(hello.build))
   assert(find(function(e)
     return e.ev == 'log' and e.target == 'hook' and e.msg == 'capabilities'
@@ -304,19 +304,35 @@ local function main()
   S.ok('nanoprobe inspect shows the agent attached')
 
   -- Ten reloads, each with 0.5 s with no frame inside the load. The sidecar
-  -- reads LOADING during that time, with no mission named. STOPPING names
-  -- the mission that stops, and the new mission's PAUSED names the new one.
+  -- reads LOADING during that time, with no mission named and no start.
+  -- STOPPING names the mission that stops and its start, and the new
+  -- mission's PAUSED names the new one and its start. The last three reloads
+  -- read no start: no `start_time`, no `date`, and a read that raises. Each
+  -- is the unknown start, and the hook raises nothing.
+  local unknown = { [RELOADS - 2] = 'no start_time', [RELOADS - 1] = 'no date', [RELOADS] = 'a read that raises' }
+  local function start_of(i)
+    if i == 0 then
+      return '2016-06-21+43200'
+    end
+    return unknown[i] and '0000-00-00+0' or ('2020-01-%02d+%d'):format(i, 1000 + i)
+  end
   for i = 1, RELOADS do
     local loading_read = false
     local old_gen = A.status().gen
     local old_mission = i == 1 and 'first.miz' or ('reload ' .. (i - 1) .. '.miz')
-    host:load_mission('reload ' .. i, { paused = true, during = function()
+    local old_start = start_of(i - 1)
+    host:load_mission('reload ' .. i, {
+      paused = true,
+      date = unknown[i] ~= 'no date' and { Year = 2020, Month = 1, Day = i } or false,
+      start_time = unknown[i] ~= 'no start_time' and 1000 + i + 0.5 or false,
+      start_read_raises = unknown[i] == 'a read that raises',
+      during = function()
       local gen = A.status().gen
       local deadline = now() + 0.5
       while now() < deadline do
         loading_read = loading_read or find(function(e)
           return e.ev == 'lifecycle' and e.gen == gen and e.state == 2
-            and e.theater == '' and e.mission == ''
+            and e.theater == '' and e.mission == '' and e.start == '0000-00-00+0'
         end) ~= nil
         spin(0.05)
       end
@@ -324,18 +340,22 @@ local function main()
     assert(loading_read, 'reload ' .. i .. ': the sidecar did not read LOADING, unnamed, during the load')
     assert(find(function(e)
       return e.ev == 'lifecycle' and e.gen == old_gen and e.state == 5
-        and e.theater == 'Caucasus' and e.mission == old_mission
-    end), 'reload ' .. i .. ': no STOPPING naming ' .. old_mission)
+        and e.theater == 'Caucasus' and e.mission == old_mission and e.start == old_start
+    end), 'reload ' .. i .. ': no STOPPING naming ' .. old_mission .. ' at ' .. old_start)
     local gen = A.status().gen
     assert(run(3, function()
       return find(function(e)
         return e.ev == 'lifecycle' and e.gen == gen and e.state == 4
           and e.theater == 'Caucasus' and e.mission == 'reload ' .. i .. '.miz'
+          and e.start == start_of(i)
       end) ~= nil
-    end), 'reload ' .. i .. ': the sidecar did not read generation ' .. gen .. ' paused')
+    end), 'reload ' .. i .. ' (' .. (unknown[i] or 'a start') .. '): the sidecar did not read generation '
+      .. gen .. ' paused at ' .. start_of(i))
   end
+  local raised = assert(S.read(profile .. 'nanoprobe/logs/hook.log'), 'no hook log'):find(' raised', 1, true)
+  assert(not raised, 'the hook raised during the reloads')
   assert(count(attached) == 2, 'the probe attached again during the reloads')
-  S.ok(RELOADS .. ' reloads, each read by the sidecar with its names, attached throughout')
+  S.ok(RELOADS .. ' reloads, each read by the sidecar with its names and start (unknown for the last three), attached throughout')
 
   -- A shim reload request, seen by the sidecar through the hook's record.
   S.write(profile .. 'nanoprobe/reload', '')

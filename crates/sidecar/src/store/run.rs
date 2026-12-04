@@ -9,6 +9,9 @@ use super::{LoadOutcome, LoadRecord, Store};
 /// A generation can never be the one such a load began.
 pub const NOT_TAKEN: &str = "not taken: ";
 
+/// Two starts less than this many milliseconds apart are the same start.
+pub const SAME_START_MS: i64 = 1000;
+
 impl LoadRecord {
     /// Whether DCS may have started this load: it was sent, and no answer
     /// said it was not taken.
@@ -117,14 +120,17 @@ impl Store {
     }
 
     /// Decide whether generation `mission_gen` of `agent_boot`, which runs
-    /// mission file `mission`, is the campaign's mission, and record it: a
-    /// sent load began it, or it follows a recorded generation of the same
-    /// boot directly. A generation of an unknown mission is not.
+    /// mission file `mission` from `start_ms` (ms since the Unix epoch, `None`
+    /// when the agent reports it unknown), is the campaign's mission, and
+    /// record it: a sent load began it, or it follows a recorded generation
+    /// of the same boot directly with the running play copy's start (a
+    /// restart). A generation of an unknown mission is not.
     pub fn account_generation(
         &mut self,
         agent_boot: u64,
         mission_gen: u32,
         mission: &str,
+        start_ms: Option<i64>,
     ) -> Accounted {
         let Some(file) = self.campaign_file.clone() else {
             return Accounted {
@@ -139,11 +145,80 @@ impl Store {
                 by_load,
             };
         }
+        // A restart runs with the running copy's start; another start is
+        // another file (spec/persistence.md, "No work outside the campaign's
+        // mission").
+        let same_start = match (start_ms, self.mission_start_ms()) {
+            (Some(s), Some(copy)) => s.abs_diff(copy) < SAME_START_MS.unsigned_abs(),
+            _ => true,
+        };
         let campaign = mission == file
-            && (by_load || self.is_campaign_generation(agent_boot, mission_gen - 1));
+            && (by_load
+                || (same_start && self.is_campaign_generation(agent_boot, mission_gen - 1)));
         if campaign {
             self.add_generation(agent_boot, mission_gen);
         }
         Accounted { campaign, by_load }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::CampaignId;
+
+    const COPY_MS: i64 = 1_466_496_005_000;
+
+    /// A store tracking `c.miz` whose generation 1 of boot 7 is the
+    /// campaign's, running from `copy` (spec/persistence.md, "No work outside
+    /// the campaign's mission").
+    fn running(copy: Option<i64>) -> Store {
+        let mut s = Store::new(CampaignId(1), 10);
+        s.set_campaign_file(Some("c.miz".into()));
+        s.add_generation(7, 1);
+        s.set_mission_start_ms(copy);
+        s
+    }
+
+    #[test]
+    fn a_start_less_than_one_second_from_the_copys_is_a_restart_and_one_second_away_is_not() {
+        for (delta, restart) in [
+            (0, true),
+            (999, true),
+            (-999, true),
+            (1000, false),
+            (-1000, false),
+        ] {
+            let mut s = running(Some(COPY_MS));
+            let a = s.account_generation(7, 2, "c.miz", Some(COPY_MS + delta));
+            assert_eq!(
+                a,
+                Accounted {
+                    campaign: restart,
+                    by_load: false
+                },
+                "delta {delta} ms"
+            );
+            assert_eq!(s.is_campaign_generation(7, 2), restart, "delta {delta} ms");
+        }
+    }
+
+    #[test]
+    fn an_unknown_start_on_either_side_keeps_the_restart_rule() {
+        let mut s = running(None);
+        assert!(
+            s.account_generation(7, 2, "c.miz", Some(COPY_MS)).campaign,
+            "no stored start"
+        );
+        let mut s = running(Some(COPY_MS));
+        assert!(
+            s.account_generation(7, 2, "c.miz", None).campaign,
+            "unknown reported start"
+        );
+        let mut s = running(None);
+        assert!(
+            !s.account_generation(7, 3, "c.miz", Some(COPY_MS)).campaign,
+            "not directly after"
+        );
     }
 }

@@ -76,17 +76,22 @@ end
 -- Create a host. `o` holds:
 --   writedir    the Saved Games profile, with a trailing slash
 --   start_time  mission start, seconds after midnight (default 43200)
+--   date        mission start date, { Year, Month, Day } (default 2016-06-21)
 --   theatre     the map's name (default Caucasus)
 function M.new(o)
   o = o or {}
   local host = {
     writedir = o.writedir or './',
     start_time = o.start_time or 43200,
+    date = o.date or { Year = 2016, Month = 6, Day = 21 },
     theatre = o.theatre or 'Caucasus',
     real = 0,
     model = 0,
     paused = false,
     loading = false,
+    dostring_raises = 0,
+    -- Listed fields a test left out, as `<state> <path>`: they read as nil.
+    cleared = {},
     mission = nil,
     -- Every line written through log.write in any state, in order.
     dcslog = {},
@@ -145,6 +150,10 @@ function M.new(o)
       __index = function(t, key)
         local full = path .. '.' .. tostring(key)
         local where = state .. ' ' .. full
+        if host.cleared[where] then
+          -- A field a test left out reads as missing.
+          return nil
+        end
         local kind = names.kinds[full]
         if kind == 'function' then
           -- Present, so a test of its type passes; calling it raises.
@@ -259,6 +268,10 @@ function M.new(o)
     if type(target) ~= 'string' or type(chunk) ~= 'string' then
       error('mock: net.dostring_in(state, string) called with '
         .. type(target) .. ', ' .. type(chunk), 2)
+    end
+    if host.dostring_raises > 0 then
+      host.dostring_raises = host.dostring_raises - 1
+      error('mock: net.dostring_in raised as a test asked', 2)
     end
     if target == 'scripting' then
       target = 'server'
@@ -717,6 +730,9 @@ function M.new(o)
     getMissionName = function()
       return host.mission
     end,
+    -- The loaded mission's table; the mock holds only its start
+    -- (LIVE: env.mission.date and env.mission.start_time in the server state).
+    mission = { start_time = host.start_time, date = host.date },
   })
 
   -- The mission state. `a_do_script` runs a chunk in the sandboxed mission
@@ -817,7 +833,10 @@ function M.new(o)
   -- `options.paused` starts it paused with no pause callback, as a server
   -- with no client does. `options.during`, a function, runs after
   -- onMissionLoadBegin and before the rest of the load, with no frame: a
-  -- test spends the load's time there. The callbacks come in the order a dedicated server
+  -- test spends the load's time there. `options.start_time` and
+  -- `options.date` set the new mission's start; `false` leaves the field out
+  -- of `env.mission`. `options.start_read_raises` makes the first
+  -- `net.dostring_in` of `onSimulationStart` raise. The callbacks come in the order a dedicated server
   -- made them (LIVE): the server's own player stops and starts with the
   -- mission.
   function host:load_mission(name, options)
@@ -832,6 +851,16 @@ function M.new(o)
       self.stopping = false
     end
     self.loading = true
+    if options.start_time then
+      self.start_time = options.start_time
+    end
+    if options.date then
+      self.date = options.date
+    end
+    self.cleared['server env.mission.start_time'] = options.start_time == false or nil
+    self.cleared['server env.mission.date'] = options.date == false or nil
+    rawset(server.env.mission, 'start_time', options.start_time ~= false and self.start_time or nil)
+    rawset(server.env.mission, 'date', options.date ~= false and self.date or nil)
     self.mission_file = name:match('%.miz$') and name or (self.writedir .. 'Missions/' .. name .. '.miz')
     self.mission = name:match('([^/\\]+)%.miz$') or name
     self:callback('onNetMissionChanged', self.mission)
@@ -850,7 +879,9 @@ function M.new(o)
     self:callback('onMissionLoadEnd')
     self.loading = false
     self.paused = options.paused and true or false
+    self.dostring_raises = options.start_read_raises and 1 or 0
     self:callback('onSimulationStart')
+    self.dostring_raises = 0
     self:event({ id = server.world.event.S_EVENT_MISSION_START, time = 0 })
   end
 

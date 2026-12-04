@@ -724,6 +724,7 @@ mod tests {
             mission_gen: 1,
             theater: "Caucasus".into(),
             mission: "m".into(),
+            ..Lifecycle::default()
         };
         feed(
             &mut m,

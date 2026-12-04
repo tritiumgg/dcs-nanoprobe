@@ -52,8 +52,8 @@ use nanoprobe_sidecar::stock::{Item, Stock};
 use nanoprobe_transport::codec::Lv;
 use nanoprobe_transport::layout::{Class, gap_class, lifecycle as lc, record_class, result as rc};
 use nanoprobe_transport::records::{
-    Airbase, AuthorEvent, CommandResult, Frame, Gap, Hello, Lifecycle, Menu, Player, Rates,
-    Warehouse,
+    Airbase, AuthorEvent, CommandResult, Frame, Gap, Hello, Lifecycle, Menu, MissionStart, Player,
+    Rates, Warehouse,
 };
 
 /// Scenery objects that die with each unit or static the fake kills.
@@ -554,6 +554,17 @@ pub struct FakeSim {
     /// The file name the next load takes: a `MISSION_LOAD`'s, or one a test
     /// set.
     next_mission_name: Option<String>,
+    /// The start the running generation runs with, as `LIFECYCLE` reports
+    /// it.
+    mission_start: MissionStart,
+    /// The start the next load takes: read from a `MISSION_LOAD`'s file, or
+    /// one a test set. A load of another file name without one has an
+    /// unknown start; a load of the same file name (a restart) keeps its
+    /// start.
+    next_start: Option<MissionStart>,
+    /// A folder DCS names and the host folder it is: the fake reads a
+    /// `MISSION_LOAD`'s file there.
+    missions_map: Option<(String, std::path::PathBuf)>,
     cfg: Config,
     ledger: Ledger,
     // The process.
@@ -770,6 +781,9 @@ impl FakeSim {
             load_theater: None,
             mission_name: "shell.miz".into(),
             next_mission_name: Some(cfg.boot_mission.clone()),
+            mission_start: MissionStart::default(),
+            next_start: None,
+            missions_map: None,
             cfg,
             ledger: Ledger::default(),
             alive: true,
@@ -1834,20 +1848,29 @@ impl FakeSim {
     }
 
     fn lifecycle_record(&mut self) {
-        let theater = if self.mission_gen_ == 0 {
-            String::new()
+        // A `LOADING` names no mission and no start, as the agent's does
+        // (spec/records.md, "Layout: LIFECYCLE"), so the sidecar decides
+        // whose mission a generation is at its `RUNNING` or `PAUSED`. It
+        // keeps the theater, which the agent's does not, so a generation
+        // change keeps the groups of the theater `materializing`.
+        let loading = self.lifecycle == lc::LOADING as u32;
+        let (theater, mission, start) = if self.mission_gen_ == 0 {
+            (String::new(), String::new(), MissionStart::default())
+        } else if loading {
+            (self.theater.clone(), String::new(), MissionStart::default())
         } else {
-            self.theater.clone()
+            (
+                self.theater.clone(),
+                self.mission_name.clone(),
+                self.mission_start,
+            )
         };
         self.emit(Input::Lifecycle(Lifecycle {
             state: self.lifecycle,
             mission_gen: self.mission_gen_,
+            start,
             theater,
-            mission: if self.mission_gen_ == 0 {
-                String::new()
-            } else {
-                self.mission_name.clone()
-            },
+            mission,
         }));
     }
 
@@ -1911,6 +1934,24 @@ impl FakeSim {
         self.load_mission();
     }
 
+    /// Load the mission file `name` as [`FakeSim::load_mission_named`] does,
+    /// with the start `start` (spec/records.md, "Layout: LIFECYCLE").
+    pub fn load_mission_named_at(&mut self, name: &str, start: MissionStart) {
+        self.next_start = Some(start);
+        self.load_mission_named(name);
+    }
+
+    /// Read a `MISSION_LOAD` path that starts with `dcs_dir` from `dir`, as
+    /// DCS reads the file the sidecar wrote there.
+    pub fn map_missions(&mut self, dcs_dir: &str, dir: std::path::PathBuf) {
+        self.missions_map = Some((dcs_dir.to_owned(), dir));
+    }
+
+    /// The start the running generation reports.
+    pub fn mission_start(&self) -> MissionStart {
+        self.mission_start
+    }
+
     /// The file name of the mission that runs.
     pub fn mission_name(&self) -> &str {
         &self.mission_name
@@ -1932,8 +1973,17 @@ impl FakeSim {
         self.pending.clear();
         self.burst = false;
         self.theater = theater.to_owned();
+        let renamed = self
+            .next_mission_name
+            .as_ref()
+            .is_some_and(|n| *n != self.mission_name);
         if let Some(n) = self.next_mission_name.take() {
             self.mission_name = n;
+        }
+        match self.next_start.take() {
+            Some(s) => self.mission_start = s,
+            None if renamed => self.mission_start = MissionStart::default(),
+            None => {}
         }
         self.mission_gen_ += 1;
         self.groups.clear();
@@ -3257,6 +3307,28 @@ impl FakeSim {
                 self.ledger.mission_loads.push(path.clone());
                 // DCS runs the file under the name it has, without its folder.
                 self.next_mission_name = path.rsplit(['\\', '/']).next().map(str::to_owned);
+                // DCS runs the file's own start.
+                let host = match &self.missions_map {
+                    Some((dcs, dir)) if path.starts_with(dcs.as_str()) => dir.join(
+                        path[dcs.len()..]
+                            .trim_start_matches(['\\', '/'])
+                            .replace('\\', "/"),
+                    ),
+                    _ => std::path::PathBuf::from(&path),
+                };
+                self.next_start = Some(
+                    std::fs::read(&host)
+                        .ok()
+                        .and_then(|b| nanoprobe_sidecar::shell::start_of(&b).ok())
+                        .map_or_else(MissionStart::default, |s| {
+                            MissionStart::from_read(
+                                f64::from(s.year),
+                                f64::from(s.month),
+                                f64::from(s.day),
+                                f64::from(s.seconds),
+                            )
+                        }),
+                );
                 self.result(&cmd, rc::APPLIED, 0, "", Lv::Nil);
                 // The result is queued, then DCS loads: the fake loads its
                 // one mission, now or after `load_delay_frames`.

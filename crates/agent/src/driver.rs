@@ -22,8 +22,8 @@ use nanoprobe_transport::layout::{
 use nanoprobe_transport::log::{Level, Value};
 use nanoprobe_transport::names::{self, Kind};
 use nanoprobe_transport::records::{
-    Airbase, Ammo, AuthorEvent, Bind, CommandHeader, Event, ExtensionStats, Log, Menu, Player,
-    Subscribe,
+    Airbase, Ammo, AuthorEvent, Bind, CommandHeader, Event, ExtensionStats, Log, Menu,
+    MissionStart, Player, Subscribe,
 };
 
 use crate::state;
@@ -1852,9 +1852,17 @@ fn control(d: &mut Driver, opcode: u16, body: &[u8]) -> Option<u64> {
 
 /// A lifecycle change from a callback: `loading` from `onMissionLoadBegin`,
 /// `running` or `paused` from `onSimulationStart`, `stopping` from
-/// `onSimulationStop`, with DCS real and model time in the callback. Returns
-/// the mission generation, or None for an unknown name or no link.
-pub fn lifecycle(name: &str, theater: &str, mission: &str, real: f64, model: f64) -> Option<u32> {
+/// `onSimulationStop`, with DCS real and model time in the callback, and the
+/// start the hook read at `onSimulationStart` (unknown for the others).
+/// Returns the mission generation, or None for an unknown name or no link.
+pub fn lifecycle(
+    name: &str,
+    theater: &str,
+    mission: &str,
+    real: f64,
+    model: f64,
+    start: MissionStart,
+) -> Option<u32> {
     let code = match name {
         "loading" => lifecycle::LOADING,
         "running" => lifecycle::RUNNING,
@@ -1871,7 +1879,9 @@ pub fn lifecycle(name: &str, theater: &str, mission: &str, real: f64, model: f64
             d.sampler.new_generation(generation);
             d.theater.clear();
             d.mission.clear();
+            d.link.set_start(MissionStart::default());
         } else if code == lifecycle::STOPPING as u32 {
+            // The stopping mission keeps the start read at its start.
             // The stopping mission is still loaded: keep its names.
             if !theater.is_empty() {
                 d.theater = theater.into();
@@ -1882,6 +1892,7 @@ pub fn lifecycle(name: &str, theater: &str, mission: &str, real: f64, model: f64
         } else {
             d.theater = theater.into();
             d.mission = mission.into();
+            d.link.set_start(start);
         }
         let (theater, mission) = (d.theater.clone(), d.mission.clone());
         d.link.lifecycle(code, &theater, &mission);

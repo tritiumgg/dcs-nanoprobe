@@ -288,9 +288,12 @@ counted from each new generation of the campaign's mission. When an administrato
 restarts the running mission in DCS, it starts at the play copy's start, earlier than the
 clock reached. The sidecar reports that in a `CLOCK_REWOUND` mission event and a status
 reason (`clock_rewound`), and the next load carries the clock as it is then, counted from
-the restarted generation; the time the restart set back is not recovered. The sidecar
-reads the operator's own file loaded right after the campaign's mission as a restart of
-the play copy, and does not detect a restart at a later start than the clock reached. A load's build records the clock reached and writes it into the copy as
+the restarted generation; the time the restart set back is not recovered. A mission an
+administrator starts in DCS with another start than the running play copy's, such as the
+operator's own file, is another mission (`other_mission`), even with the campaign's file
+name; a load the sidecar sends is the campaign's mission whatever its start. The
+operator's own file less than one second from the play copy's start, or a generation
+whose start the agent cannot read, reads as a restart of the play copy. A load's build records the clock reached and writes it into the copy as
 its start, or `NextMission.start` when it is set. Until the load's generation begins, and
 while another mission or none runs after a failed load, the clock is the
 record's and does not advance; a write retried under `copy_held` keeps the build's start.

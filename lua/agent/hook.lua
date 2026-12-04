@@ -23,7 +23,7 @@ local dir = root .. 'versions/' .. build .. '/'
 local logmodule = assert(loadfile(dir .. 'lua/log.lua'))()
 
 -- The agent's interface version this hook was written for.
-local ABI = '11'
+local ABI = '12'
 -- What agent.frame returns.
 local FRAME_RELOAD, FRAME_DISABLED = 1, 2
 
@@ -220,6 +220,27 @@ local function mission_file()
     return ''
   end
   return path:match('([^/\\]+)$') or path
+end
+
+-- The loaded mission's start, read in the server state (spec/records.md,
+-- "Layout: LIFECYCLE"): the start date's year, month and day, and the seconds
+-- after midnight. Each is nil when it cannot be read.
+local START = [[
+local m = env and env.mission
+local d = type(m) == 'table' and m.date
+if type(d) ~= 'table' then
+  return ''
+end
+return tostring(d.Year) .. ' ' .. tostring(d.Month) .. ' ' .. tostring(d.Day) .. ' ' .. tostring(m.start_time)
+]]
+
+local function mission_start()
+  local ok, text, ran = pcall(net.dostring_in, 'server', START)
+  if not ok or not ran or type(text) ~= 'string' then
+    return
+  end
+  local y, mo, d, t = text:match('^(%S+) (%S+) (%S+) (%S+)$')
+  return tonumber(y), tonumber(mo), tonumber(d), tonumber(t)
 end
 
 -- Load the shim into the server state behind a guard, so it loads once per
@@ -859,7 +880,9 @@ callbacks.onSimulationStart = guard('onSimulationStart', function()
   if linked then
     local ok, theatre = pcall(DCS.getMissionTheatre)
     theatre = ok and type(theatre) == 'string' and theatre or ''
-    agent.lifecycle(paused and 'paused' or 'running', theatre, mission_file(), DCS.getRealTime(), DCS.getModelTime())
+    local real, model = DCS.getRealTime(), DCS.getModelTime()
+    local year, month, day, time = mission_start()
+    agent.lifecycle(paused and 'paused' or 'running', theatre, mission_file(), real, model, year, month, day, time)
   end
   file.write('info', 'simulation start', { paused = paused })
   if agent then

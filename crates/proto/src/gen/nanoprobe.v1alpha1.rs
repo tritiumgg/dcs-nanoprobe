@@ -2809,8 +2809,9 @@ pub struct MissionEvent {
     /// CLOCK_REWOUND: the clock reached before the restart.
     #[prost(message, optional, tag = "3")]
     pub clock_reached: ::core::option::Option<::prost_types::Timestamp>,
-    /// CLOCK_REWOUND: the start the restarted generation runs with: the
-    /// running play copy's start ("A clock that went back").
+    /// CLOCK_REWOUND: the start the restarted generation runs with, as the
+    /// agent reports it, else the running play copy's start ("A clock that went
+    /// back").
     #[prost(message, optional, tag = "4")]
     pub generation_start: ::core::option::Option<::prost_types::Timestamp>,
 }
@@ -3099,7 +3100,7 @@ pub enum MissionEventKind {
     /// A generation of a mission that is not the campaign's began.
     OtherMission = 1,
     /// A restart of the campaign's mission began at the running play copy's
-    /// start, earlier than the clock reached. A later start is not detected.
+    /// start, earlier than the clock reached.
     ClockRewound = 2,
 }
 impl MissionEventKind {
@@ -4097,7 +4098,7 @@ pub enum MissionReason {
     /// the last good copy.
     FileRejected = 5,
     /// A restart of the campaign's mission began at the running play copy's
-    /// start, earlier than the clock reached. A later start is not detected.
+    /// start, earlier than the clock reached.
     ClockRewound = 6,
 }
 impl MissionReason {

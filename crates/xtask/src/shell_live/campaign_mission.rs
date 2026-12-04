@@ -15,10 +15,22 @@
 //!    (`MISSION_NOT_LOADED`); `Reload` brings the campaign's mission back;
 //! 4. `rewound`: DCS loads the running play copy's path again, after the sim
 //!    ran for a while: `CLOCK_REWOUND` event and reason;
-//! 5. `edit`: the operator's file is written over from here (a new sortie
+//! 5. `operator_file`: DCS loads the operator's own file right after the
+//!    campaign's mission, through the eval channel: its start differs from
+//!    the play copy's, so it is another mission (`OTHER_MISSION`, no
+//!    `CLOCK_REWOUND`); `Reload` brings the campaign's mission back;
+//! 6. `next_start`: `NextMission.start` set and a `Reload`: DCS runs the
+//!    start (`env.mission` read in the server state), the campaign clock
+//!    takes it and `GetMission` shows it cleared;
+//! 7. `edit`: the operator's file is written over from here (a new sortie
 //!    text) and read at the next `Reload`; then it is truncated and the last
 //!    good copy is used (`file_rejected`);
-//! 6. `external_read`: a process outside Wine reads the running play copy.
+//! 8. `external_read`: a process outside Wine reads the running play copy.
+//!
+//! Every status read carries `copy_error`, which a healthy run keeps empty.
+//! The `rewound` step checks the event's `generation_start` against the start
+//! DCS runs (`env.mission` in the server state), which the agent reads at
+//! `onSimulationStart` (spec/records.md, "Layout: LIFECYCLE").
 //!
 //! Every step records the status timeline (about every 150 ms) and, for a
 //! load the sidecar sent, the time from the request's return to the first
@@ -92,6 +104,7 @@ struct Snap {
     reasons: Vec<String>,
     file_error: String,
     load_error: String,
+    copy_error: String,
 }
 
 impl Snap {
@@ -119,7 +132,41 @@ fn snap(api: &mut Api) -> Result<Snap, String> {
             .collect(),
         file_error: c.file_error,
         load_error: c.load_error,
+        copy_error: c.copy_error,
     })
+}
+
+/// The start the running mission has in DCS: `env.mission.date` and
+/// `env.mission.start_time` read in the server state, in seconds since the
+/// Unix epoch (the mission's calendar read as UTC).
+fn dcs_start(run: &Run, stem: &str) -> Result<i64, String> {
+    let v = run.eval(
+        "server",
+        stem,
+        "local m = env.mission\nreturn { y = m.date.Year, mo = m.date.Month, d = m.date.Day, t = m.start_time }\n",
+        60,
+    )?;
+    let n = |k: &str| {
+        v[k].as_f64()
+            .ok_or_else(|| format!("env.mission has no {k}: {v}"))
+    };
+    let start =
+        nanoprobe_transport::records::MissionStart::from_read(n("y")?, n("mo")?, n("d")?, n("t")?);
+    start
+        .unix_ms()
+        .map(|ms| ms / 1000)
+        .ok_or_else(|| format!("env.mission is not a start: {v}"))
+}
+
+/// The start of the `.miz` at `path` under the profile, in seconds since the
+/// Unix epoch.
+fn file_start(run: &Run, path: &str) -> Result<i64, String> {
+    let bytes = run
+        .remote
+        .read(path)?
+        .ok_or_else(|| format!("{path}: no such file"))?;
+    let s = nanoprobe_sidecar::shell::start_of(&bytes)?;
+    Ok(s.unix_ms() / 1000)
 }
 
 /// A step's record of the status over time.
@@ -172,6 +219,7 @@ impl Watch {
                     "sim": s.sim, "generation": s.generation, "running": s.running,
                     "dcs_mission": s.dcs, "reasons": s.reasons,
                     "file_error": s.file_error, "load_error": s.load_error,
+                    "copy_error": s.copy_error,
                 }));
             }
             None => {
@@ -439,14 +487,22 @@ fn steps(
         |s| s.running && s.dcs == ctx.file && s.reasons.is_empty(),
     )?;
     let path = dcs_file(run, "cm-run-1")?;
+    let copy_errors = |w: &Watch| {
+        w.log
+            .iter()
+            .filter(|e| e["copy_error"].as_str().is_some_and(|c| !c.is_empty()))
+            .count()
+    };
     let copy = Ctx::running_copy(&path);
     let camp = campaign(api, c)?;
     let operator_sha = crate::sidecar::hex(&Sha256::digest(operator_file()));
     let pass = copy.is_some()
         && last_good_hex(&camp).as_deref() == Some(operator_sha.as_str())
-        && camp.mission_file == ctx.file;
+        && camp.mission_file == ctx.file
+        && copy_errors(&w) == 0;
     out["activate"] = json!({
         "pass": pass,
+        "copy_error_reads": copy_errors(&w),
         "status": format!("{s:?}"),
         "dcs_path": path,
         "play_copy": copy,
@@ -466,7 +522,7 @@ fn steps(
     let play_path = path;
     let copy = copy.unwrap_or("a");
 
-    // 6. Another process reads the file DCS runs (settled here, while it
+    // 8. Another process reads the file DCS runs (settled here, while it
     // is running).
     println!("== external_read");
     let host_copy = ctx.copy_path(copy);
@@ -556,9 +612,14 @@ fn steps(
         mission_events(api, c)?.len() - events_before.min(mission_events(api, c)?.len());
     // The boot mission raised no event, and the start load's generation is
     // the campaign's.
-    let pass = boot_seen && loading_seen && new_events == 0 && Ctx::running_copy(&path).is_some();
+    let pass = boot_seen
+        && loading_seen
+        && new_events == 0
+        && Ctx::running_copy(&path).is_some()
+        && copy_errors(&w) == 0;
     out["restart"] = json!({
         "pass": pass,
+        "copy_error_reads": copy_errors(&w),
         "boot_mission_with_load_owed_seen": boot_seen,
         "loading_seen": loading_seen,
         "final": format!("{s:?}"),
@@ -635,6 +696,7 @@ fn steps(
     // The reload began a generation after the other mission's, through a
     // `LOADING` the poll saw.
     let pass = refused
+        && copy_errors(&w) + copy_errors(&w2) == 0
         && others == 1
         && !held.running
         && w2.loading_s.is_some()
@@ -643,6 +705,7 @@ fn steps(
         && Ctx::running_copy(&back_path).is_some();
     out["other_mission"] = json!({
         "pass": pass,
+        "copy_error_reads": copy_errors(&w) + copy_errors(&w2),
         "admin_load_returned": loaded,
         "back_path": back_path,
         "status_while_other": format!("{s:?}"),
@@ -680,6 +743,7 @@ fn steps(
         |s| s.running && s.has(pb::MissionReason::ClockRewound),
     )?;
     std::thread::sleep(Duration::from_secs(3));
+    let dcs_start_s = dcs_start(run, "cm-start-rewound");
     let events_after = mission_events(api, c)?;
     let rewound = |v: &[Value]| {
         v.iter()
@@ -699,15 +763,23 @@ fn steps(
                     (e["clock_reached_s"].as_i64(), e["generation_start_s"].as_i64()),
                     (Some(reached), Some(start)) if reached > start
                 )
+                && dcs_start_s.as_ref().ok() == e["generation_start_s"].as_i64().as_ref()
         });
-    let pass = added == 1 && event_ok && w.loading_s.is_some() && s.generation > generation_before;
+    let pass = added == 1
+        && event_ok
+        && w.loading_s.is_some()
+        && s.generation > generation_before
+        && copy_errors(&w) == 0;
     out["rewound"] = json!({
         "pass": pass,
+        "dcs_start_s": dcs_start_s.as_ref().ok(),
+        "dcs_start_error": dcs_start_s.as_ref().err(),
         "path": play,
         "admin_load_returned": loaded,
         "status": format!("{s:?}"),
         "clock_rewound_events_added": added,
         "event_checked": event_ok,
+        "copy_error_reads": copy_errors(&w),
         "events": events_after,
         "admin_load_to_loading_s": w.loading_s.map(round),
         "timeline": w.log,
@@ -717,9 +789,160 @@ fn steps(
         return Ok(());
     }
 
-    // 5. The operator's file edited, then broken, while the campaign runs.
+    // 5. The operator's own file loaded right after the campaign's mission.
+    println!("== operator_file");
+    let operator_dcs = {
+        let p = play.replace('\\', "/");
+        let dir = p
+            .rsplit_once("/.nanoprobe/")
+            .map(|(d, _)| d.to_owned())
+            .ok_or_else(|| format!("{play}: not a play copy path"))?;
+        format!("{dir}/{}", ctx.file).replace('/', "\\")
+    };
+    let operator_start = file_start(run, &ctx.operator_path())?;
+    let copy_start = dcs_start(run, "cm-start-copy")?;
+    run.hold(5.0)?;
+    let events_before = mission_events(api, c)?;
+    let generation_before = snap(api)?.generation;
+    let loaded = admin_load(run, "cm-operator-load", &operator_dcs)?;
+    let mark = Instant::now();
+    let mut w = Watch::new();
+    let s = until(
+        run,
+        api,
+        &mut w,
+        mark,
+        LOAD_LIMIT,
+        "the operator's own file",
+        |s| !s.running && s.dcs == ctx.file && s.has(pb::MissionReason::OtherMission),
+    )?;
+    let ran = dcs_file(run, "cm-run-operator")?;
+    let ran_start = dcs_start(run, "cm-start-operator");
+    std::thread::sleep(Duration::from_secs(3));
+    let events_after = mission_events(api, c)?;
+    let added: Vec<&Value> = events_after.iter().skip(events_before.len()).collect();
+    let others = added
+        .iter()
+        .filter(|e| e["kind"] == json!("MISSION_EVENT_KIND_OTHER_MISSION"))
+        .count();
+    let rewinds = added
+        .iter()
+        .filter(|e| e["kind"] == json!("MISSION_EVENT_KIND_CLOCK_REWOUND"))
+        .count();
+    let held = snap(api)?;
+    api.keep();
+    api.reload()?;
+    let mark = Instant::now();
+    let mut w2 = Watch::new();
+    let back = until(
+        run,
+        api,
+        &mut w2,
+        mark,
+        LOAD_LIMIT,
+        "the reload after the operator's file",
+        |s| s.running && s.dcs == ctx.file && s.reasons.is_empty(),
+    )?;
+    let back_path = dcs_file(run, "cm-run-5")?;
+    let pass = (operator_start - copy_start).abs() >= 1
+        && Ctx::running_copy(&ran).is_none()
+        && ran_start.as_ref().ok() == Some(&operator_start)
+        && others == 1
+        && rewinds == 0
+        && !held.running
+        && s.generation > generation_before
+        && back.generation > s.generation
+        && Ctx::running_copy(&back_path).is_some()
+        && copy_errors(&w) + copy_errors(&w2) == 0;
+    out["operator_file"] = json!({
+        "pass": pass,
+        "operator_dcs_path": operator_dcs,
+        "admin_load_returned": loaded,
+        "dcs_path_run": ran,
+        "operator_start_s": operator_start,
+        "play_copy_start_s": copy_start,
+        "dcs_start_s": ran_start.as_ref().ok(),
+        "dcs_start_error": ran_start.as_ref().err(),
+        "status": format!("{s:?}"),
+        "status_after_wait": format!("{held:?}"),
+        "other_mission_events_added": others,
+        "clock_rewound_events_added": rewinds,
+        "back": format!("{back:?}"),
+        "back_path": back_path,
+        "copy_error_reads": copy_errors(&w) + copy_errors(&w2),
+        "admin_load_to_loading_s": w.loading_s.map(round),
+        "reload_to_loading_s": w2.loading_s.map(round),
+        "timeline": w.log,
+        "reload_timeline": w2.log,
+    });
+    println!("   {} operator_file", if pass { "ok  " } else { "FAIL" });
+    if !pass {
+        return Ok(());
+    }
+
+    // 6. NextMission.start carried by a Reload.
+    println!("== next_start");
+    let want_s: i64 = 2_000_000_000; // 2033-05-18 03:33:20 on the mission's calendar
+    api.keep();
+    api.next(
+        c,
+        pb::NextMission {
+            start: Some(prost_types::Timestamp {
+                seconds: want_s,
+                nanos: 0,
+            }),
+            ..pb::NextMission::default()
+        },
+    )?;
+    api.keep();
+    api.reload()?;
+    let mark = Instant::now();
+    let mut w = Watch::new();
+    let s3 = until(
+        run,
+        api,
+        &mut w,
+        mark,
+        LOAD_LIMIT,
+        "the reload with NextMission.start",
+        |s| s.running && s.dcs == ctx.file && s.reasons.is_empty(),
+    )?;
+    let ran_start = dcs_start(run, "cm-start-next");
+    let next_after = api
+        .rt
+        .block_on(
+            api.mission
+                .get_mission(pb::GetMissionRequest { campaign_id: c }),
+        )
+        .map_err(status_text("GetMission"))?
+        .into_inner()
+        .mission
+        .unwrap_or_default();
+    let clock_s = campaign(api, c)?.clock.map(|t| t.seconds);
+    let pass = ran_start.as_ref().ok() == Some(&want_s)
+        && next_after.start.is_none()
+        && clock_s.is_some_and(|t| t >= want_s && t < want_s + 600)
+        && s3.generation > back.generation
+        && copy_errors(&w) == 0;
+    out["next_start"] = json!({
+        "pass": pass,
+        "set_start_s": want_s,
+        "dcs_start_s": ran_start.as_ref().ok(),
+        "dcs_start_error": ran_start.as_ref().err(),
+        "next_mission_start_after": next_after.start.map(|t| t.seconds),
+        "campaign_clock_s": clock_s,
+        "status": format!("{s3:?}"),
+        "copy_error_reads": copy_errors(&w),
+        "request_to_loading_s": w.loading_s.map(round),
+        "timeline": w.log,
+    });
+    println!("   {} next_start", if pass { "ok  " } else { "FAIL" });
+    if !pass {
+        return Ok(());
+    }
+
+    // 7. The operator's file edited, then broken, while the campaign runs.
     println!("== edit");
-    // A Reload carries the campaign on and ends `clock_rewound`.
     let edited_bytes = edited(SORTIE)?;
     let edited_sha = crate::sidecar::hex(&Sha256::digest(&edited_bytes));
     run.profile().write(&ctx.operator_path(), &edited_bytes)?;
@@ -741,7 +964,8 @@ fn steps(
     let edit_pass = seen_edit.as_ref().ok() == Some(&json!(SORTIE))
         && last_good_hex(&camp).as_deref() == Some(edited_sha.as_str())
         && w.loading_s.is_some()
-        && s1.generation > s.generation
+        && s1.generation > s3.generation
+        && copy_errors(&w) == 0
         && !s1.has(pb::MissionReason::LoadFailed);
     println!(
         "   {} edit read at the Reload: sortie {:?}",
@@ -771,6 +995,7 @@ fn steps(
         && !s2.file_error.is_empty()
         && w2.loading_s.is_some()
         && s2.generation > s1.generation
+        && copy_errors(&w2) == 0
         && !s2.has(pb::MissionReason::LoadFailed);
     println!(
         "   {} broken file: file_error {:?}",
@@ -811,6 +1036,14 @@ fn steps(
             out["other_mission"]["reload_to_loading_s"].as_f64(),
         ),
         (
+            "reload_after_operator_file",
+            out["operator_file"]["reload_to_loading_s"].as_f64(),
+        ),
+        (
+            "reload_next_start",
+            out["next_start"]["request_to_loading_s"].as_f64(),
+        ),
+        (
             "reload_edited",
             out["edit"]["after_edit"]["request_to_loading_s"].as_f64(),
         ),
@@ -832,6 +1065,8 @@ fn steps(
             "restart",
             "other_mission",
             "rewound",
+            "operator_file",
+            "next_start",
             "edit"
         ]
         .iter()

@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use nanoprobe_transport::codec::Lv;
 use nanoprobe_transport::layout::{gap_class, kind, lifecycle as lc, result as rc};
 use nanoprobe_transport::records::{
-    Airbase, CommandHeader, CommandResult, Hello, Rates, Warehouse,
+    Airbase, CommandHeader, CommandResult, Hello, MissionStart, Rates, Warehouse,
 };
 
 use crate::ids::{self, CampaignId, EntityId, NameKind};
@@ -495,6 +495,9 @@ pub struct GenerationNote {
     /// Unix epoch, when that generation was the campaign's mission and no
     /// load was pending.
     pub clock_before: Option<i64>,
+    /// The start the generation runs with, ms since the Unix epoch, as the
+    /// agent reports it; `None` when unknown.
+    pub start_ms: Option<i64>,
 }
 
 /// What the reconciler tells the driver of the mission DCS runs.
@@ -870,7 +873,7 @@ impl Reconciler {
                     store,
                     r.agent_boot,
                     l.mission_gen,
-                    Some((&l.theater, &l.mission)),
+                    Some((&l.theater, &l.mission, l.start)),
                 );
             }
             Input::Result(res) => self.result(store, &res),
@@ -1060,10 +1063,11 @@ impl Reconciler {
         store: &mut Store,
         agent_boot: u64,
         mission_gen: u32,
-        names: Option<(&str, &str)>,
+        names: Option<(&str, &str, MissionStart)>,
     ) {
         let theater = names.map(|n| n.0);
         let mission = names.map(|n| n.1).unwrap_or("");
+        let start_ms = names.and_then(|n| n.2.unix_ms());
         if let Some(l) = store.loaded().cloned()
             && l.agent_boot == agent_boot
             && l.mission_gen == mission_gen
@@ -1078,7 +1082,7 @@ impl Reconciler {
             // The file name came after the generation was first seen.
             let named = l.mission.is_empty() && !mission.is_empty();
             if named {
-                let acc = store.account_generation(agent_boot, mission_gen, mission);
+                let acc = store.account_generation(agent_boot, mission_gen, mission, start_ms);
                 next.mission = mission.to_owned();
                 next.by_load = acc.by_load;
                 let clock_before = match self.unnamed.take() {
@@ -1092,6 +1096,7 @@ impl Reconciler {
                     campaign: acc.campaign && store.tracks_mission(),
                     by_load: acc.by_load,
                     clock_before,
+                    start_ms,
                 }));
             }
             if next != l {
@@ -1113,7 +1118,7 @@ impl Reconciler {
         // A new mission generation: DCS holds none of the platform's objects
         // and the agent has forgotten every applied revision.
         let theater = theater.unwrap_or("").to_owned();
-        let acc = store.account_generation(agent_boot, mission_gen, mission);
+        let acc = store.account_generation(agent_boot, mission_gen, mission, start_ms);
         store.set_loaded(Loaded {
             agent_boot,
             mission_gen,
@@ -1129,6 +1134,7 @@ impl Reconciler {
                 campaign: acc.campaign && store.tracks_mission(),
                 by_load: acc.by_load,
                 clock_before,
+                start_ms,
             }));
             self.unnamed = None;
         } else {

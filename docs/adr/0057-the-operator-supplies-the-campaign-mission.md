@@ -91,11 +91,12 @@ generation, not from each agent boot. Every load the sidecar builds carries the 
 its start. While the campaign's mission does not run, the clock is the record's. When the
 running play copy is restarted, it starts at its own start, earlier than the clock
 reached; the sidecar records it in an event and a health reason, and the next load
-carries the clock as it is then. The time the restart set back is not recovered. No
-record carries the start a generation runs with, so the sidecar takes the running play
-copy's start for a restart: the operator's own file loaded right after the campaign's
-mission is read as a restart of the play copy, and a later start than the clock reached
-is not detected.
+carries the clock as it is then. The time the restart set back is not recovered. The
+agent reports the start each generation runs with, so a generation that no load the
+sidecar sent began, directly after the campaign's mission, with a start one second or
+more from the running play copy's (the operator's own file, for example) is another
+mission. The operator's file less than one second from the play copy's start, or any
+generation whose start is unknown, reads as a restart of it.
 
 **Owners and stocks are restored to their last known values.** The store keeps the last
 sampled owner and inventory of every airbase, written at the checkpoint as positions
@@ -138,10 +139,11 @@ Rejected:
   ammunition (ADR 0029), and AI speed that differs from its initial setting.
 - While the sidecar is down after a DCS restart, the boot mission runs with no work done;
   the load comes at the sidecar's first attach, however late.
-- An administrator's restart of the running mission inside DCS (or of the operator's own
-  file right after it, read as the same) starts the clock at the play copy's start,
-  earlier than the clock reached; the event and the health reason say so. A later start
-  is not detected.
+- An administrator's restart of the running mission inside DCS starts the clock at the
+  play copy's start, earlier than the clock reached; the event and the health reason say
+  so. The operator's own file loaded right after it, with a start less than one second
+  from the play copy's, or any such generation whose start the agent reports as unknown,
+  reads as such a restart.
 - Operators edit their file freely; an edit that breaks a check is reported and not used.
 - The sidecar writes only `.nanoprobe/` in the operator's folder.
 - A backup and an export carry the last good copy with the campaign's parameters.

@@ -668,6 +668,78 @@ fn the_clock_stops_outside_the_campaigns_mission_and_carries_over_a_reload() {
     );
 }
 
+/// A generation with the campaign's file name directly after the campaign's
+/// mission is a restart only at the running play copy's start; at another
+/// start, earlier or later, it is another mission (the operator's own file),
+/// and with a start the agent reports as unknown it reads as a restart
+/// (spec/persistence.md, "No work outside the campaign's mission").
+#[test]
+fn the_campaigns_file_name_is_a_restart_only_at_the_play_copys_start() {
+    use nanoprobe_transport::records::MissionStart;
+    let (_dir, _missions, cfg, hub) = running_campaign(0);
+    steps(&hub, 200);
+    let mut cases = vec![
+        ("later", 7_200_i64, false),
+        ("earlier", -7_200, false),
+        ("a second later", 1, false),
+        ("a second earlier", -1, false),
+        ("same", 0, true),
+        ("unknown", 0, true),
+    ];
+    for (what, shift, restart) in cases.drain(..) {
+        let (boot, next_gen, start) = {
+            let mut g = hub.lock();
+            let l = g.campaigns[&1].store.loaded().expect("loaded").clone();
+            let copy = fake(&mut g).mission_start();
+            assert!(copy.known(), "{what}: the play copy's start is known");
+            let start = if what == "unknown" {
+                MissionStart::default()
+            } else {
+                MissionStart {
+                    time: u32::try_from(i64::from(copy.time) + shift).expect("time"),
+                    ..copy
+                }
+            };
+            (l.agent_boot, l.mission_gen + 1, start)
+        };
+        let before = mission_events(&hub.lock()).len();
+        fake(&mut hub.lock()).load_mission_named_at("Caucasus.miz", start);
+        until(&hub, 200, what, |g| {
+            g.campaigns[&1]
+                .store
+                .loaded()
+                .is_some_and(|l| l.mission_gen == next_gen && !l.mission.is_empty())
+        });
+        steps(&hub, 5);
+        let g = hub.lock();
+        assert_eq!(
+            g.campaigns[&1].store.is_campaign_generation(boot, next_gen),
+            restart,
+            "{what}"
+        );
+        assert_eq!(running(&g), restart, "{what}");
+        let new: Vec<_> = mission_events(&g).split_off(before);
+        if restart {
+            assert!(
+                new.iter()
+                    .all(|e| e.kind != pb::MissionEventKind::OtherMission as i32),
+                "{what}: {new:?}"
+            );
+        } else {
+            assert_eq!(reasons(&g), [MissionReason::OtherMission], "{what}");
+            assert_eq!(new.len(), 1, "{what}: {new:?}");
+            assert_eq!(new[0].kind, pb::MissionEventKind::OtherMission as i32);
+            assert_eq!(new[0].mission_file, "Caucasus.miz");
+        }
+        drop(g);
+        if !restart {
+            hub.lock().reload(&cfg, 1).expect("reload");
+            until(&hub, 600, "the reload's generation", running);
+            steps(&hub, 20);
+        }
+    }
+}
+
 #[test]
 fn a_restart_that_starts_earlier_than_the_clock_reached_is_an_event_and_a_reason() {
     let (_dir, _missions, cfg, hub) = running_campaign(0);
@@ -717,11 +789,11 @@ fn a_restart_that_starts_earlier_than_the_clock_reached_is_an_event_and_a_reason
     assert_eq!(reasons(&hub.lock()), []);
 }
 
-/// A real restart cannot start later than the clock reached: the sidecar
-/// takes the running play copy's start, `mission_start_ms`, and a later start
-/// is not detected (spec/persistence.md, "A clock that went back"). This sets
-/// the start by hand and checks only that a differing start gives the event
-/// and the reason in either direction.
+/// A real restart cannot start later than the clock reached: a later start is
+/// another mission (spec/persistence.md, "No work outside the campaign's
+/// mission"). With the start unknown the sidecar takes the running play
+/// copy's start, `mission_start_ms`; this sets it by hand and checks only that
+/// a differing start gives the event and the reason in either direction.
 #[test]
 fn a_taken_start_that_differs_from_the_clock_reached_in_either_direction_is_an_event() {
     let (_dir, _missions, _cfg, hub) = running_campaign(0);
@@ -742,6 +814,7 @@ fn a_taken_start_that_differs_from_the_clock_reached_in_either_direction_is_an_e
             campaign: true,
             by_load: false,
             clock_before: Some(reached),
+            start_ms: None,
         },
     );
     let e = mission_events(&g);
@@ -752,6 +825,54 @@ fn a_taken_start_that_differs_from_the_clock_reached_in_either_direction_is_an_e
         Some((reached + 3_600_000) / 1000 * 1000)
     );
     assert_eq!(reasons(&g), [MissionReason::ClockRewound]);
+}
+
+/// A restart's clock counts from the start the agent reports, not the one
+/// the store holds: the reported start replaces the stored one, and
+/// `CLOCK_REWOUND.generation_start` carries it (spec/persistence.md, "A
+/// clock that went back").
+#[test]
+fn a_restarts_clock_and_event_take_the_start_the_agent_reports() {
+    let (_dir, _missions, _cfg, hub) = running_campaign(0);
+    let mut g = hub.lock();
+    let boot = g.campaigns[&1].store.loaded().expect("loaded").agent_boot;
+    let reached = g.clock_ms(1).expect("clock");
+    let reported = reached - 3_600_000;
+    for (generation, stored) in [(9, Some(reported + 500)), (10, None)] {
+        g.campaigns
+            .get_mut(&1)
+            .expect("slot")
+            .store
+            .set_mission_start_ms(stored);
+        let before = mission_events(&g).len();
+        g.generation_began(
+            1,
+            nanoprobe_sidecar::reconciler::GenerationNote {
+                agent_boot: boot,
+                generation,
+                mission: "Caucasus.miz".into(),
+                campaign: true,
+                by_load: false,
+                clock_before: Some(reached),
+                start_ms: Some(reported),
+            },
+        );
+        assert_eq!(
+            g.campaigns[&1].store.mission_start_ms(),
+            Some(reported),
+            "stored {stored:?}"
+        );
+        let e = mission_events(&g).split_off(before);
+        assert_eq!(e.len(), 1, "stored {stored:?}: {e:?}");
+        assert_eq!(e[0].kind, pb::MissionEventKind::ClockRewound as i32);
+        assert_eq!(
+            e[0].generation_start
+                .as_ref()
+                .map(|t| t.seconds * 1000 + i64::from(t.nanos) / 1_000_000),
+            Some(reported),
+            "stored {stored:?}"
+        );
+    }
 }
 
 #[test]
@@ -1142,7 +1263,8 @@ async fn five_calls_are_refused_while_another_mission_runs() {
     }
     let mut st = status(mission.clone()).await.expect("status");
     for _ in 0..200 {
-        if !st.running {
+        // The generation is named at its RUNNING, after its LOADING.
+        if !st.running && st.dcs_mission == "Other.miz" {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;

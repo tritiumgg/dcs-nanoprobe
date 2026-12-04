@@ -46,6 +46,7 @@ fn the_binary_inspects_and_tops_a_real_file() {
         mission_gen: 1,
         theater: "Caucasus".into(),
         mission: "m".into(),
+        ..Lifecycle::default()
     };
     out.push(&map, kind::LIFECYCLE as u16, &[&life.encode()])
         .expect("push");

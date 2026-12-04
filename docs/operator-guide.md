@@ -107,11 +107,12 @@ destroys and sets nothing in DCS.
 - `file_rejected`: fix the file and save it ([campaign-missions.md](campaign-missions.md)).
   For `names no mission file`, or a file that would not fit in the store, finish the
   campaign and create one that names a file that fits.
-- `clock_rewound`: the campaign's mission was restarted in DCS (or your own file was
-  loaded right after it, which the sidecar reads the same way), so it started at the play
+- `clock_rewound`: the campaign's mission was restarted in DCS, so it started at the play
   copy's start, earlier than the campaign clock; the clock now follows that start.
-  Nothing to fix; the next `Reload` carries the clock as it is then. A restart that
-  begins later than the clock reached is not detected.
+  Nothing to fix; the next `Reload` carries the clock as it is then. Your own file loaded
+  right after the campaign's mission is `other_mission`, unless its date and start time
+  are less than a second from the play copy's, or the agent cannot read its start: then it
+  reads as a restart.
 
 A watchdog may restart DCS on `hung` or `gone`. That policy is yours.
 
@@ -288,6 +289,10 @@ Controllers built for 0.3 need changes too (the controller guide and
 - Player aircraft appear in the World service as unmanaged groups, so a controller's
   `ListWorld` and `WatchWorld` show them. The sidecar keeps them in the store, and a
   campaign backup carries them.
+
+**0.5.0.** Upgrade the agent and the sidecar together: the agent reports the start each
+mission runs with, which changes the transport's layout hash, so a 0.5.0 sidecar does
+not attach to a 0.4.0 agent, nor a 0.4.0 sidecar to a 0.5.0 agent.
 
 **Campaign mission files.** A campaign made before campaigns named a mission file names
 none. It cannot be activated (`MISSION_FILE_REJECTED`), and an active one runs with no

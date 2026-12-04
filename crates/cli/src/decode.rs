@@ -310,11 +310,19 @@ mod tests {
     #[test]
     fn fixed_fields_and_strings_decode() {
         let mut w = Writer::new();
-        w.u32(3).u32(7).str("Caucasus").str("m1");
+        w.u32(3)
+            .u32(7)
+            .u32(43_200)
+            .u16(2016)
+            .u8(6)
+            .u8(21)
+            .str("Caucasus")
+            .str("m1");
         let text = record(Some("LIFECYCLE"), &w.finish());
         assert_eq!(
             text,
-            "state=RUNNING(3) mission_gen=7 theater=\"Caucasus\" mission=\"m1\""
+            "state=RUNNING(3) mission_gen=7 start_time=43200 start_year=2016 start_month=6 \
+             start_day=21 theater=\"Caucasus\" mission=\"m1\""
         );
     }
 

@@ -3842,11 +3842,22 @@ mod tests {
     /// link is checked by the conformance suite.
     struct Folder(nanoprobe_sim_fake::FakeSim, crate::real::Missions);
 
+    impl Folder {
+        /// DCS reads the play copies under `dcs_dir` from `dir`.
+        fn map(&mut self) {
+            if let Some(dir) = &self.1.dir {
+                self.0.map_missions(&self.1.dcs_dir, dir.clone());
+            }
+        }
+    }
+
     impl Backend for Folder {
         fn sim(&mut self) -> &mut dyn SimAdapter {
+            self.map();
             &mut self.0
         }
         fn frame(&mut self) {
+            self.map();
             self.0.frame();
         }
         fn attach(&mut self, sidecar_boot: u64) {
@@ -6077,9 +6088,14 @@ mod tests {
                 .store
                 .set_last_good(None);
         }
-        // Let a's MISSION_LOAD go out before the refused call.
-        for _ in 0..200 {
-            if owed(&s.hub.lock()).is_none() {
+        // Let a's MISSION_LOAD go out and its generation begin before the
+        // refused call.
+        for _ in 0..400 {
+            let ready = {
+                let g = s.hub.lock();
+                owed(&g).is_none() && g.campaign_mission().is_some_and(|m| m.running)
+            };
+            if ready {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -6580,7 +6596,12 @@ mod tests {
             .await
             .expect("activate");
         for _ in 0..400 {
-            if s.hub.lock().campaigns[&a].store.owed_load().is_none() {
+            let ready = {
+                let g = s.hub.lock();
+                g.campaigns[&a].store.owed_load().is_none()
+                    && g.campaign_mission().is_some_and(|m| m.running)
+            };
+            if ready {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;

@@ -149,7 +149,7 @@ enum MissionReason {
   // the last good copy.
   MISSION_REASON_FILE_REJECTED = 5;
   // A restart of the campaign's mission began at the running play copy's
-  // start, earlier than the clock reached. A later start is not detected.
+  // start, earlier than the clock reached.
   MISSION_REASON_CLOCK_REWOUND = 6;
 }
 

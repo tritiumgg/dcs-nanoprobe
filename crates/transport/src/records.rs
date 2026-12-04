@@ -132,10 +132,81 @@ pub struct Lifecycle {
     pub state: u32,
     /// Mission generation.
     pub mission_gen: u32,
+    /// The start the loaded generation runs with; all zero when unknown.
+    pub start: MissionStart,
     /// The theater.
     pub theater: String,
     /// The mission.
     pub mission: String,
+}
+
+/// The start a mission generation runs with: its date and the seconds after
+/// midnight of it (spec/records.md, "Layout: LIFECYCLE"). All zero when
+/// unknown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MissionStart {
+    /// Whole seconds after midnight of the date; may pass a day.
+    pub time: u32,
+    /// The year, 0 when unknown.
+    pub year: u16,
+    /// The month, 1 to 12, 0 when unknown.
+    pub month: u8,
+    /// The day, 1 to 31, 0 when unknown.
+    pub day: u8,
+}
+
+impl MissionStart {
+    /// The start from the values the hook read, or the unknown start when a
+    /// value is missing, not finite, negative, or out of range.
+    pub fn from_read(year: f64, month: f64, day: f64, time: f64) -> MissionStart {
+        let ok = |v: f64, lo: f64, hi: f64| v.is_finite() && v >= lo && v <= hi;
+        if !(ok(year, 1.0, 65_535.0)
+            && ok(month, 1.0, 12.0)
+            && ok(day, 1.0, 31.0)
+            && ok(time, 0.0, f64::from(u32::MAX)))
+            || year.fract() != 0.0
+            || month.fract() != 0.0
+            || day.fract() != 0.0
+        {
+            return MissionStart::default();
+        }
+        MissionStart {
+            time: time.floor() as u32,
+            year: year as u16,
+            month: month as u8,
+            day: day as u8,
+        }
+    }
+
+    /// Whether the start is known.
+    pub fn known(&self) -> bool {
+        self.year != 0 && (1..=12).contains(&self.month) && (1..=31).contains(&self.day)
+    }
+
+    /// The start in milliseconds since the Unix epoch, the mission's calendar
+    /// read as UTC, with `time` added to the date; `None` when unknown.
+    pub fn unix_ms(&self) -> Option<i64> {
+        if !self.known() {
+            return None;
+        }
+        let days = days_from_civil(
+            i32::from(self.year),
+            u32::from(self.month),
+            u32::from(self.day),
+        );
+        Some((days * 86_400 + i64::from(self.time)) * 1000)
+    }
+}
+
+/// Days since 1970-01-01 of a civil date (H. Hinnant's algorithm).
+pub fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y = i64::from(y) - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = i64::from(m);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 impl Lifecycle {
@@ -144,6 +215,10 @@ impl Lifecycle {
         let mut w = Writer::new();
         w.u32(self.state)
             .u32(self.mission_gen)
+            .u32(self.start.time)
+            .u16(self.start.year)
+            .u8(self.start.month)
+            .u8(self.start.day)
             .str(&self.theater)
             .str(&self.mission);
         w.finish()
@@ -155,6 +230,12 @@ impl Lifecycle {
         Ok(Lifecycle {
             state: r.u32()?,
             mission_gen: r.u32()?,
+            start: MissionStart {
+                time: r.u32()?,
+                year: r.u16()?,
+                month: r.u8()?,
+                day: r.u8()?,
+            },
             theater: r.str()?.to_owned(),
             mission: r.str()?.to_owned(),
         })
@@ -1417,13 +1498,26 @@ mod tests {
         let l = Lifecycle {
             state: 1,
             mission_gen: 2,
+            start: MissionStart {
+                time: 3,
+                year: 4,
+                month: 5,
+                day: 6,
+            },
             theater: String::new(),
             mission: String::new(),
         };
         at_golden_offsets(
             "LIFECYCLE",
             &l.encode(),
-            &[("state", 1), ("mission_gen", 2)],
+            &[
+                ("state", 1),
+                ("mission_gen", 2),
+                ("start_time", 3),
+                ("start_year", 4),
+                ("start_month", 5),
+                ("start_day", 6),
+            ],
         );
         assert_eq!(Lifecycle::decode(&l.encode()), Ok(l));
 
@@ -1539,10 +1633,48 @@ mod tests {
         let lc = Lifecycle {
             state: 0,
             mission_gen: 0,
+            start: MissionStart::default(),
             theater: "t".into(),
             mission: "mm".into(),
         };
-        assert_eq!(lc.encode()[8..], [1, 0, b't', 2, 0, b'm', b'm']);
+        assert_eq!(lc.encode()[16..], [1, 0, b't', 2, 0, b'm', b'm']);
+    }
+
+    #[test]
+    fn a_mission_start_is_read_or_unknown() {
+        let s = MissionStart::from_read(2016.0, 6.0, 21.0, 43_200.9);
+        assert_eq!((s.year, s.month, s.day, s.time), (2016, 6, 21, 43_200));
+        assert!(s.known());
+        assert_eq!(s.unix_ms(), Some(1_466_510_400_000));
+        // A start past a day is carried as it is, and added to the date.
+        assert_eq!(
+            MissionStart::from_read(2016.0, 6.0, 21.0, 90_000.0).unix_ms(),
+            Some((1_466_467_200 + 90_000) * 1000)
+        );
+        assert_eq!(
+            MissionStart::from_read(2016.0, 6.0, 21.0, 90_000.0).time,
+            90_000
+        );
+        // The day is not checked against the month (spec/records.md).
+        assert_eq!(
+            MissionStart::from_read(2015.0, 2.0, 31.0, 0.0).unix_ms(),
+            MissionStart::from_read(2015.0, 3.0, 3.0, 0.0).unix_ms()
+        );
+        for (y, m, d, t) in [
+            (0.0, 6.0, 21.0, 0.0),
+            (2016.0, 13.0, 21.0, 0.0),
+            (2016.0, 6.0, 0.0, 0.0),
+            (2016.0, 6.0, 32.0, 0.0),
+            (2016.0, 6.0, 21.0, -1.0),
+            (2016.5, 6.0, 21.0, 0.0),
+            (f64::NAN, 6.0, 21.0, 0.0),
+            (2016.0, 6.0, 21.0, f64::INFINITY),
+            (70_000.0, 6.0, 21.0, 0.0),
+        ] {
+            let s = MissionStart::from_read(y, m, d, t);
+            assert_eq!(s, MissionStart::default(), "{y} {m} {d} {t}");
+            assert!(!s.known());
+        }
     }
 
     #[test]
@@ -1556,6 +1688,7 @@ mod tests {
         let l = Lifecycle {
             state: 2,
             mission_gen: 3,
+            start: MissionStart::from_read(2016.0, 6.0, 21.0, 43_200.5),
             theater: "Caucasus".into(),
             mission: "m".into(),
         };

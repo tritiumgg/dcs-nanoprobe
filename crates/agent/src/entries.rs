@@ -21,7 +21,7 @@ use nanoprobe_transport::layout::result;
 use nanoprobe_transport::log::{Level, Value};
 use nanoprobe_transport::map::MappedFile;
 use nanoprobe_transport::mem::Memory;
-use nanoprobe_transport::records::{ExtensionStats, Menu, Player};
+use nanoprobe_transport::records::{ExtensionStats, Menu, MissionStart, Player};
 
 use crate::lua::{self, State};
 use crate::{driver, platform, state};
@@ -873,8 +873,11 @@ unsafe fn work_finish(_state: *mut State) -> c_int {
     0
 }
 
-/// `lifecycle(name, theater, mission, real, model)`: `loading`, `running`,
-/// `paused` or `stopping`, with DCS real and model time in the callback.
+/// `lifecycle(name, theater, mission, real, model, year, month, day, time)`:
+/// `loading`, `running`, `paused` or `stopping`, with DCS real and model time
+/// in the callback, and for `running` and `paused` the mission's start date
+/// and seconds after midnight; a start argument that is missing or not a
+/// number makes the start unknown.
 /// Returns the mission generation, or nil when the name is unknown or no
 /// link is open.
 unsafe fn work_lifecycle(state: *mut State) -> c_int {
@@ -888,7 +891,10 @@ unsafe fn work_lifecycle(state: *mut State) -> c_int {
     let real = unsafe { arg_num(state, 4, 0.0) };
     // SAFETY: as above.
     let model = unsafe { arg_num(state, 5, 0.0) };
-    match driver::lifecycle(&name, &theater, &mission, real, model) {
+    // SAFETY: as above, for each start argument.
+    let [year, month, day, time] = [6, 7, 8, 9].map(|i| unsafe { arg_num(state, i, f64::NAN) });
+    let start = MissionStart::from_read(year, month, day, time);
+    match driver::lifecycle(&name, &theater, &mission, real, model, start) {
         // SAFETY: a live state with a free slot.
         Some(generation) => unsafe { lua::lua_pushinteger(state, generation as isize) },
         // SAFETY: as above.

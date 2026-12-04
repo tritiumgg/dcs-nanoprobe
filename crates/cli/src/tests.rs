@@ -59,6 +59,7 @@ fn fixture() -> Heap {
         mission_gen: 2,
         theater: "Caucasus".into(),
         mission: "test".into(),
+        ..Lifecycle::default()
     };
     out.push(&m, kind::LIFECYCLE as u16, &[&life.encode()])
         .expect("push");

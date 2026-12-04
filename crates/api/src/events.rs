@@ -1285,6 +1285,7 @@ mod tests {
             mission_gen: 1,
             theater: "Caucasus".into(),
             mission: String::new(),
+            ..Lifecycle::default()
         });
         let hello = |boot: u64| {
             Input::Hello(nanoprobe_transport::records::Hello {

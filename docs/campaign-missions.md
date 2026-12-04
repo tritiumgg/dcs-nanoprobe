@@ -128,9 +128,10 @@ the two goes through the second load. With no campaign active, the sidecar loads
 nothing.
 
 If an administrator loads another mission in DCS, the sidecar spawns, destroys and sets
-nothing in it, and the status reports `other_mission`. An administrator who loads your
-own file right after the campaign's mission is read as a restart of it (spec/persistence.md,
-"No work outside the campaign's mission"). A `Reload`, an activation or the
+nothing in it, and the status reports `other_mission`. Your own file loaded right after
+the campaign's mission is another mission too, unless its date and start time are less than a
+second from the play copy's: then it is read as a restart of the play copy (spec/persistence.md,
+"A clock that went back"). A `Reload`, an activation or the
 next DCS start brings the campaign's mission back.
 
 To change missions, finish the campaign and create another that names another file or

@@ -18,7 +18,7 @@
 //! ```text
 //! {"t":..,"ev":"attached","agent_boot":"<hex>"}
 //! {"t":..,"ev":"hello","number":N,"epoch":N,"in_head":N,"interface":N,"dcs":".."}
-//! {"t":..,"ev":"lifecycle","state":N,"gen":N,"theater":"..","mission":".."}
+//! {"t":..,"ev":"lifecycle","state":N,"gen":N,"start":"YYYY-MM-DD+S","theater":"..","mission":".."}
 //! {"t":..,"ev":"result","opcode":N,"code":N,"seq":N}
 //! {"t":..,"ev":"log","level":N,"target":"..","msg":"..","data":{..}|null}
 //! {"t":..,"ev":"event","id":N,"codes":[<code>,..],"fields":{"<code>":<value>,..}}
@@ -545,6 +545,13 @@ impl Sink for Probe {
                         &[
                             ("state", Json::Num(l.state.into())),
                             ("gen", Json::Num(l.mission_gen.into())),
+                            (
+                                "start",
+                                Json::Str(format!(
+                                    "{:04}-{:02}-{:02}+{}",
+                                    l.start.year, l.start.month, l.start.day, l.start.time
+                                )),
+                            ),
                             ("theater", Json::Str(l.theater)),
                             ("mission", Json::Str(l.mission)),
                         ],

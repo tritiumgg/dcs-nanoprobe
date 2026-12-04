@@ -679,8 +679,8 @@ campaign that names no mission file is opened, owes no load, and reports `file_r
 **No work outside the campaign's mission.** A generation is the campaign's mission when
 `LIFECYCLE.mission`, without its folder, is the campaign's file name, and either a load
 the sidecar sent began it, or it began in the same agent boot directly after a generation
-of the campaign's mission with no other mission between (an administrator's restart of the
-running play copy). A generation that is the first of its agent boot and that no load the
+of the campaign's mission with no other mission between, with the start of the running
+play copy (an administrator's restart of it). A generation that is the first of its agent boot and that no load the
 sidecar sent began, the boot mission, is never the campaign's mission, even with a
 matching name. The store records the agent boot and generation of each generation that
 counted as the campaign's mission. "Directly after" means exactly one more than a
@@ -691,9 +691,16 @@ sidecar was down for it, for example) is another mission: `other_mission` and it
 `OTHER_MISSION` event; the reason holds until the generation of a load of the campaign's
 mission begins (a `Reload`, an activation or the next DCS start). At a new agent boot's
 first attach, `other_mission` from the previous boot clears; while the new boot's start
-load is owed, only `load_owed` holds. The record carries no folder (ADR 0057),
-so an administrator who loads the operator's own file right after the campaign's mission
-is read as a restart of it ("A clock that went back"). When a load sent while a generation of the campaign's mission
+load is owed, only `load_owed` holds. The record carries no folder (ADR 0057), but it
+carries the start the generation runs with (`LIFECYCLE.start_*`, spec/records.md): a
+restart of the running play copy runs with that copy's start, so a generation that no
+load the sidecar sent began, directly after the campaign's mission, with the campaign's
+file name and another start (the operator's own file, for example) is another mission. A
+generation a load the sidecar sent began is the campaign's mission whatever its start.
+"The same start" is less than one second from the start the store records for the running
+copy. When the agent reports the start as unknown, or the store records no start for the
+running copy, a generation with the campaign's file name
+directly after the campaign's mission is read as a restart. When a load sent while a generation of the campaign's mission
 runs fails, that generation is the campaign's mission again: work resumes, and the clock
 is its start plus its model time.
 
@@ -866,21 +873,23 @@ stays there until the campaign's next load.
 **A clock that went back.** When a generation of the campaign's mission that is a restart
 of the running play copy begins ("No work outside the campaign's mission": an
 administrator restarts the running mission, and DCS loads the same play copy again), it
-runs with the play copy's start, which is earlier than the clock reached. No record
-carries the start a generation runs with (UNVERIFIED that DCS offers a way to read it),
-so the sidecar takes the running play copy's start (`mission_start_ms`) for a restart.
-The clock is that start plus the generation's model time. The sidecar emits a
-`CLOCK_REWOUND` mission event with the clock reached and that start, and the status
-carries the reason until the generation of the next load of the campaign's mission
-begins. That load carries the clock as it is then, counted from the restarted
+runs with the play copy's start, which is earlier than the clock reached. The clock is
+the start the generation runs with (`LIFECYCLE.start_*`, or the running play copy's
+start when the agent reports it as unknown) plus the generation's model time. The sidecar
+emits a `CLOCK_REWOUND` mission event with the clock reached and that start, and the
+status carries the reason until the generation of the next load of the campaign's
+mission begins. That load carries the clock as it is then, counted from the restarted
 generation; the time a restart set back is not recovered. The sidecar makes no load of
-its own to correct it. Work goes on in the restarted generation.
+its own to correct it. Work goes on in the restarted generation. A restart whose start
+is less than one second from the clock reached emits nothing and sets no reason.
 
-The operator's own file loaded right after the campaign's mission is read as a restart
-of the play copy: the event and the clock use the play copy's start, whatever date and
-start time the file carries. A restart whose start is within one second of the clock
-reached emits nothing and sets no reason. A restart that begins at a later start than
-the clock reached is not detected.
+A generation that no load the sidecar sent began, directly after the campaign's mission,
+with the campaign's file name and another start than the running copy's, earlier or
+later, is another mission. The operator's own file loaded right after the
+campaign's mission, when its date and start time are less than one second from the running
+copy's start (the first load of a campaign whose clock has not moved, for example), is
+read as a restart of the play copy: its clock is right, and work runs in a mission that
+is not the play copy.
 
 Dates and times are the mission's own calendar time, carried in Timestamp fields with no
 time-zone conversion.

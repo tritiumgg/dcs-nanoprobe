@@ -313,6 +313,7 @@ fn check_boot(
         mission_gen: 1,
         theater: "Fake".into(),
         mission: "fake.miz".into(),
+        ..Lifecycle::default()
     };
     for (&number, (k, payload)) in m {
         if number != expect {
@@ -856,6 +857,7 @@ mod tests {
             mission_gen: 1,
             theater: "Fake".into(),
             mission: "fake.miz".into(),
+            ..Lifecycle::default()
         };
         let line = format!("R {BOOT:x} 2 {} {}", kind::LIFECYCLE, hexs(&l.encode()));
         assert!(has(&run(&[frame(1, 1), line]), "LIFECYCLE 2 is"));

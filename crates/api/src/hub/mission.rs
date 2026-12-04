@@ -313,15 +313,19 @@ impl Inner {
             }
             return;
         }
-        // A restart of the running play copy, or of the operator's file right
-        // after it: DCS starts it at its own start.
-        let Some(slot) = self.campaigns.get(&id) else {
+        // A restart of the running play copy: DCS starts it at the copy's
+        // start, which the agent reports (else the copy's, as the store
+        // holds it), and the clock counts from it.
+        let Some(slot) = self.campaigns.get_mut(&id) else {
             return;
         };
+        if g.start_ms.is_some() {
+            slot.store.set_mission_start_ms(g.start_ms);
+        }
         let (Some(reached), Some(start)) = (g.clock_before, slot.store.mission_start_ms()) else {
             return;
         };
-        if (reached - start).abs() < REWOUND_MS {
+        if reached.abs_diff(start) < REWOUND_MS.unsigned_abs() {
             return;
         }
         if let Some(s) = self.campaigns.get_mut(&id) {

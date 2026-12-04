@@ -100,8 +100,8 @@ records that come before the `HELLO` of its own attach: they were sampled for th
 sidecar before it.
 
 Right after every `HELLO`, the resync `HELLO` after `CONTROL_LOST` included, the agent
-writes a `LIFECYCLE` of its current state: state, mission generation, theater and
-mission, with an empty theater when none is loaded. The two records go back to back
+writes a `LIFECYCLE` of its current state: state, mission generation, start, theater
+and mission, with an empty theater when none is loaded. The two records go back to back
 under the same stamps, with no `FRAME` between them, and the agent writes both or
 neither: until both fit the ring it writes neither, reads no command, and tries again
 on the next frame. A sidecar that has no store learns the loaded mission from it. The
@@ -195,8 +195,29 @@ a character boundary, so the replacement always fits. An `EVENT`'s values are `l
 |---|---|---|---|
 | 0x0000 | u32 | state | A `lifecycle` code |
 | 0x0004 | u32 | mission_gen | Mission generation |
+| 0x0008 | u32 | start_time | The loaded mission's start: whole seconds after midnight of the start date (`env.mission.start_time`, rounded down), 0 when the start is unknown |
+| 0x000C | u16 | start_year | The start date's year (`env.mission.date.Year`), 0 when the start is unknown |
+| 0x000E | u8 | start_month | The start date's month, 1 to 12, 0 when the start is unknown |
+| 0x000F | u8 | start_day | The start date's day, 1 to 31, 0 when the start is unknown |
 | + | str | theater | The loaded mission's map, empty when none is loaded |
 | + | str | mission | The loaded mission's file name without its folder, empty when none |
+
+The start is the one the loaded generation runs with. The hook reads
+`env.mission.date` (`Year`, `Month`, `Day`) and `env.mission.start_time` in the server
+state once, at `onSimulationStart`, through `net.dostring_in` (both are in the server
+state's API, LIVE, `lua/mock/api/server.txt`, DCS 2.9.31.29434 under Wine; that the
+read at `onSimulationStart` is known and is not the previous generation's start is LIVE,
+docs/results/2026-12-03-generation-start-live.md; that it equals the new generation's
+start is shown against the mock, `lua/tests/link.lua`, and UNVERIFIED live). The agent keeps it with the theater
+and mission: a `LOADING` carries an unknown start, `RUNNING` and `PAUSED` carry the one
+read at that start, `STOPPING`, `DISABLED` and the `LIFECYCLE` after a `HELLO` carry the one kept.
+All four fields are 0 when the read fails, a value is missing or not a finite number,
+`start_time` is negative or past 4,294,967,295, a date field is not a whole number, or
+the date is out of range: a year outside 1 to 65,535, a month outside 1 to 12, a day
+outside 1 to 31. The day is not checked against the month: February 31 is carried as it
+is, and the sidecar counts it as March 3 (or 2 in a leap year). A `start_time` with a
+fraction is carried in whole seconds, rounded down. A `start_time` of 86,400 or more is
+carried as it is; the sidecar adds it to the date.
 
 When `mission_gen` changes, every object of the earlier generation has left the agent's
 table, and the agent has discarded the binding and every applied revision of the

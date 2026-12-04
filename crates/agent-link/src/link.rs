@@ -33,7 +33,9 @@ use nanoprobe_transport::layout::{
 };
 use nanoprobe_transport::map::MappedFile;
 use nanoprobe_transport::mem::Memory;
-use nanoprobe_transport::records::{CommandHeader, CommandResult, Frame, Gap, Hello, Lifecycle};
+use nanoprobe_transport::records::{
+    CommandHeader, CommandResult, Frame, Gap, Hello, Lifecycle, MissionStart,
+};
 use nanoprobe_transport::ring::{Consumer, Producer, Ring};
 use nanoprobe_transport::status::{self, Header, Metrics};
 
@@ -302,6 +304,9 @@ pub struct Link {
     /// The theater and mission of the last `LIFECYCLE`, for the last one
     /// [`Link::disable`] writes.
     names: (String, String),
+    /// The start the loaded generation runs with, for every `LIFECYCLE`
+    /// (spec/records.md, "Layout: LIFECYCLE").
+    mission_start: MissionStart,
     #[cfg(feature = "faults")]
     faults: Faults,
 }
@@ -401,6 +406,7 @@ impl Link {
             commanded_us: 0.0,
             notes,
             names: (String::new(), String::new()),
+            mission_start: MissionStart::default(),
             #[cfg(feature = "faults")]
             faults: Faults::default(),
         })
@@ -839,6 +845,12 @@ impl Link {
         self.stamps.mission_gen
     }
 
+    /// Set the start the loaded generation runs with, which every later
+    /// `LIFECYCLE` carries; the unknown start while none is loaded.
+    pub fn set_start(&mut self, start: MissionStart) {
+        self.mission_start = start;
+    }
+
     /// Set the lifecycle state, store it in the status block, and queue a
     /// `LIFECYCLE` record.
     pub fn lifecycle(&mut self, state: u32, theater: &str, mission: &str) {
@@ -856,6 +868,7 @@ impl Link {
         let l = Lifecycle {
             state,
             mission_gen: self.stamps.mission_gen,
+            start: self.mission_start,
             theater: theater.into(),
             mission: mission.into(),
         };
@@ -1419,6 +1432,7 @@ impl Link {
             let state = Lifecycle {
                 state: self.stamps.lifecycle,
                 mission_gen: self.stamps.mission_gen,
+                start: self.mission_start,
                 theater,
                 mission,
             };
@@ -2115,6 +2129,8 @@ mod tests {
     #[test]
     fn a_lifecycle_follows_the_hello_of_an_attach() {
         let (mut link, dir) = open("hello-lifecycle");
+        let start = MissionStart::from_read(2016.0, 6.0, 21.0, 43_200.0);
+        link.set_start(start);
         link.lifecycle(lifecycle::RUNNING as u32, "Caucasus", "shell.miz");
         log_record(&mut link, "queued");
         let (_stream, mut from) = attach(&mut link);
@@ -2138,8 +2154,8 @@ mod tests {
         );
         let l = Lifecycle::decode(&got[hello + 1].1).unwrap();
         assert_eq!(
-            (l.state, l.theater.as_str(), l.mission.as_str()),
-            (lifecycle::RUNNING as u32, "Caucasus", "shell.miz")
+            (l.state, l.start, l.theater.as_str(), l.mission.as_str()),
+            (lifecycle::RUNNING as u32, start, "Caucasus", "shell.miz")
         );
         let _ = std::fs::remove_dir_all(dir);
     }

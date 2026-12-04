@@ -142,9 +142,13 @@ layout HELLO fixed=64
   0x0038 u32 interface
   0x003c u32 flags
   + str dcs_version
-layout LIFECYCLE fixed=8
+layout LIFECYCLE fixed=16
   0x0000 u32 state
   0x0004 u32 mission_gen
+  0x0008 u32 start_time
+  0x000c u16 start_year
+  0x000e u8 start_month
+  0x000f u8 start_day
   + str theater
   + str mission
 layout RESULT fixed=56
@@ -574,4 +578,4 @@ codes moderation
   2 BAN call=net.banlist_add(player,_seconds,_reason);_with_player_0,_net.banlist_add_by_ucid(ucid,_seconds,_reason)
   3 UNBAN call=net.banlist_remove(ucid)
   4 SLOT call=net.force_player_slot(player,_side,_slot)
-hash 4acd68ccdb332d93
+hash bccc2958c125af3e
